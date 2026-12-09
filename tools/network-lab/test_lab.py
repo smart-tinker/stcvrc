@@ -255,42 +255,50 @@ class LabTests(unittest.TestCase):
             self.assertGreaterEqual(lab.wait_for("B"), 0)
 
     def test_failed_loopback_keeps_core_and_xray_log_tail(self):
-        original_ports, original_target = lab.PORTS.copy(), lab.TARGET
-        try:
-            lab.select_ports()
+        # Allocator behavior has dedicated tests; this case only checks log retention.
+        backend_ports = iter((20001, 20002, 20003))
 
-            def fake_run(command, **kwargs):
-                if command[0] == "openssl":
-                    pathlib.Path(command[command.index("-keyout") + 1]).write_text("fixture key")
-                    pathlib.Path(command[command.index("-out") + 1]).write_text("fixture cert")
-                return mock.Mock(returncode=0)
+        def fake_backend(*_args, **_kwargs):
+            server = mock.MagicMock()
+            server.__enter__.return_value = next(backend_ports)
+            server.__exit__.return_value = False
+            return server
 
-            process = mock.Mock()
-            process.poll.return_value = None
+        def fake_run(command, **kwargs):
+            if command[0] == "openssl":
+                pathlib.Path(command[command.index("-keyout") + 1]).write_text("fixture key")
+                pathlib.Path(command[command.index("-out") + 1]).write_text("fixture cert")
+            return mock.Mock(returncode=0)
 
-            def fake_popen(command, **kwargs):
-                kwargs["stdout"].write(b"fixture process log marker\\n")
-                kwargs["stdout"].flush()
-                return process
+        process = mock.Mock()
+        process.poll.return_value = None
 
-            with mock.patch.object(lab, "check_ports_available"):
-                with mock.patch.object(lab.subprocess, "run", side_effect=fake_run):
-                    with mock.patch.object(lab.subprocess, "Popen", side_effect=fake_popen):
-                        with mock.patch.object(
-                            lab, "wait_for", side_effect=AssertionError("Did not reach A")
-                        ):
-                            with self.assertRaisesRegex(
-                                AssertionError, "Did not reach A"
-                            ) as failure:
-                                lab.run("core.exe", "xray.exe", "openssl")
+        def fake_popen(command, **kwargs):
+            kwargs["stdout"].write(b"fixture process log marker\\n")
+            kwargs["stdout"].flush()
+            return process
 
-            self.assertTrue(any(
-                "fixture process log marker" in note
-                for note in getattr(failure.exception, "__notes__", [])
-            ))
-        finally:
-            lab.PORTS.update(original_ports)
-            lab.TARGET = original_target
+        with mock.patch.object(lab, "backend", side_effect=fake_backend), mock.patch.object(
+            lab,
+            "select_ports",
+            side_effect=AssertionError("log-tail test must not allocate live ports"),
+        ):
+            with mock.patch.object(lab, "probe", return_value="DIRECT"):
+                with mock.patch.object(lab, "check_ports_available"):
+                    with mock.patch.object(lab.subprocess, "run", side_effect=fake_run):
+                        with mock.patch.object(lab.subprocess, "Popen", side_effect=fake_popen):
+                            with mock.patch.object(
+                                lab, "wait_for", side_effect=AssertionError("Did not reach A")
+                            ):
+                                with self.assertRaisesRegex(
+                                    AssertionError, "Did not reach A"
+                                ) as failure:
+                                    lab.run("core.exe", "xray.exe", "openssl")
+
+        self.assertTrue(any(
+            "fixture process log marker" in note
+            for note in getattr(failure.exception, "__notes__", [])
+        ))
 
     def test_fault_timer_includes_process_shutdown(self):
         with mock.patch.object(lab, "probe", return_value="B"), mock.patch.object(lab.time, "monotonic", return_value=105):
