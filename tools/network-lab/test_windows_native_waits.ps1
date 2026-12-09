@@ -6,7 +6,7 @@ if (-not (Test-Path -LiteralPath $helperPath -PathType Leaf)) {
 }
 . $helperPath
 
-$required = @('Connect-CvrWebSocketWithDeadline','Send-CvrWebSocketMessage','Receive-CvrWebSocketMessage','Close-CvrWebSocketWithDeadline','Wait-CvrProcessWithDeadline','New-CvrNativeDiagnosticLine')
+$required = @('Connect-CvrWebSocketWithDeadline','Send-CvrWebSocketMessage','Receive-CvrWebSocketMessage','Receive-CvrWebSocketTextMessage','Receive-CvrWebSocketJsonMessage','Invoke-CvrCdpRequest','Close-CvrWebSocketWithDeadline','Wait-CvrProcessWithDeadline','New-CvrNativeDiagnosticLine')
 foreach ($name in $required) {
     if (-not (Get-Command -Name $name -CommandType Function -ErrorAction SilentlyContinue)) {
         throw "Expected behavior RED: required bounded wait function is missing: $name"
@@ -22,17 +22,26 @@ using System.Threading.Tasks;
 
 public sealed class StcvrcNativeWaitFixture : WebSocket
 {
-    private readonly string[] _receiveChunks;
+    private readonly byte[][] _receiveChunks;
+    private readonly bool _completeSend;
     private int _nextReceiveChunk;
 
     public StcvrcNativeWaitFixture()
     {
         _receiveChunks = null;
+        _completeSend = false;
     }
 
-    public StcvrcNativeWaitFixture(string[] receiveChunks)
+    public StcvrcNativeWaitFixture(bool completeSend)
+    {
+        _receiveChunks = null;
+        _completeSend = completeSend;
+    }
+
+    public StcvrcNativeWaitFixture(byte[][] receiveChunks)
     {
         _receiveChunks = receiveChunks;
+        _completeSend = true;
         _nextReceiveChunk = 0;
     }
 
@@ -60,6 +69,8 @@ public sealed class StcvrcNativeWaitFixture : WebSocket
     }
     public override Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType messageType, bool endOfMessage, CancellationToken cancellationToken)
     {
+        if (_completeSend)
+            return Task.CompletedTask;
         return Pending<object>(cancellationToken);
     }
     public override Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken cancellationToken)
@@ -67,7 +78,7 @@ public sealed class StcvrcNativeWaitFixture : WebSocket
         if (_receiveChunks == null || _nextReceiveChunk >= _receiveChunks.Length)
             return Pending<WebSocketReceiveResult>(cancellationToken);
 
-        var bytes = System.Text.Encoding.UTF8.GetBytes(_receiveChunks[_nextReceiveChunk]);
+        var bytes = _receiveChunks[_nextReceiveChunk];
         if (bytes.Length > buffer.Count)
             throw new InvalidOperationException("Fixture frame exceeds the requested receive segment.");
         Array.Copy(bytes, 0, buffer.Array, buffer.Offset, bytes.Length);
@@ -101,6 +112,21 @@ Assert-BoundedTimeout -Name 'CDP send' -Action {
 }
 $socket.Dispose()
 
+$socket = [StcvrcNativeWaitFixture]::new($true)
+try {
+    $sendOutput = @(Send-CvrWebSocketMessage -Socket $socket -Bytes ([byte[]]@(1)) -MessageType ([Net.WebSockets.WebSocketMessageType]::Text) -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(3)))
+    $closeOutput = @(Close-CvrWebSocketWithDeadline -Socket $socket -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(3)))
+    $operationOutput = @(Invoke-CvrWebSocketOperation -Socket $socket -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(3)) -Operation 'connect' -StartOperation {
+        param($token)
+        [Threading.Tasks.Task]::CompletedTask
+    })
+    if ($sendOutput.Count -ne 0 -or $closeOutput.Count -ne 0 -or $operationOutput.Count -ne 0) {
+        throw 'Void WebSocket operations emitted success-stream output.'
+    }
+} finally {
+    $socket.Dispose()
+}
+
 $deadline = [DateTime]::UtcNow.AddMilliseconds(300)
 $socket = [StcvrcNativeWaitFixture]::new()
 Assert-BoundedTimeout -Name 'CDP receive' -Action {
@@ -109,7 +135,9 @@ Assert-BoundedTimeout -Name 'CDP receive' -Action {
 $socket.Dispose()
 
 $expectedMessage = '{"id":7,"method":"Runtime.evaluate"}'
-$chunks = [string[]]@('{"id":7,','"method":"Runtime.evaluate"}')
+$chunks = [byte[][]]::new(2)
+$chunks[0] = [Text.Encoding]::UTF8.GetBytes('{"id":7,')
+$chunks[1] = [Text.Encoding]::UTF8.GetBytes('"method":"Runtime.evaluate"}')
 $socket = [StcvrcNativeWaitFixture]::new($chunks)
 $assembledMessage = [Text.StringBuilder]::new()
 try {
@@ -131,6 +159,48 @@ try {
     }
 } finally {
     $socket.Dispose()
+}
+
+$unicodeReply = '{"id":77,"result":{"result":{"value":"café"}}}'
+$unicodeBytes = [Text.Encoding]::UTF8.GetBytes($unicodeReply)
+$accentOffset = [Array]::IndexOf($unicodeBytes, [byte]0xC3)
+if ($accentOffset -lt 0 -or $accentOffset + 1 -ge $unicodeBytes.Length -or $unicodeBytes[$accentOffset + 1] -ne [byte]0xA9) {
+    throw 'UTF-8 fragmentation fixture did not locate the expected multi-byte scalar.'
+}
+$firstChunkLength = $accentOffset + 1
+$firstChunk = [byte[]]::new($firstChunkLength)
+[Array]::Copy($unicodeBytes, 0, $firstChunk, 0, $firstChunkLength)
+$secondChunkLength = $unicodeBytes.Length - $firstChunkLength
+$secondChunk = [byte[]]::new($secondChunkLength)
+[Array]::Copy($unicodeBytes, $firstChunkLength, $secondChunk, 0, $secondChunkLength)
+$unicodeChunks = [byte[][]]::new(2)
+$unicodeChunks[0] = $firstChunk
+$unicodeChunks[1] = $secondChunk
+$socket = [StcvrcNativeWaitFixture]::new($unicodeChunks)
+try {
+    $requestBytes = [Text.Encoding]::UTF8.GetBytes('{"id":77,"method":"Runtime.evaluate"}')
+    $reply = Invoke-CvrCdpRequest -Socket $socket -PacketBytes $requestBytes -ExpectedId 77 -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(3))
+    if ($reply.result.result.value -cne 'café') {
+        throw 'CDP receive changed a UTF-8 scalar split across WebSocket frames.'
+    }
+} finally {
+    $socket.Dispose()
+}
+
+$socket = [StcvrcNativeWaitFixture]::new($true)
+$deadline = [DateTime]::UtcNow.AddMilliseconds(300)
+$commandWatch = [Diagnostics.Stopwatch]::StartNew()
+try {
+    $requestBytes = [Text.Encoding]::UTF8.GetBytes('{"id":78,"method":"Runtime.evaluate"}')
+    $null = Invoke-CvrCdpRequest -Socket $socket -PacketBytes $requestBytes -ExpectedId 78 -DeadlineUtc $deadline
+    throw 'CDP request exceeded its absolute deadline without timing out.'
+} catch [TimeoutException] {
+} finally {
+    $commandWatch.Stop()
+    $socket.Dispose()
+}
+if ($commandWatch.Elapsed.TotalSeconds -gt 4) {
+    throw 'CDP request exceeded the four-second fixture bound.'
 }
 
 $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
@@ -176,7 +246,14 @@ if ($phaseLine -match '(?i)\\[A-Z]:\\\\|profile|secret|commandline|path=') {
 
 $acceptancePath = Join-Path $PSScriptRoot 'windows_native_acceptance.ps1'
 $acceptanceSource = [IO.File]::ReadAllText($acceptancePath, [Text.UTF8Encoding]::new($false, $true))
-foreach ($call in @('Connect-CvrWebSocketWithDeadline','Send-CvrWebSocketMessage','Receive-CvrWebSocketMessage','Close-CvrWebSocketWithDeadline','Wait-CvrProcessWithDeadline')) {
+if (-not $acceptanceSource.Contains('Invoke-CvrCdpRequest -Socket $script:cdp -PacketBytes $bytes -ExpectedId $script:cdpId -DeadlineUtc $deadline') -or
+    -not $acceptanceSource.Contains('[DateTime]$DeadlineUtc = [DateTime]::MinValue') -or
+    -not $acceptanceSource.Contains('[DateTime]::UtcNow.AddSeconds(120)') -or
+    -not $acceptanceSource.Contains('Invoke-CvrCommand -Command ''get_runtime_state'' -DeadlineUtc $deadline') -or
+    -not $acceptanceSource.Contains('stage=webview-ipc reason=$ipcFailureReason')) {
+    throw 'Native acceptance does not preserve the absolute readiness deadline, normal command budget, or sanitized readiness reason.'
+}
+foreach ($call in @('Connect-CvrWebSocketWithDeadline','Send-CvrWebSocketMessage','Invoke-CvrCdpRequest','Close-CvrWebSocketWithDeadline','Wait-CvrProcessWithDeadline')) {
     if (-not $acceptanceSource.Contains($call)) { throw "Native acceptance does not use bounded CDP helper: $call" }
 }
 if ($acceptanceSource -match 'ConnectAsync\([^;]*CancellationToken\]::None|SendAsync\([^;]*CancellationToken\]::None|ReceiveAsync\([^;]*CancellationToken\]::None') {

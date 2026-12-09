@@ -145,18 +145,6 @@ function Assert-FixtureRoute {
     $physical = @(Get-NetAdapter -Physical -ErrorAction Stop | ForEach-Object { [int]$_.ifIndex })
     if (-not @($routes | Where-Object { $physical -notcontains [int]$_.InterfaceIndex }).Count) { throw 'Synthetic route is not bound to a non-physical tunnel interface.' }
 }
-function Receive-CdpMessage {
-    param([Parameter(Mandatory)][DateTime]$DeadlineUtc)
-    $builder = [Text.StringBuilder]::new()
-    do {
-        $result = Receive-CvrWebSocketMessage -Socket $script:cdp -DeadlineUtc $DeadlineUtc -BufferSize 16384
-        if ($result.MessageType -eq [Net.WebSockets.WebSocketMessageType]::Close) { throw 'WebView2 DevTools websocket closed unexpectedly.' }
-        $bytes = $result.Count
-        if ($bytes -lt 0 -or $bytes -gt $result.Buffer.Length) { throw 'WebView2 DevTools websocket returned an invalid frame length.' }
-        [void]$builder.Append([Text.Encoding]::UTF8.GetString($result.Buffer, 0, $bytes))
-    } while (-not $result.EndOfMessage)
-    return ($builder.ToString() | ConvertFrom-Json -ErrorAction Stop)
-}
 function Get-CdpEvaluationError {
     param($Result)
     if ($null -eq $Result) { return $null }
@@ -298,7 +286,11 @@ function Request-CvrGuiExit {
 }
 
 function Invoke-CvrCommand {
-    param([string]$Command, [hashtable]$Payload = @{})
+    param(
+        [string]$Command,
+        [hashtable]$Payload = @{},
+        [DateTime]$DeadlineUtc = [DateTime]::MinValue
+    )
     if (-not $script:cdp -or $script:cdp.State -ne [Net.WebSockets.WebSocketState]::Open) { throw 'The visible CVR WebView2 command channel is not connected.' }
     Write-Host "Tauri command dispatched: $Command."
     $script:cdpId++
@@ -306,28 +298,30 @@ function Invoke-CvrCommand {
     $expression = "(async()=>await window.__TAURI_INTERNALS__.invoke('$Command',$jsonArgs))()"
     $packet = @{ id=$script:cdpId; method='Runtime.evaluate'; params=@{ expression=$expression; awaitPromise=$true; returnByValue=$true; userGesture=$true } } | ConvertTo-Json -Compress -Depth 20
     $bytes = [Text.Encoding]::UTF8.GetBytes($packet)
-    $deadline = [DateTime]::UtcNow.AddSeconds(120)
+    $boundedCallerDeadline = $DeadlineUtc -ne [DateTime]::MinValue
+    $deadline = if ($boundedCallerDeadline) { $DeadlineUtc } else { [DateTime]::UtcNow.AddSeconds(120) }
     $commandWatch = [Diagnostics.Stopwatch]::StartNew()
     try {
-        Send-CvrWebSocketMessage -Socket $script:cdp -Bytes $bytes -MessageType ([Net.WebSockets.WebSocketMessageType]::Text) -DeadlineUtc $deadline
-        while ([DateTime]::UtcNow -lt $deadline) {
-            try {
-                $reply = Receive-CdpMessage -DeadlineUtc $deadline
-            } catch {
-                $exceptionType = $_.Exception.GetType().FullName
-                $snapshot = Get-CdpFailureSnapshot -Command $Command
-                throw "CDP receive failed while awaiting Tauri command '$Command' ($exceptionType): $($_.Exception.Message); snapshot=$snapshot"
+        try {
+            $reply = Invoke-CvrCdpRequest -Socket $script:cdp -PacketBytes $bytes -ExpectedId $script:cdpId -DeadlineUtc $deadline
+        } catch {
+            if ($boundedCallerDeadline) {
+                if ($_.Exception -is [TimeoutException]) {
+                    throw [TimeoutException]::new('CDP readiness request timed out (stage=webview-ipc reason=timeout).', $_.Exception)
+                }
+                throw [InvalidOperationException]::new('CDP readiness request failed (stage=webview-ipc reason=command-error).', $_.Exception)
             }
-            if ($reply.id -ne $script:cdpId) { continue }
-            $evaluationError = Get-CdpEvaluationError -Result $reply.result
-            if ($null -ne $evaluationError) {
-                $detailsJson = ConvertTo-Json -InputObject $reply.result.exceptionDetails -Compress -Depth 12
-                throw "CVR Tauri command $Command failed: $evaluationError; details=$detailsJson"
-            }
-            if ($reply.result.result.PSObject.Properties.Name -contains 'value') { return $reply.result.result.value }
-            return $null
+            $exceptionType = $_.Exception.GetType().FullName
+            $snapshot = Get-CdpFailureSnapshot -Command $Command
+            throw "CDP request failed while awaiting Tauri command '$Command' ($exceptionType): $($_.Exception.Message); snapshot=$snapshot"
         }
-        throw [TimeoutException]::new('Tauri command response exceeded its absolute deadline.')
+        $evaluationError = Get-CdpEvaluationError -Result $reply.result
+        if ($null -ne $evaluationError) {
+            $detailsJson = ConvertTo-Json -InputObject $reply.result.exceptionDetails -Compress -Depth 12
+            throw "CVR Tauri command $Command failed: $evaluationError; details=$detailsJson"
+        }
+        if ($reply.result.result.PSObject.Properties.Name -contains 'value') { return $reply.result.result.value }
+        return $null
     } finally {
         $commandWatch.Stop()
     }
@@ -1788,9 +1782,19 @@ try {
     if (-not $target) { throw 'GUI WebView2 DevTools page was unavailable; real Tauri commands cannot be asserted.' }
     $script:cdp=[Net.WebSockets.ClientWebSocket]::new()
     Connect-CvrWebSocketWithDeadline -Socket $script:cdp -Uri ([Uri]$target.webSocketDebuggerUrl) -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(20))
-    $deadline=[DateTime]::UtcNow.AddSeconds(15); $ipcReady=$false
-    while ([DateTime]::UtcNow -lt $deadline) { try { $null=Invoke-CvrCommand -Command 'get_runtime_state'; $ipcReady=$true; break } catch { Start-Sleep -Milliseconds 500 } }
-    if (-not $ipcReady) { throw 'Visible GUI did not expose functioning Tauri commands over WebView2.' }
+    $deadline=[DateTime]::UtcNow.AddSeconds(15); $ipcReady=$false; $ipcFailureReason='command-error'
+    while ([DateTime]::UtcNow -lt $deadline) {
+        try {
+            $null=Invoke-CvrCommand -Command 'get_runtime_state' -DeadlineUtc $deadline
+            $ipcReady=$true
+            break
+        } catch {
+            if ($_.Exception -is [TimeoutException]) { $ipcFailureReason='timeout' } else { $ipcFailureReason='command-error' }
+            $remainingMs=($deadline-[DateTime]::UtcNow).TotalMilliseconds
+            if ($remainingMs -gt 0) { Start-Sleep -Milliseconds ([int][Math]::Min(500,[Math]::Ceiling($remainingMs))) }
+        }
+    }
+    if (-not $ipcReady) { throw "Visible GUI did not expose functioning Tauri commands over WebView2 (stage=webview-ipc reason=$ipcFailureReason)." }
 
     if ($Phase -eq 'seed') {
         try {

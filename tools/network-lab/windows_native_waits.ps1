@@ -83,7 +83,7 @@ function Invoke-CvrWebSocketOperation {
         $result = $task.GetAwaiter().GetResult()
         $watch.Stop()
         Write-Host (New-CvrNativeDiagnosticLine -Phase $phase -Event 'finish' -Stage $stage -ElapsedMs $watch.ElapsedMilliseconds -Outcome 'success' -TimedOut $false)
-        return $result
+        if ($Operation -eq 'receive') { return $result }
     } catch {
         $exception = $_.Exception
         if ($exception -is [AggregateException]) { $exception = $exception.GetBaseException() }
@@ -150,6 +150,69 @@ function Receive-CvrWebSocketMessage {
         EndOfMessage = [bool]$receiveResult.EndOfMessage
         MessageType = [Net.WebSockets.WebSocketMessageType]$receiveResult.MessageType
     }
+}
+
+function Receive-CvrWebSocketTextMessage {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][Net.WebSockets.WebSocket]$Socket,
+        [Parameter(Mandatory)][DateTime]$DeadlineUtc,
+        [ValidateRange(1024,1048576)][int]$BufferSize = 16384
+    )
+    $stream = [IO.MemoryStream]::new()
+    $messageType = $null
+    try {
+        do {
+            $frame = Receive-CvrWebSocketMessage -Socket $Socket -DeadlineUtc $DeadlineUtc -BufferSize $BufferSize
+            if ($frame.MessageType -eq [Net.WebSockets.WebSocketMessageType]::Close) {
+                throw 'WebSocket closed before the text message was complete.'
+            }
+            if ($frame.MessageType -ne [Net.WebSockets.WebSocketMessageType]::Text) {
+                throw 'WebSocket returned a non-text frame for a CDP message.'
+            }
+            if ($frame.Buffer -isnot [byte[]] -or $frame.Count -lt 0 -or $frame.Count -gt $frame.Buffer.Length) {
+                throw 'WebSocket returned invalid text frame data.'
+            }
+            if ($null -eq $messageType) {
+                $messageType = $frame.MessageType
+            } elseif ($frame.MessageType -ne $messageType) {
+                throw 'WebSocket changed message type during a fragmented message.'
+            }
+            $stream.Write($frame.Buffer, 0, $frame.Count)
+        } while (-not $frame.EndOfMessage)
+        $utf8 = [Text.UTF8Encoding]::new($false, $true)
+        return $utf8.GetString($stream.ToArray())
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Receive-CvrWebSocketJsonMessage {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][Net.WebSockets.WebSocket]$Socket,
+        [Parameter(Mandatory)][DateTime]$DeadlineUtc,
+        [ValidateRange(1024,1048576)][int]$BufferSize = 16384
+    )
+    $messageText = Receive-CvrWebSocketTextMessage -Socket $Socket -DeadlineUtc $DeadlineUtc -BufferSize $BufferSize
+    return (ConvertFrom-Json -InputObject $messageText -ErrorAction Stop)
+}
+
+function Invoke-CvrCdpRequest {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][Net.WebSockets.WebSocket]$Socket,
+        [Parameter(Mandatory)][byte[]]$PacketBytes,
+        [Parameter(Mandatory)][long]$ExpectedId,
+        [Parameter(Mandatory)][DateTime]$DeadlineUtc,
+        [ValidateRange(1024,1048576)][int]$BufferSize = 16384
+    )
+    Send-CvrWebSocketMessage -Socket $Socket -Bytes $PacketBytes -MessageType ([Net.WebSockets.WebSocketMessageType]::Text) -DeadlineUtc $DeadlineUtc
+    while ([DateTime]::UtcNow -lt $DeadlineUtc) {
+        $reply = Receive-CvrWebSocketJsonMessage -Socket $Socket -DeadlineUtc $DeadlineUtc -BufferSize $BufferSize
+        if ($reply.id -eq $ExpectedId) { return $reply }
+    }
+    throw [TimeoutException]::new('CDP request response exceeded its absolute deadline.')
 }
 
 function Close-CvrWebSocketWithDeadline {
