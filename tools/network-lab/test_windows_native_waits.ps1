@@ -22,6 +22,20 @@ using System.Threading.Tasks;
 
 public sealed class StcvrcNativeWaitFixture : WebSocket
 {
+    private readonly string[] _receiveChunks;
+    private int _nextReceiveChunk;
+
+    public StcvrcNativeWaitFixture()
+    {
+        _receiveChunks = null;
+    }
+
+    public StcvrcNativeWaitFixture(string[] receiveChunks)
+    {
+        _receiveChunks = receiveChunks;
+        _nextReceiveChunk = 0;
+    }
+
     private static Task<T> Pending<T>(CancellationToken token)
     {
         var completion = new TaskCompletionSource<T>();
@@ -50,7 +64,16 @@ public sealed class StcvrcNativeWaitFixture : WebSocket
     }
     public override Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken cancellationToken)
     {
-        return Pending<WebSocketReceiveResult>(cancellationToken);
+        if (_receiveChunks == null || _nextReceiveChunk >= _receiveChunks.Length)
+            return Pending<WebSocketReceiveResult>(cancellationToken);
+
+        var bytes = System.Text.Encoding.UTF8.GetBytes(_receiveChunks[_nextReceiveChunk]);
+        if (bytes.Length > buffer.Count)
+            throw new InvalidOperationException("Fixture frame exceeds the requested receive segment.");
+        Array.Copy(bytes, 0, buffer.Array, buffer.Offset, bytes.Length);
+        _nextReceiveChunk++;
+        var endOfMessage = _nextReceiveChunk == _receiveChunks.Length;
+        return Task.FromResult(new WebSocketReceiveResult(bytes.Length, WebSocketMessageType.Text, endOfMessage));
     }
 }
 '@
@@ -84,6 +107,29 @@ Assert-BoundedTimeout -Name 'CDP receive' -Action {
     Receive-CvrWebSocketMessage -Socket $socket -DeadlineUtc $deadline
 }
 $socket.Dispose()
+
+$expectedMessage = '{"id":7,"method":"Runtime.evaluate"}'
+$chunks = [string[]]@('{"id":7,','"method":"Runtime.evaluate"}')
+$socket = [StcvrcNativeWaitFixture]::new($chunks)
+$assembledMessage = [Text.StringBuilder]::new()
+try {
+    do {
+        $frame = Receive-CvrWebSocketMessage -Socket $socket -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(3))
+        if (-not ($frame.PSObject.Properties.Name -contains 'Buffer')) {
+            throw 'Expected behavior RED: bounded WebSocket receive did not preserve the receive buffer.'
+        }
+        if ($frame.MessageType -ne [Net.WebSockets.WebSocketMessageType]::Text -or
+            $frame.Count -lt 0 -or $frame.Count -gt $frame.Buffer.Length) {
+            throw 'Bounded WebSocket receive returned invalid frame metadata.'
+        }
+        [void]$assembledMessage.Append([Text.Encoding]::UTF8.GetString($frame.Buffer, 0, $frame.Count))
+    } while (-not $frame.EndOfMessage)
+    if ($assembledMessage.ToString() -cne $expectedMessage) {
+        throw 'Bounded WebSocket receive changed fragmented CDP message bytes.'
+    }
+} finally {
+    $socket.Dispose()
+}
 
 $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 $listener.Start()
