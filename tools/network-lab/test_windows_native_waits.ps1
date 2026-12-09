@@ -118,8 +118,10 @@ try {
         if (-not ($frame.PSObject.Properties.Name -contains 'Buffer')) {
             throw 'Expected behavior RED: bounded WebSocket receive did not preserve the receive buffer.'
         }
-        if ($frame.MessageType -ne [Net.WebSockets.WebSocketMessageType]::Text -or
-            $frame.Count -lt 0 -or $frame.Count -gt $frame.Buffer.Length) {
+        if ($frame.Buffer -isnot [byte[]] -or
+            $frame.MessageType -ne [Net.WebSockets.WebSocketMessageType]::Text -or
+            $frame.Count -lt 0 -or $frame.Count -gt $frame.Buffer.Length -or
+            $frame.EndOfMessage -isnot [bool]) {
             throw 'Bounded WebSocket receive returned invalid frame metadata.'
         }
         [void]$assembledMessage.Append([Text.Encoding]::UTF8.GetString($frame.Buffer, 0, $frame.Count))

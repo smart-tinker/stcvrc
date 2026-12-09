@@ -266,9 +266,17 @@ try {
             $null = Get-CvrIdlePackageStageBinding -StageRoot $expectedRoot -ExpectedStageRoot $expectedRoot -ExpectedPackageManifestSha256 $wrongPin
         } catch { $wrongDigestRejected = $true }
         Assert-StageTest $wrongDigestRejected 'Wrong external source-manifest SHA256 reached stage handoff.'
-        $binding = Get-CvrIdlePackageStageBinding -StageRoot $expectedRoot -ExpectedStageRoot $expectedRoot -ExpectedPackageManifestSha256 $manifestSha
-        Assert-StageTest ($binding.SourceManifestSha256 -ceq $manifestSha -and $binding.OpenFiles.Count -eq 10) 'Verified package did not bind all listed files.'
-        foreach ($handle in $binding.OpenFiles) { $handle.Dispose() }
+        $binding = $null
+        try {
+            $binding = Get-CvrIdlePackageStageBinding -StageRoot $expectedRoot -ExpectedStageRoot $expectedRoot -ExpectedPackageManifestSha256 $manifestSha
+            Assert-StageTest ($binding.SourceManifestSha256 -ceq $manifestSha -and $binding.OpenFiles.Count -eq 11) 'Verified package did not bind the manifest and every listed file.'
+        } finally {
+            if ($binding) {
+                foreach ($handle in $binding.OpenFiles) {
+                    try { $handle.Dispose() } catch { }
+                }
+            }
+        }
 
         $tamperPath = Join-Path $stageRoot 'payload\verge-mihomo.exe'
         $tampered = [IO.File]::Open($tamperPath, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::Read)

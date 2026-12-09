@@ -140,9 +140,15 @@ function Receive-CvrWebSocketMessage {
         [ValidateRange(1024,1048576)][int]$BufferSize = 16384
     )
     $bytes = New-Object byte[] $BufferSize
-    Invoke-CvrWebSocketOperation -Socket $Socket -DeadlineUtc $DeadlineUtc -Operation 'receive' -StartOperation {
+    $receiveResult = Invoke-CvrWebSocketOperation -Socket $Socket -DeadlineUtc $DeadlineUtc -Operation 'receive' -StartOperation {
         param($token)
         $Socket.ReceiveAsync([ArraySegment[byte]]::new($bytes),$token)
+    }
+    return [PSCustomObject]@{
+        Buffer = $bytes
+        Count = [int]$receiveResult.Count
+        EndOfMessage = [bool]$receiveResult.EndOfMessage
+        MessageType = [Net.WebSockets.WebSocketMessageType]$receiveResult.MessageType
     }
 }
 
