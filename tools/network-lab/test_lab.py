@@ -278,7 +278,11 @@ class LabTests(unittest.TestCase):
             kwargs["stdout"].flush()
             return process
 
-        with mock.patch.object(lab, "backend", side_effect=fake_backend):
+        with mock.patch.object(lab, "backend", side_effect=fake_backend), mock.patch.object(
+            lab,
+            "select_ports",
+            side_effect=AssertionError("log-tail test must not allocate live ports"),
+        ):
             with mock.patch.object(lab, "probe", return_value="DIRECT"):
                 with mock.patch.object(lab, "check_ports_available"):
                     with mock.patch.object(lab.subprocess, "run", side_effect=fake_run):
