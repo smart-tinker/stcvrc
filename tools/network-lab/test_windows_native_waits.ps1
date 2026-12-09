@@ -161,7 +161,8 @@ try {
     $socket.Dispose()
 }
 
-$unicodeReply = '{"id":77,"result":{"result":{"value":"café"}}}'
+$expectedUnicodeValue = 'caf' + [char]0x00E9
+$unicodeReply = '{"id":77,"result":{"result":{"value":"' + $expectedUnicodeValue + '"}}}'
 $unicodeBytes = [Text.Encoding]::UTF8.GetBytes($unicodeReply)
 $accentOffset = [Array]::IndexOf($unicodeBytes, [byte]0xC3)
 if ($accentOffset -lt 0 -or $accentOffset + 1 -ge $unicodeBytes.Length -or $unicodeBytes[$accentOffset + 1] -ne [byte]0xA9) {
@@ -180,7 +181,7 @@ $socket = [StcvrcNativeWaitFixture]::new($unicodeChunks)
 try {
     $requestBytes = [Text.Encoding]::UTF8.GetBytes('{"id":77,"method":"Runtime.evaluate"}')
     $reply = Invoke-CvrCdpRequest -Socket $socket -PacketBytes $requestBytes -ExpectedId 77 -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(3))
-    if ($reply.result.result.value -cne 'café') {
+    if ($reply.result.result.value -cne $expectedUnicodeValue) {
         throw 'CDP receive changed a UTF-8 scalar split across WebSocket frames.'
     }
 } finally {
