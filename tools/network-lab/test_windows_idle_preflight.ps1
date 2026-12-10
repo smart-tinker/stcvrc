@@ -3022,6 +3022,89 @@ exit ([int]$operatorExitCode)
             @($blockedEntryMessages | Where-Object { $_ -cne 'CVR runtime mutation is blocked because process stop was not proven.' }).Count -eq 0 -and
             $blockedMutationUnchanged
         ) 'An action or rollback entry failed to honor the unconfirmed-stop latch before its first target write or launch.'
+        $legacyGuardFixture = $null
+        $legacyGuardFixtureBefore = $script:legacyStateFixture
+        $legacyGuardLatchBefore = $script:cvrRuntimeMutationBlocked
+        try {
+            $script:cvrRuntimeMutationBlocked = $false
+            $legacyGuardFixture = New-CvrSyntheticLegacyPreimage
+            $script:legacyStateFixture = $legacyGuardFixture
+            $mutateSyntheticLegacyState = {
+                foreach ($entry in @($legacyGuardFixture.state.files)) {
+                    $text = '{"fixture":"' + [string]$legacyGuardFixture.fixtureId + '","phase":"mutated"}' + [Environment]::NewLine
+                    [IO.File]::WriteAllBytes([string]$entry.path, [Text.UTF8Encoding]::new($false).GetBytes($text))
+                    $acl = Get-Acl -LiteralPath ([string]$entry.path)
+                    $acl.SetAccessRuleProtection($true, $true)
+                    Set-Acl -LiteralPath ([string]$entry.path) -AclObject $acl
+                }
+                foreach ($entry in @($legacyGuardFixture.state.registry)) {
+                    $changedData = 'STCVRC-fixture-changed-{0}-{1}-{2}' -f [string]$legacyGuardFixture.fixtureId, [string]$entry.hive, [string]$entry.name
+                    Set-CvrLegacyRunValue -Hive ([string]$entry.hive) -Name ([string]$entry.name) -Kind ([string]$entry.kind) -Data $changedData
+                }
+                $changedState = Get-CvrLegacyState
+                $fileChangesPresent = $true
+                for ($index = 0; $index -lt $legacyGuardFixture.state.files.Count; $index++) {
+                    $before = $legacyGuardFixture.state.files[$index]
+                    $after = $changedState.files[$index]
+                    if (-not $after.present -or $after.bytes -ceq $before.bytes -or $after.sddl -ceq $before.sddl) {
+                        $fileChangesPresent = $false
+                    }
+                }
+                $runChangesPresent = $true
+                for ($index = 0; $index -lt $legacyGuardFixture.state.registry.Count; $index++) {
+                    $before = $legacyGuardFixture.state.registry[$index]
+                    $after = $changedState.registry[$index]
+                    if (-not $after.present -or $after.data -ceq $before.data) { $runChangesPresent = $false }
+                }
+                if (-not $fileChangesPresent -or -not $runChangesPresent) {
+                    throw 'Synthetic legacy transaction did not change both files, ACLs, and Run values.'
+                }
+                $legacyGuardFixture | Add-Member -MemberType NoteProperty -Name 'ChangedState' -Value $changedState -Force
+            }.GetNewClosure()
+            $legacyTransactionCallback = {
+                param($mutator, [bool]$markStopUnconfirmed)
+                $action = {
+                    & $mutator
+                    if ($markStopUnconfirmed) { Set-CvrRuntimeStopUnconfirmed }
+                    throw 'synthetic action failure after legacy state mutation'
+                }.GetNewClosure()
+                $failureText = $null
+                try {
+                    $null = Invoke-CvrStateTransaction -Phase 'synthetic legacy transaction' -HelperVersion '2.5.8' -InstallDirectory '' -Action $action
+                } catch { $failureText = [string]$_.Exception.Message }
+                [PSCustomObject]@{
+                    Failure = $failureText
+                    State = (Get-CvrLegacyState)
+                }
+            }.GetNewClosure()
+
+            $callbackContext = Get-CvrIdleCallbackFunctionContext
+            $ordinaryLegacyResult = Invoke-CvrIdleCallback -Callback $legacyTransactionCallback -FunctionContext $callbackContext -Arguments @($mutateSyntheticLegacyState, $false)
+            Assert-PreflightTest (
+                $ordinaryLegacyResult.Succeeded -and @($ordinaryLegacyResult.Output).Count -eq 1 -and
+                [string]$ordinaryLegacyResult.Output[0].Failure -ceq 'CVR synthetic legacy transaction failed after its preimages were restored: synthetic action failure after legacy state mutation'
+            ) 'Ordinary legacy transaction did not restore its exact preimage after an action failure.'
+            Assert-CvrLegacyState -Expected $legacyGuardFixture.state -Phase 'ordinary synthetic legacy rollback'
+
+            $blockedLegacyResult = Invoke-CvrIdleCallback -Callback $legacyTransactionCallback -FunctionContext $callbackContext -Arguments @($mutateSyntheticLegacyState, $true)
+            Assert-PreflightTest (
+                $blockedLegacyResult.Succeeded -and @($blockedLegacyResult.Output).Count -eq 1 -and
+                [string]$blockedLegacyResult.Output[0].Failure -like 'CVR synthetic legacy transaction rollback failed;*' -and
+                [string]$blockedLegacyResult.Output[0].Failure -like '*CVR runtime mutation is blocked because process stop was not proven.*'
+            ) 'Unconfirmed-stop legacy rollback was not refused before the first legacy write.'
+            Assert-CvrLegacyState -Expected $legacyGuardFixture.ChangedState -Phase 'blocked legacy rollback preserves changed files ACLs and Run values'
+            Write-Output 'idle-preflight-fixture: ordinary-and-stop-unconfirmed-legacy-rollback-passed'
+        } finally {
+            $script:cvrRuntimeMutationBlocked = $false
+            $legacyCleanupFailed = $false
+            if ($legacyGuardFixture) {
+                try { Remove-CvrSyntheticLegacyPreimage -Fixture $legacyGuardFixture }
+                catch { $legacyCleanupFailed = $true }
+            }
+            $script:legacyStateFixture = $legacyGuardFixtureBefore
+            $script:cvrRuntimeMutationBlocked = $legacyGuardLatchBefore
+            if ($legacyCleanupFailed) { throw 'Synthetic legacy rollback-latch cleanup failed.' }
+        }
         Write-Output 'idle-preflight-fixture: job-object-normal-exit-timeout-tree-stop-unowned-refusal-and-first-write-latches-passed'
     } finally {
         $runtimeCleanupFailureCount = 0

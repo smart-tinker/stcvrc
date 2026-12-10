@@ -1452,7 +1452,7 @@ function Get-CvrRuntimeProcessSnapshot {
             Raw=$row
         })
     }
-    return ,$records.ToArray()
+    return $records.ToArray()
 }
 
 function Get-CvrRuntimeProcessOwnerSid {
@@ -1632,7 +1632,7 @@ function Get-CvrRuntimeProcessTree {
             $added = $true
         }
     }
-    return ,$identities.ToArray()
+    return $identities.ToArray()
 }
 
 function Stop-CvrRuntimeProcessTree {

@@ -188,6 +188,11 @@ function Assert-CvrInstallerChangedLegacyPreimage {
 
 function Restore-CvrLegacyState {
     param($State)
+    $runtimeMutationLatch = Get-Variable -Name cvrRuntimeMutationBlocked -Scope Script -ErrorAction Ignore
+    if ($null -ne $runtimeMutationLatch -and
+        ($runtimeMutationLatch.Value -isnot [bool] -or [bool]$runtimeMutationLatch.Value)) {
+        throw 'CVR runtime mutation is blocked because process stop was not proven.'
+    }
     $windowStateRoot = [IO.Path]::GetFullPath((Join-Path $env:APPDATA 'io.github.clash-verge-rev.clash-verge-rev'))
     $expectedPaths = @(
         (Join-Path $windowStateRoot 'window-state.json'),

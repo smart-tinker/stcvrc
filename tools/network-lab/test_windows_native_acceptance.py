@@ -589,15 +589,45 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         overlay = runtime.split("function Invoke-CvrOverlayReinstallAction", 1)[1].split(
             "\nfunction ", 1
         )[0]
+        runtime_start = runtime.split("function Start-CvrRuntimeJob", 1)[1].split(
+            "\nfunction Complete-CvrRuntimeJob", 1
+        )[0]
         for assertion in (
-            "Start-Process -FilePath $guiPath -PassThru",
-            "$installerPaths['2.5.10']",
-            "'/UPDATE'",
-            "Expected the pinned CVR GUI process to exit during overlay",
+            "Start-CvrRuntimeJob -Role 'overlay-gui-2.5.10'",
+            "if ($guiJob.Job.RootHasExited)",
+            "if (-not $guiJob.Job.RootHasExited)",
+            "$installerJob = Start-CvrRuntimeJob -Role 'installer-2.5.10' -InstallerArguments @('/S','/P','/UPDATE','/NS')",
+            "Complete-CvrRuntimeJob -Process $installerJob",
+            "if ($guiExitUtc -lt $installerJob.Job.StartedUtc",
+            "$guiExitUtc -ge $installerResult.RootExitUtc",
+            "WaitForTree(5000)",
+            "if (-not $guiResult.TreeStopped)",
+            "$guiResult.TimedOut",
+            "Close-CvrRuntimeJob -Process $installerJob",
+            "Close-CvrRuntimeJob -Process $guiJob",
+            "Get-FileHash -LiteralPath $guiPath -Algorithm SHA256",
             "Get-InstalledCvrDirectory -ExpectedVersion '2.5.10'",
         ):
             with self.subTest(assertion=assertion):
                 self.assertIn(assertion, overlay)
+        self.assertLess(
+            overlay.index("Start-CvrRuntimeJob -Role 'overlay-gui-2.5.10'"),
+            overlay.index("Start-CvrRuntimeJob -Role 'installer-2.5.10'"),
+        )
+        self.assertNotIn("Start-Process", overlay)
+        for assertion in (
+            "'installer-2.5.10' {",
+            "$version = '2.5.10'; $pinName = 'updateInstaller'; $timeoutSeconds = 120",
+            "$path = [string]$script:installerPaths[$version]",
+            "Pinned update installer path changed.",
+            "Get-CvrRuntimeExpectedPin -Name $pinName",
+            "Assert-CvrRuntimeFilePin -Path $path -ExpectedSha256 ([string]$expectedSha)",
+            "'overlay-gui-2.5.10' {",
+            "$expectedGui = if ($script:idleTargetRuntime)",
+            "Assert-CvrRuntimeFilePin -Path $path -ExpectedSha256 $expectedGui",
+        ):
+            with self.subTest(assertion=assertion):
+                self.assertIn(assertion, runtime_start)
         action = operator.split("ActionScript = {", 1)[1].split("CandidateCheckScript = {", 1)[0]
         first_core = action.index("Install-CandidateCore -InstallDirectory $install2510")
         overlay_call = action.index("Invoke-CvrOverlayReinstall -InstallDirectory $install2510")
