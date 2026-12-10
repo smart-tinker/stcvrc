@@ -208,11 +208,20 @@ function Invoke-CvrCdpRequest {
         [ValidateRange(1024,1048576)][int]$BufferSize = 16384
     )
     Send-CvrWebSocketMessage -Socket $Socket -Bytes $PacketBytes -MessageType ([Net.WebSockets.WebSocketMessageType]::Text) -DeadlineUtc $DeadlineUtc
-    while ([DateTime]::UtcNow -lt $DeadlineUtc) {
+    while ($true) {
+        if ([DateTime]::UtcNow -ge $DeadlineUtc) {
+            $script:nativeWaitTimedOut = $true
+            try { $Socket.Abort() } catch {}
+            throw [TimeoutException]::new('CDP request response exceeded its absolute deadline.')
+        }
         $reply = Receive-CvrWebSocketJsonMessage -Socket $Socket -DeadlineUtc $DeadlineUtc -BufferSize $BufferSize
+        if ([DateTime]::UtcNow -ge $DeadlineUtc) {
+            $script:nativeWaitTimedOut = $true
+            try { $Socket.Abort() } catch {}
+            throw [TimeoutException]::new('CDP request response exceeded its absolute deadline.')
+        }
         if ($reply.id -eq $ExpectedId) { return $reply }
     }
-    throw [TimeoutException]::new('CDP request response exceeded its absolute deadline.')
 }
 
 function Close-CvrWebSocketWithDeadline {
@@ -239,74 +248,67 @@ function Wait-CvrProcessWithDeadline {
     Write-Host (New-CvrNativeDiagnosticLine -Phase $phase -Event 'start' -Stage 'process-cleanup' -Outcome 'running')
     $processId = [int]$Process.Id
     $timedOut = $false
-    $treeKillSucceeded = $false
+    $taskkillReportedSuccess = $false
+    $rootExited = $false
     try {
         $Process.Refresh()
         if (-not $Process.HasExited) {
             $timedOut = -not [bool]$Process.WaitForExit($TimeoutMilliseconds)
         }
-        if (-not $timedOut) {
+        if ($timedOut) {
+            $cleanupWatch = [Diagnostics.Stopwatch]::StartNew()
+            $killer = $null
+            try {
+                $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+                $killer = Start-Process -FilePath $taskkill -ArgumentList @('/PID',[string]$processId,'/T','/F') -PassThru -WindowStyle Hidden
+                $killerCompleted = [bool]$killer.WaitForExit($CleanupWaitMilliseconds)
+                if ($killerCompleted) {
+                    $taskkillReportedSuccess = ([int]$killer.ExitCode -eq 0)
+                } else {
+                    try { $killer.Kill() } catch {}
+                    try { $null = $killer.WaitForExit(250) } catch {}
+                }
+            } catch {
+                $taskkillReportedSuccess = $false
+            } finally {
+                if ($killer) { $killer.Dispose() }
+            }
             $Process.Refresh()
-            $childStopped = [bool]$Process.HasExited
-            $exitCode = if ($childStopped) { [Nullable[int]]$Process.ExitCode } else { $null }
-            $watch.Stop()
-            Write-Host (New-CvrNativeDiagnosticLine -Phase $phase -Event 'finish' -Stage 'process-cleanup' -ElapsedMs $watch.ElapsedMilliseconds -Outcome 'success' -ExitCode $exitCode -TimedOut $false)
-            return [pscustomobject]@{
-                processId = $processId
-                timedOut = $false
-                childStopped = $childStopped
-                treeKillSucceeded = $true
-                exitCode = $exitCode
-                elapsedMs = [long]$watch.ElapsedMilliseconds
+            if (-not $Process.HasExited) {
+                $remaining = [int][Math]::Max(0,$CleanupWaitMilliseconds - [int]$cleanupWatch.ElapsedMilliseconds)
+                if ($remaining -gt 0) { try { $null = $Process.WaitForExit($remaining) } catch {} }
+            }
+            $Process.Refresh()
+            if (-not $Process.HasExited) {
+                try { $Process.Kill() } catch {}
+                $remaining = [int][Math]::Max(0,$CleanupWaitMilliseconds - [int]$cleanupWatch.ElapsedMilliseconds)
+                if ($remaining -gt 0) { try { $null = $Process.WaitForExit($remaining) } catch {} }
+                $Process.Refresh()
             }
         }
-
-        $cleanupWatch = [Diagnostics.Stopwatch]::StartNew()
-        $killer = $null
-        try {
-            $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
-            $killer = Start-Process -FilePath $taskkill -ArgumentList @('/PID',[string]$processId,'/T','/F') -PassThru -WindowStyle Hidden
-            $killerCompleted = [bool]$killer.WaitForExit($CleanupWaitMilliseconds)
-            if ($killerCompleted) {
-                $treeKillSucceeded = ([int]$killer.ExitCode -eq 0)
-            } else {
-                try { $killer.Kill() } catch {}
-                try { $null = $killer.WaitForExit(250) } catch {}
-            }
-        } catch {
-            $treeKillSucceeded = $false
-        } finally {
-            if ($killer) { $killer.Dispose() }
-        }
-
         $Process.Refresh()
-        if (-not $Process.HasExited) {
-            $remaining = [int][Math]::Max(0,$CleanupWaitMilliseconds - [int]$cleanupWatch.ElapsedMilliseconds)
-            if ($remaining -gt 0) { try { $null = $Process.WaitForExit($remaining) } catch {} }
-        }
-        $Process.Refresh()
-        if (-not $Process.HasExited) {
-            try { $Process.Kill() } catch {}
-            $remaining = [int][Math]::Max(0,$CleanupWaitMilliseconds - [int]$cleanupWatch.ElapsedMilliseconds)
-            if ($remaining -gt 0) { try { $null = $Process.WaitForExit($remaining) } catch {} }
-            $Process.Refresh()
-        }
-        $childStopped = [bool]$Process.HasExited -and [bool]$treeKillSucceeded
-        $exitCode = if ($Process.HasExited) { [Nullable[int]]$Process.ExitCode } else { $null }
+        $rootExited = [bool]$Process.HasExited
+        $exitCode = if ($rootExited) { [Nullable[int]]$Process.ExitCode } else { $null }
         $watch.Stop()
-        $outcome = if ($childStopped) { 'success' } else { 'failure' }
-        Write-Host (New-CvrNativeDiagnosticLine -Phase $phase -Event 'finish' -Stage 'process-cleanup' -ElapsedMs $watch.ElapsedMilliseconds -Outcome $outcome -ExitCode $exitCode -TimedOut $true)
+        $outcome = if ($rootExited) { 'success' } else { 'failure' }
+        Write-Host (New-CvrNativeDiagnosticLine -Phase $phase -Event 'finish' -Stage 'process-cleanup' -ElapsedMs $watch.ElapsedMilliseconds -Outcome $outcome -ExitCode $exitCode -TimedOut ([bool]$timedOut))
+        Write-Host ("STCVRC_PROCESS_CLEANUP phase=$phase rootExited=$rootExited childStopped=False treeKillSucceeded=False taskkillReportedSuccess=$taskkillReportedSuccess treeClosure=unconfirmed")
         return [pscustomobject]@{
             processId = $processId
-            timedOut = $true
-            childStopped = [bool]$childStopped
-            treeKillSucceeded = [bool]$treeKillSucceeded
+            timedOut = [bool]$timedOut
+            rootExited = [bool]$rootExited
+            childStopped = $false
+            treeKillSucceeded = $false
+            taskkillReportedSuccess = [bool]$taskkillReportedSuccess
+            treeClosure = 'unconfirmed'
             exitCode = $exitCode
             elapsedMs = [long]$watch.ElapsedMilliseconds
         }
     } catch {
+        try { $Process.Refresh(); $rootExited = [bool]$Process.HasExited } catch {}
         $watch.Stop()
         Write-Host (New-CvrNativeDiagnosticLine -Phase $phase -Event 'finish' -Stage 'process-cleanup' -ElapsedMs $watch.ElapsedMilliseconds -Outcome 'failure' -TimedOut ([bool]$timedOut))
+        Write-Host ("STCVRC_PROCESS_CLEANUP phase=$phase rootExited=$rootExited childStopped=False treeKillSucceeded=False taskkillReportedSuccess=$taskkillReportedSuccess treeClosure=unconfirmed")
         throw
     }
 }
