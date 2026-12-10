@@ -426,6 +426,7 @@ function Wait-ServiceReady {
     $deadline = [DateTime]::UtcNow.AddSeconds(45)
     $lastState = $null
     $lastError = $null
+    $deadlineExhausted = $false
     while ([DateTime]::UtcNow -lt $deadline) {
         try {
             $lastState = Invoke-CvrCommand -Command 'get_runtime_state' -DeadlineUtc $deadline
@@ -435,17 +436,18 @@ function Wait-ServiceReady {
                 [bool]$lastState.serviceUsable) { return $lastState }
         } catch { $lastError = $_.Exception.Message }
         $remainingMilliseconds = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalMilliseconds)
-        if ($remainingMilliseconds -le 0) { break }
+        if ($remainingMilliseconds -le 0) { $deadlineExhausted = $true; break }
         $sleepMilliseconds = [Math]::Min(700, $remainingMilliseconds)
         Start-Sleep -Milliseconds $sleepMilliseconds
     }
     $startupError = $null
-    if ([DateTime]::UtcNow -lt $deadline) {
+    if (-not $deadlineExhausted -and [DateTime]::UtcNow -lt $deadline) {
         try { $startupError = Invoke-CvrCommand -Command 'get_core_startup_error' -DeadlineUtc $deadline } catch { $startupError = $_.Exception.Message }
     }
     $stateText = ConvertTo-Json -InputObject $lastState -Compress -Depth 10
     $startupText = ConvertTo-Json -InputObject $startupError -Compress -Depth 10
-    throw "get_runtime_state never reached service ready; lastState=$stateText; lastReadError=$lastError; coreStartupError=$startupText"
+    $script:nativeWaitTimedOut = $true
+    throw [TimeoutException]::new("get_runtime_state never reached service ready before deadline; lastState=$stateText; lastReadError=$lastError; coreStartupError=$startupText")
 }
 function Assert-LiveServiceIdentity {
     param([switch]$AllowStopped)
