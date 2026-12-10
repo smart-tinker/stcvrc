@@ -423,16 +423,21 @@ function Wait-ServiceReady {
     $lastError = $null
     while ([DateTime]::UtcNow -lt $deadline) {
         try {
-            $lastState = Invoke-CvrCommand -Command 'get_runtime_state'
+            $lastState = Invoke-CvrCommand -Command 'get_runtime_state' -DeadlineUtc $deadline
             $lastError = $null
             if (([string]$lastState.mode).ToLowerInvariant() -eq 'service' -and
                 ([string]$lastState.service).ToLowerInvariant() -eq 'ready' -and
                 [bool]$lastState.serviceUsable) { return $lastState }
         } catch { $lastError = $_.Exception.Message }
-        Start-Sleep -Milliseconds 700
+        $remainingMilliseconds = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+        if ($remainingMilliseconds -le 0) { break }
+        $sleepMilliseconds = [Math]::Min(700, $remainingMilliseconds)
+        Start-Sleep -Milliseconds $sleepMilliseconds
     }
     $startupError = $null
-    try { $startupError = Invoke-CvrCommand -Command 'get_core_startup_error' } catch { $startupError = $_.Exception.Message }
+    if ([DateTime]::UtcNow -lt $deadline) {
+        try { $startupError = Invoke-CvrCommand -Command 'get_core_startup_error' -DeadlineUtc $deadline } catch { $startupError = $_.Exception.Message }
+    }
     $stateText = ConvertTo-Json -InputObject $lastState -Compress -Depth 10
     $startupText = ConvertTo-Json -InputObject $startupError -Compress -Depth 10
     throw "get_runtime_state never reached service ready; lastState=$stateText; lastReadError=$lastError; coreStartupError=$startupText"
