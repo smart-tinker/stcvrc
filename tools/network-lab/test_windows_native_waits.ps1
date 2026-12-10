@@ -450,4 +450,81 @@ Write-Host ("STCVRC_CASE issue=105 successfulWrongIdReplies=$red105ReplyCount ti
 if ($red103Failed -or $red105Failed) {
     throw 'Expected behavior RED: native wait cleanup/classification gaps remain (see separate issue=103 and issue=105 observations above).'
 }
+$readinessTokens = $null; $readinessParseErrors = $null
+$readinessAst = [System.Management.Automation.Language.Parser]::ParseInput($acceptanceSource, [ref]$readinessTokens, [ref]$readinessParseErrors)
+if ($readinessParseErrors.Count -gt 0) { throw 'Readiness source parse failed.' }
+$waitAst = $readinessAst.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Wait-ServiceReady' }, $true)
+if (-not $waitAst) { throw 'Expected behavior RED: Wait-ServiceReady is missing.' }
+$waitText = $waitAst.Extent.Text
+$deadlineAnchor = '$deadline = [DateTime]::UtcNow.AddSeconds(45)'
+if (-not $waitText.Contains($deadlineAnchor)) { throw 'Expected behavior RED: readiness deadline anchor changed.' }
+# Exercise the source function with only its 45-second budget shortened for a fast deterministic fixture.
+Invoke-Expression ($waitText.Replace($deadlineAnchor, '$deadline = [DateTime]::UtcNow.AddMilliseconds(80)'))
+
+$script:readinessMode = 'late-reply'
+$script:readinessCalls = @()
+$script:readinessSleeps = @()
+function Invoke-CvrCommand {
+    param([string]$Command, [DateTime]$DeadlineUtc = [DateTime]::MinValue)
+    $script:readinessCalls += [PSCustomObject]@{ command=$Command; deadlineUtc=$DeadlineUtc; calledUtc=[DateTime]::UtcNow }
+    if ($Command -eq 'get_runtime_state') {
+        if ($script:readinessMode -eq 'ready') { return [PSCustomObject]@{ mode='service'; service='ready'; serviceUsable=$true } }
+        if ($script:readinessMode -eq 'unready') { [Threading.Thread]::Sleep(5) }
+        else {
+            [Threading.Thread]::Sleep(120)
+            if ($DeadlineUtc -ne [DateTime]::MinValue -and [DateTime]::UtcNow -ge $DeadlineUtc) {
+                throw [TimeoutException]::new('Synthetic readiness reply exceeded its deadline.')
+            }
+        }
+        return [PSCustomObject]@{ mode='service'; service='starting'; serviceUsable=$false }
+    }
+    if ($Command -eq 'get_core_startup_error') { return 'synthetic diagnostic' }
+    throw 'Unexpected readiness command.'
+}
+function Start-Sleep {
+    param([int]$Milliseconds)
+    $script:readinessSleeps += $Milliseconds
+    [Threading.Thread]::Sleep($Milliseconds)
+}
+
+$watch = [Diagnostics.Stopwatch]::StartNew()
+$lateThrew = $false
+try { $null = Wait-ServiceReady } catch { $lateThrew = $true }
+$watch.Stop()
+$latePoll = @($script:readinessCalls | Where-Object { $_.command -eq 'get_runtime_state' })
+$lateDiagnostic = @($script:readinessCalls | Where-Object { $_.command -eq 'get_core_startup_error' })
+$lateBudget = ($latePoll.Count -eq 1 -and $latePoll[0].deadlineUtc -ne [DateTime]::MinValue)
+$latePass = ($lateThrew -and $lateBudget -and $lateDiagnostic.Count -eq 0 -and
+    $script:readinessSleeps.Count -eq 0 -and $watch.Elapsed.TotalSeconds -lt 1.5)
+Write-Host ("STCVRC_CASE issue=101 case=late-reply budgetForwarded=$lateBudget diagnosticCallsAfterDeadline=$($lateDiagnostic.Count) pollSleeps=$($script:readinessSleeps.Count) elapsedMs=$($watch.ElapsedMilliseconds) result=$(if ($latePass) { 'PASS' } else { 'RED' })")
+
+$script:readinessMode = 'unready'
+$script:readinessCalls = @()
+$script:readinessSleeps = @()
+$unreadyThrew = $false
+try { $null = Wait-ServiceReady } catch { $unreadyThrew = $true }
+$unreadyPoll = @($script:readinessCalls | Where-Object { $_.command -eq 'get_runtime_state' })
+$unreadyDiagnostic = @($script:readinessCalls | Where-Object { $_.command -eq 'get_core_startup_error' })
+$sleepWithinBudget = ($script:readinessSleeps.Count -eq 1 -and
+    $script:readinessSleeps[0] -gt 0 -and $script:readinessSleeps[0] -le 80)
+$unreadyBudget = ($unreadyPoll.Count -eq 1 -and $unreadyPoll[0].deadlineUtc -ne [DateTime]::MinValue)
+$sleepPass = ($unreadyThrew -and $unreadyBudget -and $sleepWithinBudget -and $unreadyDiagnostic.Count -eq 0)
+Write-Host ("STCVRC_CASE issue=101 case=bounded-poll-sleep budgetForwarded=$unreadyBudget sleepMs=$(if ($script:readinessSleeps.Count) { $script:readinessSleeps[0] } else { 0 }) diagnosticCallsAfterDeadline=$($unreadyDiagnostic.Count) result=$(if ($sleepPass) { 'PASS' } else { 'RED' })")
+
+$script:readinessMode = 'ready'
+$script:readinessCalls = @()
+$script:readinessSleeps = @()
+$readyThrew = $false
+$readyState = $null
+try { $readyState = Wait-ServiceReady } catch { $readyThrew = $true }
+$readyPoll = @($script:readinessCalls | Where-Object { $_.command -eq 'get_runtime_state' })
+$readyBudget = ($readyPoll.Count -eq 1 -and $readyPoll[0].deadlineUtc -ne [DateTime]::MinValue)
+$readyPass = (-not $readyThrew -and $readyState -and $readyState.service -eq 'ready' -and
+    [bool]$readyState.serviceUsable -and $readyBudget -and $script:readinessSleeps.Count -eq 0)
+Write-Host ("STCVRC_CASE issue=101 case=ready-success budgetForwarded=$readyBudget stateReady=$([bool]($readyState -and $readyState.service -eq 'ready')) result=$(if ($readyPass) { 'PASS' } else { 'RED' })")
+
+if (-not $latePass -or -not $sleepPass -or -not $readyPass) {
+    throw 'Expected behavior RED: Wait-ServiceReady does not share its absolute deadline with WebView polls, poll sleep, and startup diagnostics.'
+}
+
 Write-Host 'Native CDP deadlines, process cleanup state, and sanitized phase diagnostics passed.'
