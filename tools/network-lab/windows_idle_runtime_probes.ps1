@@ -482,7 +482,17 @@ function Invoke-CvrRuntimeProbeHttp {
     $script:httpPhase = 'proxy-bypass'
     if ($proxy.IsBypassed($target)) { Stop-CvrRuntimeProbe 'http-response' }
     $script:httpPhase = 'assembly-load'
-    try { $null = [Reflection.Assembly]::Load('System.Net.Http') } catch { Stop-CvrRuntimeProbe 'http-response' }
+    $httpAssemblyName = 'System.Net.Http, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a'
+    try {
+        $httpAssembly = [Reflection.Assembly]::Load($httpAssemblyName)
+        if (-not $httpAssembly -or -not $httpAssembly.GlobalAssemblyCache -or
+            [string]$httpAssembly.FullName -cne $httpAssemblyName) {
+            Stop-CvrRuntimeProbe 'http-response'
+        }
+    } catch {
+        if ($_.Exception.Message -match '^CVR_RUNTIME_PROBE:') { throw }
+        Stop-CvrRuntimeProbe 'http-response'
+    }
     $script:httpPhase = 'handler-setup'
     $handler = [Net.Http.HttpClientHandler]::new()
     $handler.UseProxy = $true
