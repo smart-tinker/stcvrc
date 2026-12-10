@@ -834,7 +834,8 @@ param(
     [Parameter(Mandatory=$true)][string]$HttpCountPath,
     [Parameter(Mandatory=$true)][string]$DnsCountPath,
     [Parameter(Mandatory=$true)][string]$Challenge,
-    [Parameter(Mandatory=$true)][string]$NoDnsResponsePath
+    [Parameter(Mandatory=$true)][string]$NoDnsResponsePath,
+    [string]$ExpectedTarget = ''
 )
 $ErrorActionPreference = 'Stop'
 $tcp = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
@@ -866,7 +867,9 @@ try {
                 $headerText = [Text.Encoding]::ASCII.GetString($header.ToArray())
                 if ($Role -ceq 'Core') {
                     $expectedHeader = '(?im)^X-CVR-Probe-Challenge:\s*' + [regex]::Escape($Challenge) + '\s*$'
-                    if ($headerText -cmatch $expectedHeader) { $body = 'core-probe:' + $Challenge } else { $body = 'core-invalid-request' }
+                    $requestLine = [regex]::Split($headerText, '\r\n', 2)[0]
+                    $expectedRequestLine = 'GET ' + $ExpectedTarget + ' HTTP/1.1'
+                    if ($requestLine -ceq $expectedRequestLine -and $headerText -cmatch $expectedHeader) { $body = 'core-probe:' + $Challenge } else { $body = 'core-invalid-request' }
                     $httpCount++
                     [IO.File]::WriteAllText($HttpCountPath,[string]$httpCount,[Text.UTF8Encoding]::new($false))
                 } else {
@@ -927,7 +930,8 @@ param(
     [Parameter(Mandatory=$true)][string]$DnsCountPath,
     [Parameter(Mandatory=$true)][string]$Challenge,
     [Parameter(Mandatory=$true)][string]$NoDnsResponsePath,
-    [Parameter(Mandatory=$true)][string]$ChildPidPath
+    [Parameter(Mandatory=$true)][string]$ChildPidPath,
+    [Parameter(Mandatory=$true)][string]$ExpectedTarget
 )
 $ErrorActionPreference = 'Stop'
 function Quote-Arg([string]$Value) {
@@ -938,7 +942,8 @@ $parts = @(
     '-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File', (Quote-Arg $ServerPath),
     '-Role','Core','-PortsPath',(Quote-Arg $PortsPath),'-StopPath',(Quote-Arg $StopPath),
     '-HttpCountPath',(Quote-Arg $HttpCountPath),'-DnsCountPath',(Quote-Arg $DnsCountPath),
-    '-Challenge',(Quote-Arg $Challenge),'-NoDnsResponsePath',(Quote-Arg $NoDnsResponsePath)
+    '-Challenge',(Quote-Arg $Challenge),'-NoDnsResponsePath',(Quote-Arg $NoDnsResponsePath),
+    '-ExpectedTarget',(Quote-Arg $ExpectedTarget)
 )
 $startInfo = New-Object System.Diagnostics.ProcessStartInfo
 $startInfo.FileName = $PowerShellPath
@@ -982,7 +987,8 @@ exit $child.ExitCode
         '-PowerShellPath',$runtimeProbePowerShellPath,'-ServerPath',$runtimeProbeServerScript,
         '-PortsPath',$corePortsPath,'-StopPath',$coreStopPath,'-HttpCountPath',$coreHttpCountPath,
         '-DnsCountPath',$coreDnsCountPath,'-Challenge',$runtimeProbeChallenge,
-        '-NoDnsResponsePath',$noDnsResponsePath,'-ChildPidPath',$corePidPath
+        '-NoDnsResponsePath',$noDnsResponsePath,'-ChildPidPath',$corePidPath,
+        '-ExpectedTarget',('http://probe.invalid:{0}/direct-sentinel' -f [int]$sentinelPorts.tcpPort)
     )
     $null = $runtimeProbeProcesses.Add($serviceProcess)
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
@@ -1035,7 +1041,7 @@ exit $child.ExitCode
                 protocol = 'http'
                 proxyAddress = '127.0.0.1'
                 proxyPort = [int]$corePorts.tcpPort
-                url = ('http://127.0.0.1:{0}/direct-sentinel' -f [int]$sentinelPorts.tcpPort)
+                url = ('http://probe.invalid:{0}/direct-sentinel' -f [int]$sentinelPorts.tcpPort)
                 expectedStatus = 200
                 expectedBodySha256 = $expectedBodySha
                 timeoutMs = 3000
@@ -1065,103 +1071,47 @@ exit $child.ExitCode
     $probeTargetSnapshot = Get-PreflightTestSnapshot -Paths $probeTargetPaths
     $probeOutputCountsBefore = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
     Write-Output 'idle-preflight-fixture: before-core-owned-runtime-probes'
+    $loopbackBypassRequest = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $probeRequest -Depth 10 -Compress) -ErrorAction Stop
+    $loopbackBypassRequest.probes[1].url = ('http://127.0.0.1:{0}/direct-sentinel' -f [int]$sentinelPorts.tcpPort)
+    $coreHttpBeforeLoopbackBypass = [int][IO.File]::ReadAllText($coreHttpCountPath)
+    $sentinelHttpBeforeLoopbackBypass = [int][IO.File]::ReadAllText($sentinelHttpCountPath)
+    $loopbackBypass = Invoke-PreflightRuntimeProbeCase -Name 'loopback-http-bypass-refusal' -Request $loopbackBypassRequest
+    Assert-PreflightTest (
+        $loopbackBypass.ExitCode -eq 1 -and
+        [string]$loopbackBypass.Document.status -ceq 'FAIL' -and
+        [string]$loopbackBypass.Document.reason -ceq 'http-response' -and
+        [int]$loopbackBypass.Document.exitCode -eq 1 -and
+        [bool]$loopbackBypass.Document.timedOut -eq $false
+    ) 'Loopback proxy bypass was not refused before issuing HTTP traffic.'
+    Assert-PreflightTest (
+        [int][IO.File]::ReadAllText($coreHttpCountPath) -eq $coreHttpBeforeLoopbackBypass -and
+        [int][IO.File]::ReadAllText($sentinelHttpCountPath) -eq $sentinelHttpBeforeLoopbackBypass
+    ) 'Loopback proxy bypass contacted an HTTP listener.'
+    Write-Output 'idle-preflight-fixture: loopback-proxy-bypass-refusal-passed'
+
     $probePositive = Invoke-PreflightRuntimeProbeCase -Name 'positive-explicit-core-binding' -Request $probeRequest
     $probePositiveDoc = $probePositive.Document
-    $probeDiagnostic = [ordered]@{
-        phase='missing-receipt'; status='unknown'; reason='unknown'
-        receiptExit='unknown'; processExit='unknown'; timedOut='unknown'
-        probeCount=0; dnsCount=0; httpCount=0
-        dnsPassed='unknown'; httpPassed='unknown'
-        dnsPidMatch='unknown'; httpPidMatch='unknown'
-        dnsOwnerMatch='unknown'; httpOwnerMatch='unknown'
-        dnsCoreShaMatch='unknown'; httpCoreShaMatch='unknown'
-        corePinMatch='unknown'; guiPinMatch='unknown'; servicePinMatch='unknown'
-        serviceImageMatch='unknown'; challengeMatch='unknown'; stderrPresent='false'
+    $diagnosticStatus = 'unknown'
+    $diagnosticReason = 'unknown'
+    $diagnosticReceiptExit = 'unknown'
+    $diagnosticProcessExit = 'unknown'
+    if ($probePositiveDoc -is [PSCustomObject]) {
+        if ([string]$probePositiveDoc.status -cin @('PASS','FAIL')) { $diagnosticStatus = [string]$probePositiveDoc.status }
+        if ([string]$probePositiveDoc.reason -cin @('verified','stage-binding','input-protection','process-identity','listener-owner','input-invalid','dns-timeout','dns-response','http-timeout','http-response','internal')) {
+            $diagnosticReason = [string]$probePositiveDoc.reason
+        }
+        $receiptExit = $probePositiveDoc.PSObject.Properties['exitCode']
+        if ($receiptExit -and ($receiptExit.Value -is [int] -or $receiptExit.Value -is [long]) -and
+            [long]$receiptExit.Value -ge 0 -and [long]$receiptExit.Value -le 999) {
+            $diagnosticReceiptExit = [string]$receiptExit.Value
+        }
     }
     if (($probePositive.ExitCode -is [int] -or $probePositive.ExitCode -is [long]) -and
         [long]$probePositive.ExitCode -ge 0 -and [long]$probePositive.ExitCode -le 999) {
-        $probeDiagnostic.processExit = [string]$probePositive.ExitCode
+        $diagnosticProcessExit = [string]$probePositive.ExitCode
     }
-    if (-not [string]::IsNullOrEmpty([string]$probePositive.StdErr)) { $probeDiagnostic.stderrPresent = 'true' }
-    if ($probePositiveDoc -is [PSCustomObject]) {
-        if ([string]$probePositiveDoc.status -cin @('PASS','FAIL')) { $probeDiagnostic.status = [string]$probePositiveDoc.status }
-        if ([string]$probePositiveDoc.reason -cin @('verified','stage-binding','input-protection','process-identity','listener-owner','input-invalid','dns-timeout','dns-response','http-timeout','http-response','internal')) {
-            $probeDiagnostic.reason = [string]$probePositiveDoc.reason
-        }
-        $receiptExitProperty = $probePositiveDoc.PSObject.Properties['exitCode']
-        if ($receiptExitProperty -and
-            ($receiptExitProperty.Value -is [int] -or $receiptExitProperty.Value -is [long]) -and
-            [long]$receiptExitProperty.Value -ge 0 -and [long]$receiptExitProperty.Value -le 999) {
-            $probeDiagnostic.receiptExit = [string]$receiptExitProperty.Value
-        }
-        $timeoutProperty = $probePositiveDoc.PSObject.Properties['timedOut']
-        if ($timeoutProperty -and $timeoutProperty.Value -is [bool]) { $probeDiagnostic.timedOut = [string]$timeoutProperty.Value }
-        $probeRows = @($probePositiveDoc.probes)
-        $probeDiagnostic.probeCount = [Math]::Min($probeRows.Count,99)
-        $dnsRows = @($probeRows | Where-Object { $_ -and [string]$_.protocol -ceq 'dns' })
-        $httpRows = @($probeRows | Where-Object { $_ -and [string]$_.protocol -cin @('http','https') })
-        $probeDiagnostic.dnsCount = [Math]::Min($dnsRows.Count,99)
-        $probeDiagnostic.httpCount = [Math]::Min($httpRows.Count,99)
-        if ($dnsRows.Count -eq 1) {
-            if ($dnsRows[0].passed -is [bool]) { $probeDiagnostic.dnsPassed = [string]$dnsRows[0].passed }
-            if (($dnsRows[0].processId -is [int] -or $dnsRows[0].processId -is [long])) {
-                $probeDiagnostic.dnsPidMatch = [string]([long]$dnsRows[0].processId -eq [long]$coreEvidence.processId)
-            }
-            if (($dnsRows[0].listenerOwnerPid -is [int] -or $dnsRows[0].listenerOwnerPid -is [long])) {
-                $probeDiagnostic.dnsOwnerMatch = [string]([long]$dnsRows[0].listenerOwnerPid -eq [long]$coreEvidence.processId)
-            }
-            if ([string]$dnsRows[0].coreSha256 -match '^[0-9a-f]{64}$') {
-                $probeDiagnostic.dnsCoreShaMatch = [string]([string]$dnsRows[0].coreSha256 -ceq $candidateCoreSha)
-            }
-        }
-        if ($httpRows.Count -eq 1) {
-            if ($httpRows[0].passed -is [bool]) { $probeDiagnostic.httpPassed = [string]$httpRows[0].passed }
-            if (($httpRows[0].processId -is [int] -or $httpRows[0].processId -is [long])) {
-                $probeDiagnostic.httpPidMatch = [string]([long]$httpRows[0].processId -eq [long]$coreEvidence.processId)
-            }
-            if (($httpRows[0].listenerOwnerPid -is [int] -or $httpRows[0].listenerOwnerPid -is [long])) {
-                $probeDiagnostic.httpOwnerMatch = [string]([long]$httpRows[0].listenerOwnerPid -eq [long]$coreEvidence.processId)
-            }
-            if ([string]$httpRows[0].coreSha256 -match '^[0-9a-f]{64}$') {
-                $probeDiagnostic.httpCoreShaMatch = [string]([string]$httpRows[0].coreSha256 -ceq $candidateCoreSha)
-            }
-        }
-        if ([string]$probePositiveDoc.candidateCoreSha256 -match '^[0-9a-f]{64}$') {
-            $probeDiagnostic.corePinMatch = [string]([string]$probePositiveDoc.candidateCoreSha256 -ceq $candidateCoreSha)
-        }
-        if ([string]$probePositiveDoc.candidateGuiSha256 -match '^[0-9a-f]{64}$') {
-            $probeDiagnostic.guiPinMatch = [string]([string]$probePositiveDoc.candidateGuiSha256 -ceq $expectedPins.gui258)
-        }
-        if ([string]$probePositiveDoc.candidateServiceExeSha256 -match '^[0-9a-f]{64}$') {
-            $probeDiagnostic.servicePinMatch = [string]([string]$probePositiveDoc.candidateServiceExeSha256 -ceq $candidateServiceSha)
-        }
-        if ([string]$probePositiveDoc.serviceImageSha256 -match '^[0-9a-f]{64}$') {
-            $probeDiagnostic.serviceImageMatch = [string]([string]$probePositiveDoc.serviceImageSha256 -ceq $candidateServiceSha)
-        }
-        if ([string]$probePositiveDoc.challenge -match '^[0-9a-f]{32}$') {
-            $probeDiagnostic.challengeMatch = [string]([string]$probePositiveDoc.challenge -ceq $runtimeProbeChallenge)
-        }
-
-        if ($probeDiagnostic.status -ceq 'FAIL') { $probeDiagnostic.phase = 'helper-failed' }
-        elseif ($probeDiagnostic.status -cne 'PASS') { $probeDiagnostic.phase = 'receipt-status' }
-        elseif ($probeDiagnostic.probeCount -ne 2 -or $probeDiagnostic.dnsCount -ne 1 -or $probeDiagnostic.httpCount -ne 1) { $probeDiagnostic.phase = 'probe-shape' }
-        elseif ($probeDiagnostic.dnsPassed -cne 'True') { $probeDiagnostic.phase = 'dns-evidence' }
-        elseif ($probeDiagnostic.httpPassed -cne 'True') { $probeDiagnostic.phase = 'http-evidence' }
-        elseif ($probeDiagnostic.dnsPidMatch -cne 'True' -or $probeDiagnostic.httpPidMatch -cne 'True') { $probeDiagnostic.phase = 'process-binding' }
-        elseif ($probeDiagnostic.dnsOwnerMatch -cne 'True' -or $probeDiagnostic.httpOwnerMatch -cne 'True') { $probeDiagnostic.phase = 'listener-binding' }
-        elseif ($probeDiagnostic.dnsCoreShaMatch -cne 'True' -or $probeDiagnostic.httpCoreShaMatch -cne 'True') { $probeDiagnostic.phase = 'core-hash-binding' }
-        elseif ($probeDiagnostic.corePinMatch -cne 'True' -or $probeDiagnostic.guiPinMatch -cne 'True' -or $probeDiagnostic.servicePinMatch -cne 'True' -or $probeDiagnostic.serviceImageMatch -cne 'True') { $probeDiagnostic.phase = 'candidate-pin-binding' }
-        elseif ($probeDiagnostic.challengeMatch -cne 'True') { $probeDiagnostic.phase = 'challenge-binding' }
-        else { $probeDiagnostic.phase = 'positive' }
-    }
-    Write-Output (
-        'runtime-probe-diagnostic phase={0} status={1} reason={2} receiptExit={3} processExit={4} timedOut={5} probeCount={6} dnsCount={7} httpCount={8} dnsPassed={9} httpPassed={10} dnsPidMatch={11} httpPidMatch={12} dnsOwnerMatch={13} httpOwnerMatch={14} dnsCoreShaMatch={15} httpCoreShaMatch={16} corePinMatch={17} guiPinMatch={18} servicePinMatch={19} serviceImageMatch={20} challengeMatch={21} stderrPresent={22}' -f
-        $probeDiagnostic.phase,$probeDiagnostic.status,$probeDiagnostic.reason,$probeDiagnostic.receiptExit,$probeDiagnostic.processExit,$probeDiagnostic.timedOut,
-        $probeDiagnostic.probeCount,$probeDiagnostic.dnsCount,$probeDiagnostic.httpCount,$probeDiagnostic.dnsPassed,$probeDiagnostic.httpPassed,
-        $probeDiagnostic.dnsPidMatch,$probeDiagnostic.httpPidMatch,$probeDiagnostic.dnsOwnerMatch,$probeDiagnostic.httpOwnerMatch,
-        $probeDiagnostic.dnsCoreShaMatch,$probeDiagnostic.httpCoreShaMatch,$probeDiagnostic.corePinMatch,$probeDiagnostic.guiPinMatch,
-        $probeDiagnostic.servicePinMatch,$probeDiagnostic.serviceImageMatch,$probeDiagnostic.challengeMatch,$probeDiagnostic.stderrPresent
-    )
+    Write-Output ('runtime-probe-diagnostic status={0} reason={1} receiptExit={2} processExit={3}' -f
+        $diagnosticStatus,$diagnosticReason,$diagnosticReceiptExit,$diagnosticProcessExit)
     Assert-PreflightTest (
         $probePositive.ExitCode -eq 0 -and
         [string]$probePositiveDoc.status -ceq 'PASS' -and
