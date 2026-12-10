@@ -437,6 +437,7 @@ function Stop-PreflightRuntimeProbeProcesses([System.Collections.Generic.List[Sy
 $targetIdentity = 'stcvrc-ci-synthetic-preflight'
 $originalAppData = $env:APPDATA
 $originalProgramData = $env:ProgramData
+$originalProgramFiles = $env:ProgramFiles
 $runtimeProbeProcesses = [Collections.Generic.List[System.Diagnostics.Process]]::new()
 $runtimeProbeStopPaths = @()
 $legacyFixture = $null
@@ -2824,6 +2825,231 @@ exit ([int]$operatorExitCode)
         if ($junctionCreated) { [IO.Directory]::Delete($reparseWindowStateRoot, $false) }
     }
 
+    $runtimeGlobalNames = @(
+        'allowedInstallDirs','uninstallRelative','productRelative','serviceData','installDirectory','coreSha',
+        'idleTargetRuntime','installerPaths','nativeFailures','nativeIntervals','phaseBoundaries',
+        'overlayIntervals','legacyStateFixture','approvedCoreHelperInputs','cvrRuntimeMutationBlocked'
+    )
+    $runtimeGlobalSnapshot = @{}
+    foreach ($name in $runtimeGlobalNames) {
+        $variable = Get-Variable -Name $name -Scope Script -ErrorAction SilentlyContinue
+        if ($null -ne $variable) {
+            $runtimeGlobalSnapshot[$name] = [PSCustomObject]@{ Exists=$true; Value=$variable.Value }
+        } else {
+            $runtimeGlobalSnapshot[$name] = [PSCustomObject]@{ Exists=$false; Value=$null }
+        }
+    }
+    $runtimeOriginalProgramFiles = $env:ProgramFiles
+    $runtimeOriginalProgramData = $env:ProgramData
+    $normalJob = $null
+    $timeoutJob = $null
+    $unownedServiceJob = $null
+    try {
+        $runtimeProgramFilesRoot = Join-Path $fixtureRoot 'runtime-program-files'
+        $runtimeInstallDirectory = Join-Path $runtimeProgramFilesRoot 'Clash Verge'
+        $runtimeProgramDataRoot = Join-Path $fixtureRoot 'runtime-program-data'
+        $unownedServiceDirectory = Join-Path $fixtureRoot 'unowned-service'
+        foreach ($path in @($runtimeProgramFilesRoot,$runtimeInstallDirectory,$runtimeProgramDataRoot,$unownedServiceDirectory)) {
+            New-PreflightTestDirectory $path
+        }
+        $env:ProgramFiles = $runtimeProgramFilesRoot
+        $env:ProgramData = $runtimeProgramDataRoot
+        $runtimeCapture = ConvertTo-CvrIdleTransactionCapture -Receipt $operatorCaptureReceipt
+        $runtimeCapture.installDirectory = $runtimeInstallDirectory
+        $runtimeContext = [PSCustomObject]@{
+            Capture = $runtimeCapture
+            ExpectedPins = $expectedPins
+            StageRoot = $stageRoot
+            SourceManifestSha256 = $manifestSha256
+        }
+        $null = Initialize-CvrIdleTargetRuntime -Context $runtimeContext -ExpectedCandidateGuiSha256 $expectedCandidateGuiSha256 -ExpectedCandidateServiceExeSha256 $expectedCandidateServiceSha256 -NativeFailures ([Collections.Generic.List[string]]::new()) -NativeIntervals ([Collections.Generic.List[object]]::new()) -PhaseBoundaries ([Collections.Generic.List[object]]::new())
+        Assert-NoService
+        $cleanRuntimeStop = Stop-CvrRunnerRuntime
+        Assert-PreflightTest ($cleanRuntimeStop -ceq $true -and -not $script:cvrRuntimeMutationBlocked) 'An empty verified runtime did not complete its stop proof.'
+
+        $normalArguments = [string[]]@('-NoLogo','-NoProfile','-NonInteractive','-Command','exit 0')
+        $normalJob = [Stcvrc.CvrJobProcess]::Start(
+            $runtimeProbePowerShellPath,
+            $normalArguments,
+            [IO.Path]::GetDirectoryName($runtimeProbePowerShellPath)
+        )
+        $normalResult = $normalJob.WaitForTree(15000)
+        Assert-PreflightTest (
+            -not $normalResult.TimedOut -and $normalResult.TreeStopped -and $normalResult.RootExited -and
+            [uint32]$normalResult.ActiveProcesses -eq 0 -and $normalResult.HasExitCode -and
+            [int]$normalResult.ExitCode -eq 0 -and [string]$normalResult.FailureReason -ceq 'none'
+        ) 'A bounded Job Object process that exited normally did not prove root and tree completion.'
+        $normalJob.Dispose()
+        $normalJob = $null
+
+        $childScript = 'Start-Sleep -Seconds 60'
+        $childEncoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($childScript))
+        $quotedRuntimePowerShell = "'" + $runtimeProbePowerShellPath.Replace("'","''") + "'"
+        $parentScript = '$childArguments=@(''-NoLogo'',''-NoProfile'',''-NonInteractive'',''-EncodedCommand'',''' +
+            $childEncoded + ''');$null=Start-Process -FilePath ' + $quotedRuntimePowerShell +
+            ' -ArgumentList $childArguments -WindowStyle Hidden;Start-Sleep -Seconds 60'
+        $parentEncoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($parentScript))
+        $timeoutArguments = [string[]]@('-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',$parentEncoded)
+        $timeoutJob = [Stcvrc.CvrJobProcess]::Start(
+            $runtimeProbePowerShellPath,
+            $timeoutArguments,
+            [IO.Path]::GetDirectoryName($runtimeProbePowerShellPath)
+        )
+        $childObserved = $false
+        $childDeadline = [DateTime]::UtcNow.AddSeconds(15)
+        while ([DateTime]::UtcNow -lt $childDeadline) {
+            if ($timeoutJob.ActiveProcessCount -ge [uint32]2) { $childObserved = $true; break }
+            if ($timeoutJob.RootHasExited) { break }
+            Start-Sleep -Milliseconds 50
+        }
+        $rootWasRunning = -not $timeoutJob.RootHasExited
+        $timeoutResult = $timeoutJob.WaitForTree(1000)
+        Assert-PreflightTest (
+            $childObserved -and $rootWasRunning -and $timeoutResult.TimedOut -and
+            $timeoutResult.TreeStopped -and $timeoutResult.RootExited -and
+            [uint32]$timeoutResult.ActiveProcesses -eq 0 -and
+            [string]$timeoutResult.FailureReason -ceq 'none'
+        ) 'Forced timeout did not stop and verify both the suspended-root job and its spawned child.'
+        $timeoutJob.Dispose()
+        $timeoutJob = $null
+
+        $unownedServicePath = Join-Path $unownedServiceDirectory 'clash-verge-service.exe'
+        [IO.File]::Copy($runtimeProbePowerShellPath,$unownedServicePath,$true)
+        $powershellConfigPath = $runtimeProbePowerShellPath + '.config'
+        if (Test-Path -LiteralPath $powershellConfigPath -PathType Leaf) {
+            [IO.File]::Copy($powershellConfigPath,$unownedServicePath + '.config',$true)
+        }
+        $unownedArguments = [string[]]@('-NoLogo','-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60')
+        $unownedServiceJob = [Stcvrc.CvrJobProcess]::Start(
+            $unownedServicePath,
+            $unownedArguments,
+            $unownedServiceDirectory
+        )
+        $unownedObserved = $false
+        $unownedDeadline = [DateTime]::UtcNow.AddSeconds(10)
+        while ([DateTime]::UtcNow -lt $unownedDeadline) {
+            $unownedRows = @(Get-CvrRuntimeProcessSnapshot | Where-Object {
+                [string]$_.Name -ieq 'clash-verge-service.exe' -and
+                [string]$_.ExecutablePath -ieq $unownedServicePath
+            })
+            if ($unownedRows.Count -eq 1) { $unownedObserved = $true; break }
+            if ($unownedServiceJob.RootHasExited) { break }
+            Start-Sleep -Milliseconds 50
+        }
+        Assert-PreflightTest $unownedObserved 'Synthetic orphan service image did not appear under its deliberately unowned path.'
+        $script:runtimeStopMutationCalls = 0
+        $script:runtimeStopRefusalCause = 'unknown'
+        $unownedStopScript = {
+            try { $null = Stop-CvrRunnerRuntime }
+            catch {
+                $stopError = $_.Exception.GetBaseException()
+                $script:runtimeStopRefusalCause = [string]$stopError.Message
+                throw
+            }
+        }.GetNewClosure()
+        $unownedMutationScript = {
+            $script:runtimeStopMutationCalls++
+            return [bool]$true
+        }.GetNewClosure()
+        $unownedStopFailureType = $null
+        try {
+            $null = Invoke-CvrIdleStoppedMutation -StopScript $unownedStopScript -MutationScript $unownedMutationScript -CallbackFunctions (Get-CvrIdleCallbackFunctionContext)
+        } catch { $unownedStopFailureType = $_.Exception.GetBaseException().GetType().Name }
+        Assert-PreflightTest (
+            $unownedStopFailureType -ceq 'InvalidOperationException' -and
+            $script:runtimeStopRefusalCause -ceq 'An orphan CVR service executable exists without a matching SCM service.' -and
+            $script:runtimeStopMutationCalls -eq 0 -and
+            $script:cvrRuntimeMutationBlocked -ceq $true -and
+            -not $unownedServiceJob.RootHasExited -and
+            -not $unownedServiceJob.TreeStopped
+        ) 'An unowned service process was not refused before dependent mutation with stop-unconfirmed latched.'
+        $mutationBlocked = $false
+        try { Assert-CvrRuntimeMutationAllowed }
+        catch { $mutationBlocked = ($_.Exception.GetBaseException().GetType().Name -ceq 'RuntimeException') }
+        Assert-PreflightTest $mutationBlocked 'Unconfirmed runtime process stop did not block subsequent target writes.'
+
+        $orphanCleanup = $unownedServiceJob.TerminateAndWait()
+        Assert-PreflightTest ($orphanCleanup.TreeStopped -and $unownedServiceJob.RootHasExited -and $unownedServiceJob.ActiveProcessCount -eq 0) 'Synthetic orphan service cleanup was not proven.'
+        $unownedServiceJob.Dispose()
+        $unownedServiceJob = $null
+
+        $blockedCoreTarget = Join-Path $runtimeInstallDirectory 'verge-mihomo.exe'
+        $blockedGuiTarget = Join-Path $runtimeInstallDirectory 'clash-verge.exe'
+        Write-PreflightTestFile -Path $blockedCoreTarget -Bytes ([byte[]]@(44,55,66)) -Protected
+        Write-PreflightTestFile -Path $blockedGuiTarget -Bytes $candidateGuiBytes -Protected
+        $blockedMutationSnapshot = Get-PreflightTestSnapshot -Paths @($programFilesPath,$serviceCorePath,$blockedCoreTarget,$blockedGuiTarget)
+        $blockedEntryFailures = [Collections.Generic.List[string]]::new()
+        $blockedEntryMessages = [Collections.Generic.List[string]]::new()
+        try { Install-CandidateCore -InstallDirectory $runtimeInstallDirectory -Phase 'synthetic-latch-check' -HelperVersion '2.5.10' -CorePath ([string]$runtimeCapture.pinnedFiles.candidateCore) -ExpectedSha256 ([string]$expectedPins.candidateCore) }
+        catch {
+            $blockedError = $_.Exception.GetBaseException()
+            $blockedEntryFailures.Add('candidate-core:' + $blockedError.GetType().Name)
+            $blockedEntryMessages.Add([string]$blockedError.Message)
+        }
+        try { Restore-CvrCorePairPreimage -Preimage $runtimeCapture.corePair -HelperVersion '2.5.8' }
+        catch {
+            $blockedError = $_.Exception.GetBaseException()
+            $blockedEntryFailures.Add('core-restore:' + $blockedError.GetType().Name)
+            $blockedEntryMessages.Add([string]$blockedError.Message)
+        }
+        try { Invoke-CvrInstallerAction -Version '2.5.10' -Arguments @('/S','/P','/UPDATE','/NS') }
+        catch {
+            $blockedError = $_.Exception.GetBaseException()
+            $blockedEntryFailures.Add('installer:' + $blockedError.GetType().Name)
+            $blockedEntryMessages.Add([string]$blockedError.Message)
+        }
+        try { Invoke-CvrOverlayReinstallAction -InstallDirectory $runtimeInstallDirectory }
+        catch {
+            $blockedError = $_.Exception.GetBaseException()
+            $blockedEntryFailures.Add('overlay:' + $blockedError.GetType().Name)
+            $blockedEntryMessages.Add([string]$blockedError.Message)
+        }
+        try { Install-CvrIdleService -Version '2.5.8' -InstallDirectory $runtimeInstallDirectory -ProgramFilesEntry $runtimeCapture.corePair.programFiles -CoreEntry $runtimeCapture.corePair.service -CoreShouldBeRunning $false }
+        catch {
+            $blockedError = $_.Exception.GetBaseException()
+            $blockedEntryFailures.Add('idle-service:' + $blockedError.GetType().Name)
+            $blockedEntryMessages.Add([string]$blockedError.Message)
+        }
+        $blockedMutationAfter = Get-PreflightTestSnapshot -Paths @($programFilesPath,$serviceCorePath,$blockedCoreTarget,$blockedGuiTarget)
+        $blockedMutationUnchanged = $true
+        foreach ($path in @($programFilesPath,$serviceCorePath,$blockedCoreTarget,$blockedGuiTarget)) {
+            if ($blockedMutationSnapshot[$path].Sha256 -cne $blockedMutationAfter[$path].Sha256 -or
+                $blockedMutationSnapshot[$path].Sddl -cne $blockedMutationAfter[$path].Sddl) { $blockedMutationUnchanged = $false }
+        }
+        Assert-PreflightTest (
+            $blockedEntryFailures.Count -eq 5 -and
+            @($blockedEntryFailures | Where-Object { $_ -notmatch '^(?:candidate-core|core-restore|installer|overlay|idle-service):RuntimeException$' }).Count -eq 0 -and
+            @($blockedEntryMessages | Where-Object { $_ -cne 'CVR runtime mutation is blocked because process stop was not proven.' }).Count -eq 0 -and
+            $blockedMutationUnchanged
+        ) 'An action or rollback entry failed to honor the unconfirmed-stop latch before its first target write or launch.'
+        Write-Output 'idle-preflight-fixture: job-object-normal-exit-timeout-tree-stop-unowned-refusal-and-first-write-latches-passed'
+    } finally {
+        $runtimeCleanupFailureCount = 0
+        foreach ($job in @($unownedServiceJob,$timeoutJob,$normalJob)) {
+            if (-not $job) { continue }
+            try {
+                if (-not $job.TreeStopped) {
+                    $cleanupResult = $job.TerminateAndWait()
+                    if (-not $cleanupResult.TreeStopped) { $runtimeCleanupFailureCount++ }
+                }
+            } catch {
+                $runtimeCleanupFailureCount++
+            } finally {
+                try { $job.Dispose() }
+                catch { $runtimeCleanupFailureCount++ }
+            }
+        }
+        $env:ProgramFiles = $runtimeOriginalProgramFiles
+        $env:ProgramData = $runtimeOriginalProgramData
+        foreach ($name in $runtimeGlobalNames) {
+            $saved = $runtimeGlobalSnapshot[$name]
+            if ($saved.Exists) { Set-Variable -Name $name -Scope Script -Value $saved.Value }
+            else { Remove-Variable -Name $name -Scope Script -ErrorAction SilentlyContinue }
+        }
+        Remove-Variable -Name runtimeStopMutationCalls,runtimeStopRefusalCause -Scope Script -ErrorAction SilentlyContinue
+        if ($runtimeCleanupFailureCount -gt 0) { throw 'Synthetic Job Object fixture cleanup was not fully proven.' }
+    }
+
 } catch {
     $failure = $_
     $failureType = 'other'
@@ -2865,6 +3091,7 @@ exit ([int]$operatorExitCode)
             } finally {
                 $env:APPDATA = $originalAppData
                 $env:ProgramData = $originalProgramData
+                $env:ProgramFiles = $originalProgramFiles
             }
         }
     }
