@@ -2929,6 +2929,7 @@ exit ([int]$operatorExitCode)
         $unownedDeadline = [DateTime]::UtcNow.AddSeconds(10)
         while ([DateTime]::UtcNow -lt $unownedDeadline) {
             $unownedRows = @(Get-CvrRuntimeProcessSnapshot | Where-Object {
+                [int]$_.ProcessId -eq [int]$unownedServiceJob.RootProcessId -and
                 [string]$_.Name -ieq 'clash-verge-service.exe' -and
                 [string]$_.ExecutablePath -ieq $unownedServicePath
             })
@@ -2937,31 +2938,33 @@ exit ([int]$operatorExitCode)
             Start-Sleep -Milliseconds 50
         }
         Assert-PreflightTest $unownedObserved 'Synthetic orphan service image did not appear under its deliberately unowned path.'
-        $script:runtimeStopMutationCalls = 0
-        $script:runtimeStopRefusalCause = 'unknown'
+        $unownedStopEvidence = [PSCustomObject]@{ RefusalCause='unknown'; MutationCalls=0 }
         $unownedStopScript = {
             try { $null = Stop-CvrRunnerRuntime }
             catch {
                 $stopError = $_.Exception.GetBaseException()
-                $script:runtimeStopRefusalCause = [string]$stopError.Message
+                $unownedStopEvidence.RefusalCause = [string]$stopError.Message
                 throw
             }
         }.GetNewClosure()
         $unownedMutationScript = {
-            $script:runtimeStopMutationCalls++
+            $unownedStopEvidence.MutationCalls++
             return [bool]$true
         }.GetNewClosure()
         $unownedStopFailureType = $null
         try {
             $null = Invoke-CvrIdleStoppedMutation -StopScript $unownedStopScript -MutationScript $unownedMutationScript -CallbackFunctions (Get-CvrIdleCallbackFunctionContext)
         } catch { $unownedStopFailureType = $_.Exception.GetBaseException().GetType().Name }
+        $unownedTypeExpected = $unownedStopFailureType -ceq 'InvalidOperationException'
+        $unownedReasonExpected = $unownedStopEvidence.RefusalCause -ceq 'An orphan CVR service executable exists without a matching SCM service.'
+        $unownedWritesZero = $unownedStopEvidence.MutationCalls -eq 0
+        $unownedLatchSet = $script:cvrRuntimeMutationBlocked -ceq $true
+        $unownedRootAlive = -not $unownedServiceJob.RootHasExited
+        $unownedTreeNotStopped = -not $unownedServiceJob.TreeStopped
+        Write-Host ('idle-preflight-fixture: orphan-stop typeExpected={0} reasonExpected={1} writesZero={2} latchSet={3} rootAlive={4} treeNotStopped={5}' -f $unownedTypeExpected,$unownedReasonExpected,$unownedWritesZero,$unownedLatchSet,$unownedRootAlive,$unownedTreeNotStopped)
         Assert-PreflightTest (
-            $unownedStopFailureType -ceq 'InvalidOperationException' -and
-            $script:runtimeStopRefusalCause -ceq 'An orphan CVR service executable exists without a matching SCM service.' -and
-            $script:runtimeStopMutationCalls -eq 0 -and
-            $script:cvrRuntimeMutationBlocked -ceq $true -and
-            -not $unownedServiceJob.RootHasExited -and
-            -not $unownedServiceJob.TreeStopped
+            $unownedTypeExpected -and $unownedReasonExpected -and $unownedWritesZero -and
+            $unownedLatchSet -and $unownedRootAlive -and $unownedTreeNotStopped
         ) 'An unowned service process was not refused before dependent mutation with stop-unconfirmed latched.'
         $mutationBlocked = $false
         try { Assert-CvrRuntimeMutationAllowed }
