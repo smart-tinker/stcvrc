@@ -620,4 +620,177 @@ if (-not $latePass -or -not $sleepPass -or -not $readyPass) {
     throw 'Expected behavior RED: Wait-ServiceReady must classify deadline exhaustion and preserve its absolute deadline, last state and read error.'
 }
 
+
+# Issue 106: exercise the real stop and helper seams with only the child launcher shadowed.
+function Get-CvrFixtureFunctionText106 {
+    param([object]$Ast,[string]$Name)
+    $node=$Ast.Find({param($n)$n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $Name},$true)
+    if(-not $node){throw "Expected behavior RED: production function is missing: $Name"}
+    return $node.Extent.Text
+}
+$installSource106=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'windows_install_update.ps1'),[Text.UTF8Encoding]::new($false,$true))
+$installTokens106=$null;$installErrors106=$null
+$installAst106=[System.Management.Automation.Language.Parser]::ParseInput($installSource106,[ref]$installTokens106,[ref]$installErrors106)
+if($installErrors106.Count){throw 'Production install/update source parse failed.'}
+$installFns106=@{}
+foreach($name106 in @('Get-CvrRunnerStopSnapshot','New-CvrRunnerStopUnconfirmed','Stop-CvrRunnerRuntime','Get-CvrServiceInstallHelper')){
+    $installFns106[$name106]=Get-CvrFixtureFunctionText106 $installAst106 $name106
+}
+$stop106=$installFns106['Stop-CvrRunnerRuntime']
+if(-not $stop106.Contains('$operationBudgetMilliseconds = 30000') -or -not $stop106.Contains('$proofDeadlineMilliseconds = 40000') -or -not $stop106.Contains('-CleanupTimeoutMilliseconds 10000')){
+    throw 'Production stop budget anchors changed.'
+}
+$stop106=$stop106.Replace('$operationBudgetMilliseconds = 30000','$operationBudgetMilliseconds = 3000')
+$stop106=$stop106.Replace('$proofDeadlineMilliseconds = 40000','$proofDeadlineMilliseconds = 6000')
+$stop106=$stop106.Replace('-CleanupTimeoutMilliseconds 10000','-CleanupTimeoutMilliseconds 500')
+$stop106=$stop106.Replace('$watch = [Diagnostics.Stopwatch]::StartNew()','$watch = [Diagnostics.Stopwatch]::StartNew(); $script:stopWatch106 = $watch')
+foreach($name106 in @('Get-CvrRunnerStopSnapshot','New-CvrRunnerStopUnconfirmed','Get-CvrServiceInstallHelper')){Invoke-Expression $installFns106[$name106]}
+Invoke-Expression $stop106
+
+$waitSource106=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'windows_native_waits.ps1'),[Text.UTF8Encoding]::new($false,$true))
+$waitTokens106=$null;$waitErrors106=$null
+$waitAst106=[System.Management.Automation.Language.Parser]::ParseInput($waitSource106,[ref]$waitTokens106,[ref]$waitErrors106)
+if($waitErrors106.Count){throw 'Production native wait source parse failed.'}
+$origStart106=(Get-Command Start-CvrNativeJobProcess -CommandType Function).ScriptBlock
+$origInvoke106=(Get-Command Invoke-CvrNativeJobProcess -CommandType Function).ScriptBlock
+$startText106=(Get-CvrFixtureFunctionText106 $waitAst106 'Start-CvrNativeJobProcess').Replace('function Start-CvrNativeJobProcess {','function Start-CvrNativeJobProcessReal {')
+$invokeText106=(Get-CvrFixtureFunctionText106 $waitAst106 'Invoke-CvrNativeJobProcess').Replace('function Invoke-CvrNativeJobProcess {','function Invoke-CvrNativeJobProcessReal {')
+Invoke-Expression $startText106
+Invoke-Expression $invokeText106
+$fixtureRoot106=Join-Path $env:RUNNER_TEMP ("stcvrc-native-waits-106-"+[guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($fixtureRoot106)
+$script:powerShell106=[IO.Path]::GetFullPath((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'))
+$script:powerShellSha106=(Get-FileHash -LiteralPath $script:powerShell106 -Algorithm SHA256).Hash.ToLowerInvariant()
+$script:lastJob106=$null;$script:lastPid106=0;$script:lastCreated106=0L
+$script:callMode106='';$script:stopCalls106=0;$script:stopRequestPass106=$false;$script:stopUnexpected106=$false
+$script:cimTimeouts106=@();$script:helperRequestPass106=$false
+$envNames106=@('CVR_258_SERVICE_SHA256','CVR_2510_SERVICE_SHA256','CVR_258_GUI_SHA256','CVR_2510_GUI_SHA256','CVR_258_SERVICE_INSTALL_HELPER_PATH','CVR_258_SERVICE_INSTALL_HELPER_SHA256')
+$oldEnv106=@{};foreach($n106 in $envNames106){$oldEnv106[$n106]=[Environment]::GetEnvironmentVariable($n106,'Process')}
+$oldVars106=@{serviceData=$script:serviceData;coreSha=$script:coreSha;allowedInstallDirs=$script:allowedInstallDirs;stockProgramFilesCore=$script:stockProgramFilesCore;idleCorePair=$script:idleCorePair;manifest=$script:manifest}
+$oldCim106=Get-Command Get-CimInstance -CommandType Function -ErrorAction SilentlyContinue
+$issue106Failures=[Collections.Generic.List[string]]::new()
+$stopPass106=$false;$helperPass106=$false;$ownedCleanup106=$true
+function Start-CvrNativeJobProcess {
+    param([string]$Role,[string]$FilePath,[string[]]$ArgumentList,[string]$WorkingDirectory,[string]$ExpectedSha256,[Diagnostics.Stopwatch]$DeadlineWatch,[int]$DeadlineMilliseconds,[int]$CleanupTimeoutMilliseconds=10000)
+    $p=Start-CvrNativeJobProcessReal -Role $Role -FilePath $FilePath -ArgumentList $ArgumentList -WorkingDirectory $WorkingDirectory -ExpectedSha256 $ExpectedSha256 -DeadlineWatch $DeadlineWatch -DeadlineMilliseconds $DeadlineMilliseconds -CleanupTimeoutMilliseconds $CleanupTimeoutMilliseconds
+    $script:lastJob106=$p;$script:lastPid106=[int]$p.Job.RootProcessId;$script:lastCreated106=[long]$p.Job.StartedUtc.ToFileTimeUtc()
+    return $p
+}
+function Invoke-CvrNativeJobProcess {
+    param([string]$Role,[string]$FilePath,[string[]]$ArgumentList,[string]$WorkingDirectory,[string]$ExpectedSha256,[int]$OperationTimeoutMilliseconds=60000,[int]$CleanupTimeoutMilliseconds=10000,[Diagnostics.Stopwatch]$DeadlineWatch,[int]$DeadlineMilliseconds=0)
+    if($script:callMode106 -eq 'stop'){
+        $script:stopCalls106++
+        $sc=[IO.Path]::GetFullPath((Join-Path $env:SystemRoot 'System32\sc.exe'))
+        $script:stopRequestPass106=($Role -ceq 'sc-stop' -and [IO.Path]::GetFullPath($FilePath) -ieq $sc -and
+            [IO.Path]::GetFullPath($WorkingDirectory) -ieq [IO.Path]::GetDirectoryName($sc) -and
+            $ArgumentList.Count -eq 2 -and $ArgumentList[0] -ceq 'stop' -and $ArgumentList[1] -ceq 'clash_verge_service' -and
+            $DeadlineMilliseconds -eq 3000 -and $OperationTimeoutMilliseconds -gt 0 -and $OperationTimeoutMilliseconds -le 3000 -and
+            $CleanupTimeoutMilliseconds -eq 500 -and [Object]::ReferenceEquals($DeadlineWatch,$script:stopWatch106))
+        if(-not $script:stopRequestPass106){$script:stopUnexpected106=$true;throw 'synthetic stop contract mismatch'}
+    } elseif($script:callMode106 -eq 'helper'){
+        $expected=@('--install-service','--install-core',$script:backup106,'--sha256',$script:coreHash106)
+        $same=$ArgumentList.Count -eq $expected.Count
+        if($same){for($i106=0;$i106 -lt $expected.Count;$i106++){if([string]$ArgumentList[$i106] -cne [string]$expected[$i106]){$same=$false;break}}}
+        $script:helperRequestPass106=($Role -ceq 'helper-2.5.8' -and [IO.Path]::GetFullPath($FilePath) -ceq [IO.Path]::GetFullPath($script:helperPath106) -and
+            $ExpectedSha256 -ceq $script:helperHash106 -and $same -and [Object]::ReferenceEquals($DeadlineWatch,$script:helperWatch106) -and
+            $DeadlineMilliseconds -eq 1800 -and $OperationTimeoutMilliseconds -eq 1200 -and $CleanupTimeoutMilliseconds -eq 400)
+        if(-not $script:helperRequestPass106){throw 'synthetic helper contract mismatch'}
+    } else {$script:stopUnexpected106=$true;throw 'unexpected native process role in issue 106 fixture'}
+    return Invoke-CvrNativeJobProcessReal -Role 'fixture-helper' -FilePath $script:powerShell106 -ExpectedSha256 $script:powerShellSha106 -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60') -WorkingDirectory (Split-Path -Parent $script:powerShell106) -OperationTimeoutMilliseconds $OperationTimeoutMilliseconds -CleanupTimeoutMilliseconds $CleanupTimeoutMilliseconds -DeadlineWatch $DeadlineWatch -DeadlineMilliseconds $DeadlineMilliseconds
+}
+function Test-CvrSyntheticRootGone106 {
+    param([int]$Id,[long]$Creation)
+    if($Id -le 0 -or $Creation -le 0){return $false}
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    try{
+        while($timer.Elapsed.TotalSeconds -lt 5){
+            $p=$null
+            try{$p=[Diagnostics.Process]::GetProcessById($Id)}catch [ArgumentException]{return $true}
+            if($p.HasExited){$p.Dispose();return $true}
+            $path='';try{$path=[string]$p.MainModule.FileName}catch{}
+            if(-not $path -or [IO.Path]::GetFullPath($path) -ine $script:powerShell106){$p.Dispose();return $false}
+            $r=[Stcvrc.CvrJobProcess]::RequestTerminateExisting($Id,$Creation,$script:powerShell106)
+            $p.Dispose()
+            if([string]$r.Outcome -notin @('request-sent','already-exited','not-found')){return $false}
+            [Threading.Thread]::Sleep(50)
+        }
+        return $false
+    }finally{$timer.Stop()}
+}
+try{
+    $serviceData106=Join-Path $fixtureRoot106 'ProgramData\clash-verge-service'
+    [void][IO.Directory]::CreateDirectory((Join-Path $serviceData106 'bin'))
+    $serviceImage106=Join-Path $serviceData106 'bin\clash-verge-service.exe'
+    [IO.File]::WriteAllBytes($serviceImage106,[Text.Encoding]::ASCII.GetBytes('synthetic pinned service image'))
+    $serviceHash106=(Get-FileHash -LiteralPath $serviceImage106 -Algorithm SHA256).Hash.ToLowerInvariant()
+    $script:serviceData=$serviceData106;$script:coreSha=('a'*64);$script:allowedInstallDirs=@();$script:stockProgramFilesCore=$null;$script:idleCorePair=$null
+    $env:CVR_258_SERVICE_SHA256=$serviceHash106;$env:CVR_2510_SERVICE_SHA256=$serviceHash106;$env:CVR_258_GUI_SHA256=('b'*64);$env:CVR_2510_GUI_SHA256=$env:CVR_258_GUI_SHA256
+    $script:syntheticService106=[PSCustomObject]@{Name='clash_verge_service';State='Running';PathName=('"' + [IO.Path]::GetFullPath($serviceImage106) + '"');ProcessId=32123}
+    if($oldCim106){throw 'Native wait fixture already shadows Get-CimInstance.'}
+    function Get-CimInstance {
+        [CmdletBinding()]
+        param([string]$ClassName,[string]$Filter,[int]$OperationTimeoutSec)
+        $script:cimTimeouts106 += $OperationTimeoutSec
+        if($ClassName -ceq 'Win32_Service'){return $script:syntheticService106}
+        if($ClassName -ceq 'Win32_Process'){return @()}
+        throw 'Unexpected synthetic CIM query.'
+    }
+    $script:callMode106='stop';$script:nativeWaitTimedOut=$false;$script:lastPid106=0;$script:lastCreated106=0L
+    $stopError106=$null
+    try{Stop-CvrRunnerRuntime}catch{$stopError106=$_.Exception}
+    $stopGone106=Test-CvrSyntheticRootGone106 -Id $script:lastPid106 -Creation $script:lastCreated106
+    $ownedCleanup106=$ownedCleanup106 -and $stopGone106
+    $stopClassified106=($stopError106 -is [Stcvrc.CvrNativeProcessException] -and $stopError106.Reason -ceq 'runner-stop-unconfirmed' -and -not $stopError106.TreeStopped -and $stopError106.TimedOut)
+    $stopCimBounded106=($script:cimTimeouts106.Count -gt 4 -and @($script:cimTimeouts106|Where-Object{$_ -lt 1 -or $_ -gt 6}).Count -eq 0)
+    $stopElapsed106=[long]$script:stopWatch106.ElapsedMilliseconds
+$stopPass106=($stopClassified106 -and $script:nativeWaitTimedOut -and $stopCimBounded106 -and $script:stopRequestPass106 -and $script:stopCalls106 -eq 1 -and -not $script:stopUnexpected106 -and $stopGone106 -and $stopElapsed106 -le 8000)
+    Write-Host ("STCVRC_CASE issue=106 case=service-stop classified=$stopClassified106 timeout=$([bool]$script:nativeWaitTimedOut) sameDeadline=$($script:stopRequestPass106) boundedCim=$stopCimBounded106 elapsedMs=$stopElapsed106 rootGone=$stopGone106 result=$(if($stopPass106){'PASS'}else{'RED'})")
+    if(-not $stopPass106){$issue106Failures.Add('service-stop')}
+    Microsoft.PowerShell.Management\Remove-Item -Path Function:\Get-CimInstance -ErrorAction Stop
+
+    $payload106=Join-Path $fixtureRoot106 'payload\cvr-2.5.8';$preimage106=Join-Path $fixtureRoot106 'preimage'
+    [void][IO.Directory]::CreateDirectory($payload106);[void][IO.Directory]::CreateDirectory($preimage106)
+    $script:helperPath106=Join-Path $payload106 'clash-verge-service-install.exe'
+    [IO.File]::WriteAllBytes($script:helperPath106,[Text.Encoding]::ASCII.GetBytes('synthetic pinned helper image'))
+    $script:helperHash106=(Get-FileHash -LiteralPath $script:helperPath106 -Algorithm SHA256).Hash.ToLowerInvariant()
+    $script:backup106=Join-Path $preimage106 'verge-mihomo.exe'
+    [IO.File]::WriteAllBytes($script:backup106,[Text.Encoding]::ASCII.GetBytes('synthetic core preimage'))
+    $script:coreHash106=(Get-FileHash -LiteralPath $script:backup106 -Algorithm SHA256).Hash.ToLowerInvariant()
+    [Environment]::SetEnvironmentVariable('CVR_258_SERVICE_INSTALL_HELPER_PATH',$script:helperPath106,'Process')
+    [Environment]::SetEnvironmentVariable('CVR_258_SERVICE_INSTALL_HELPER_SHA256',$script:helperHash106,'Process')
+    $script:manifest=[PSCustomObject]@{releases=@([PSCustomObject]@{version='2.5.8';serviceInstallHelperSha256=$script:helperHash106})}
+    $lookup106=Get-CvrServiceInstallHelper -Version '2.5.8'
+    $script:callMode106='helper';$script:helperWatch106=[Diagnostics.Stopwatch]::StartNew();$script:lastPid106=0;$script:lastCreated106=0L;$script:nativeWaitTimedOut=$false
+    $helperError106=$null
+    try{$null=Invoke-CvrPinnedNativeHelper -Version '2.5.8' -FilePath $lookup106.path -ExpectedSha256 $lookup106.sha256 -ArgumentList @('--install-service','--install-core',$script:backup106,'--sha256',$script:coreHash106) -OperationTimeoutMilliseconds 1200 -CleanupTimeoutMilliseconds 400 -DeadlineWatch $script:helperWatch106 -DeadlineMilliseconds 1800}catch{$helperError106=$_.Exception}
+    $script:helperWatch106.Stop()
+    $helperGone106=Test-CvrSyntheticRootGone106 -Id $script:lastPid106 -Creation $script:lastCreated106
+    $ownedCleanup106=$ownedCleanup106 -and $helperGone106
+    $helperTimedOut106=($helperError106 -is [Stcvrc.CvrNativeProcessException] -and $helperError106.Reason -ceq 'operation-timeout' -and $helperError106.TreeStopped -and $helperError106.TimedOut)
+    $helperPass106=($lookup106 -and $script:helperRequestPass106 -and $helperTimedOut106 -and $script:nativeWaitTimedOut -and $helperGone106 -and $script:helperWatch106.ElapsedMilliseconds -le 2600)
+    Write-Host ("STCVRC_CASE issue=106 case=pinned-helper pinnedArgs=$($script:helperRequestPass106) timeout=$helperTimedOut106 rootGone=$helperGone106 elapsedMs=$($script:helperWatch106.ElapsedMilliseconds) result=$(if($helperPass106){'PASS'}else{'RED'})")
+    if(-not $helperPass106){$issue106Failures.Add('pinned-helper')}
+}catch{
+    $issue106Failures.Add('fixture-exception')
+    Write-Host 'STCVRC_CASE issue=106 case=fixture exceptionType=allowlisted failure=true'
+}finally{
+    if($script:lastPid106 -gt 0){$ownedCleanup106=(Test-CvrSyntheticRootGone106 -Id $script:lastPid106 -Creation $script:lastCreated106) -and $ownedCleanup106}
+    foreach($n106 in $envNames106){[Environment]::SetEnvironmentVariable($n106,$oldEnv106[$n106],'Process')}
+    if($oldVars106.ContainsKey('serviceData')){Set-Variable -Scope Script -Name serviceData -Value $oldVars106.serviceData -Force}
+    if($oldVars106.ContainsKey('coreSha')){Set-Variable -Scope Script -Name coreSha -Value $oldVars106.coreSha -Force}
+    if($oldVars106.ContainsKey('allowedInstallDirs')){Set-Variable -Scope Script -Name allowedInstallDirs -Value $oldVars106.allowedInstallDirs -Force}
+    if($oldVars106.ContainsKey('stockProgramFilesCore')){Set-Variable -Scope Script -Name stockProgramFilesCore -Value $oldVars106.stockProgramFilesCore -Force}
+    if($oldVars106.ContainsKey('idleCorePair')){Set-Variable -Scope Script -Name idleCorePair -Value $oldVars106.idleCorePair -Force}
+    if($oldVars106.ContainsKey('manifest')){Set-Variable -Scope Script -Name manifest -Value $oldVars106.manifest -Force}
+    Set-Item -Path Function:\Start-CvrNativeJobProcess -Value $origStart106
+    Set-Item -Path Function:\Invoke-CvrNativeJobProcess -Value $origInvoke106
+    Microsoft.PowerShell.Management\Remove-Item Function:\Start-CvrNativeJobProcessReal,Function:\Invoke-CvrNativeJobProcessReal,Function:\Get-CimInstance,Function:\Get-CvrFixtureFunctionText106 -ErrorAction SilentlyContinue
+    foreach($n106 in @('Get-CvrRunnerStopSnapshot','New-CvrRunnerStopUnconfirmed','Get-CvrServiceInstallHelper','Stop-CvrRunnerRuntime')){Microsoft.PowerShell.Management\Remove-Item -Path ("Function:\"+$n106) -ErrorAction SilentlyContinue}
+    if([IO.Directory]::Exists($fixtureRoot106)){if($ownedCleanup106){[IO.Directory]::Delete($fixtureRoot106,$true)}else{Write-Host 'STCVRC_CASE issue=106 case=fixture-cleanup root=runner-ephemeral result=UNKNOWN'}}
+}
+if(-not $stopPass106 -or -not $helperPass106 -or -not $ownedCleanup106 -or $issue106Failures.Count){
+    throw 'Expected behavior RED: bounded service-stop and pinned-helper operations remain incomplete.'
+}
+Write-Host 'Bounded service stop and pinned recovery helper operations passed.'
+
 Write-Host 'Native CDP deadlines, process cleanup state, and sanitized phase diagnostics passed.'

@@ -552,9 +552,7 @@ function Install-CvrRecoveryService {
         $expectedAclSha = Get-CvrStringSha256 -Value $preimageAclSddl
 
         $stage = 'invoke pinned helper with explicit service-core preimage'
-        $helperOutput = & $helperPath --install-service --install-core $preimagePath --sha256 $script:expectedServiceCoreSha 2>&1
-        $helperExit = $LASTEXITCODE
-        if ($helperExit -ne 0) { throw "Pinned CVR 2.5.8 service helper exited $helperExit." }
+        $null = Invoke-CvrPinnedNativeHelper -Version '2.5.8' -FilePath $helperPath -ExpectedSha256 $helperPin -ArgumentList @('--install-service','--install-core',$preimagePath,'--sha256',$script:expectedServiceCoreSha) -OperationTimeoutMilliseconds 60000 -CleanupTimeoutMilliseconds 10000
 
         $stage = 'verify helper-published Program Files and service-core hashes'
         $actualProgramFilesSha = (Get-FileHash -LiteralPath $installedCore -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -593,8 +591,71 @@ function Install-CvrRecoveryService {
         Assert-LiveServiceIdentity
         Write-Host "Recovery helper lifecycle verified: helper_sha256=$helperSha; Program Files core SHA256 expected=$($script:expectedProgramFilesCoreSha) actual=$actualProgramFilesSha; service core SHA256 expected=$($script:expectedServiceCoreSha) actual=$actualServiceCoreSha; service-core ACL SDDL SHA256 expected=$expectedAclSha actual=$actualAclSha."
     } catch {
+        if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) { throw $_.Exception }
         throw "Recovery service install failed at stage [$stage]; helper_sha256=$helperSha; Program Files core SHA256 expected=$($script:expectedProgramFilesCoreSha) actual=$actualProgramFilesSha; service core SHA256 expected=$($script:expectedServiceCoreSha) actual=$actualServiceCoreSha; service-core ACL SDDL SHA256 expected=$expectedAclSha actual=$actualAclSha; $($_.Exception.Message)"
     }
+}
+
+function Invoke-CvrNativeTargetCleanup {
+    param([object]$Gui)
+
+    if ($script:nativeProcessTreeClosureUnconfirmed) {
+        Add-Failure 'Target cleanup writes suppressed because native process-tree closure is unconfirmed.'
+        Write-Host 'STCVRC_NATIVE_TARGET_CLEANUP outcome=suppressed reason=process-tree-unconfirmed'
+        return
+    }
+    try {
+        if (-not (Get-Command -Name Stop-CvrRunnerRuntime -CommandType Function -ErrorAction SilentlyContinue)) {
+            throw 'Bounded CVR runtime stop is unavailable.'
+        }
+        Stop-CvrRunnerRuntime
+    } catch {
+        $script:nativeProcessTreeClosureUnconfirmed = $true
+        if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) {
+            Add-Failure 'Bounded CVR runtime stop could not prove process-tree closure.'
+        } else {
+            Add-Failure 'Bounded CVR runtime stop failed.'
+        }
+        return
+    }
+    if ($Gui) {
+        try {
+            $guiCleanup = Wait-CvrProcessWithDeadline -Process $Gui -TimeoutMilliseconds 1 -CleanupWaitMilliseconds 10000
+            Write-Host ("STCVRC_NATIVE_CLEANUP role=gui rootExited=$($guiCleanup.rootExited) treeClosure=$($guiCleanup.treeClosure) taskkillReportedSuccess=$($guiCleanup.taskkillReportedSuccess)")
+            if (-not $guiCleanup.rootExited -or ($guiCleanup.timedOut -and -not $guiCleanup.taskkillReportedSuccess)) {
+                $script:nativeProcessTreeClosureUnconfirmed = $true
+                Add-Failure 'GUI process cleanup could not be confirmed within its bounded wait.'
+                return
+            }
+        } catch {
+            $script:nativeProcessTreeClosureUnconfirmed = $true
+            Add-Failure 'GUI process cleanup failed within its bounded wait.'
+            return
+        }
+    }
+    if (Test-Path -LiteralPath $script:subscriptionDnsStatePath) {
+        Remove-Item -LiteralPath $script:subscriptionDnsStatePath -Force
+    }
+    Start-Sleep -Seconds 2
+    if ($script:fixtureSshKeyHash -and $script:fixtureSshKeyAlias) {
+        try {
+            $serviceUsers = Join-Path $serviceData 'users'
+            foreach ($runtimeDirectory in @(Get-ServiceRuntimeDirectories -ServiceUsersPath $serviceUsers | ForEach-Object { $_.FullName })) {
+                $stagedKeyPath = Join-Path $runtimeDirectory $script:fixtureSshKeyAlias
+                if (-not (Test-Path -LiteralPath $stagedKeyPath -PathType Leaf)) { continue }
+                if ((Get-FileHash -LiteralPath $stagedKeyPath -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $script:fixtureSshKeyHash) {
+                    Remove-Item -LiteralPath $stagedKeyPath -Force -ErrorAction Stop
+                } else {
+                    Add-Failure "SSH staged-key cleanup preserved unexpected content for alias $($script:fixtureSshKeyAlias)."
+                }
+            }
+        } catch { Add-Failure "SSH staged-key cleanup: $($_.Exception.Message)" }
+    }
+    foreach ($route in @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '198.18.0.0/16' -ErrorAction SilentlyContinue)) {
+        try { $route | Remove-NetRoute -Confirm:$false -ErrorAction Stop }
+        catch { Add-Failure "Could not remove exact synthetic route: $($_.Exception.Message)" }
+    }
+    Write-Host 'STCVRC_NATIVE_TARGET_CLEANUP outcome=complete'
 }
 
 function Assert-LiveSidecarCoreIdentity {
@@ -1757,6 +1818,7 @@ $python=(Get-Command python.exe -ErrorAction Stop).Source
 $serverArgs=@('-u', ('"' + $serverPath + '"'))
 $server=Start-Process -FilePath $python -ArgumentList $serverArgs -PassThru -WindowStyle Hidden -RedirectStandardOutput $script:serverStdoutPath -RedirectStandardError $script:serverStderrPath
 $script:serverProcess=$server
+$script:nativeProcessTreeClosureUnconfirmed = $false
 try {
     $nativePortPlan = Wait-StcvrcNativePortPlanReady -PlanPath $env:STCVRC_NATIVE_PORT_PLAN -ReceiptPath $script:nativeReadyReceiptPath -Process $server -TimeoutSeconds 10
     $dnsPort = [int]$nativePortPlan.coreDnsPort
@@ -1971,36 +2033,22 @@ try {
         }
     }
 } catch {
-    Add-Failure "Native setup or GUI/CDP blocker: $($_.Exception.Message)"
+    if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) {
+        $script:nativeProcessTreeClosureUnconfirmed = $true
+        Add-Failure 'Native setup or GUI/CDP blocker: process-tree closure is unconfirmed.'
+    } else {
+        Add-Failure "Native setup or GUI/CDP blocker: $($_.Exception.Message)"
+    }
 } finally {
     if ($script:cdp) {
         try { if ($script:cdp.State -eq [Net.WebSockets.WebSocketState]::Open) { Close-CvrWebSocketWithDeadline -Socket $script:cdp -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(3)) } }
         catch { Add-Failure "WebView2 cleanup: $($_.Exception.Message)" }
         $script:cdp.Dispose()
     }
-    if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) { Stop-Service -Name $serviceName -Force -ErrorAction SilentlyContinue; & sc.exe delete $serviceName | Out-Null }
-    if ($gui) { try { $guiCleanup = Wait-CvrProcessWithDeadline -Process $gui -TimeoutMilliseconds 1 -CleanupWaitMilliseconds 10000; Write-Host ("STCVRC_NATIVE_CLEANUP role=gui rootExited=$($guiCleanup.rootExited) treeClosure=$($guiCleanup.treeClosure) taskkillReportedSuccess=$($guiCleanup.taskkillReportedSuccess)"); if (-not $guiCleanup.rootExited -or ($guiCleanup.timedOut -and -not $guiCleanup.taskkillReportedSuccess)) { Add-Failure 'GUI process cleanup could not be confirmed within its bounded wait.' } } catch { Add-Failure 'GUI process cleanup failed within its bounded wait.' } }
-    foreach ($name in @('clash-verge','clash-verge-service','verge-mihomo','verge-mihomo-alpha')) { Get-Process -Name $name -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
     if ($server) { try { $serverCleanup = Wait-CvrProcessWithDeadline -Process $server -TimeoutMilliseconds 1 -CleanupWaitMilliseconds 10000; Write-Host ("STCVRC_NATIVE_CLEANUP role=synthetic-server rootExited=$($serverCleanup.rootExited) treeClosure=$($serverCleanup.treeClosure) taskkillReportedSuccess=$($serverCleanup.taskkillReportedSuccess)"); if (-not $serverCleanup.rootExited -or ($serverCleanup.timedOut -and -not $serverCleanup.taskkillReportedSuccess)) { Add-Failure 'Synthetic server cleanup could not be confirmed within its bounded wait.' } } catch { Add-Failure 'Synthetic server cleanup failed within its bounded wait.' } }
-    if (Test-Path -LiteralPath $script:subscriptionDnsStatePath) { Remove-Item -LiteralPath $script:subscriptionDnsStatePath -Force }
-    Start-Sleep -Seconds 2
-    if ($script:fixtureSshKeyHash -and $script:fixtureSshKeyAlias) {
-        try {
-            $serviceUsers = Join-Path $serviceData 'users'
-            foreach ($runtimeDirectory in @(Get-ServiceRuntimeDirectories -ServiceUsersPath $serviceUsers | ForEach-Object { $_.FullName })) {
-                $stagedKeyPath = Join-Path $runtimeDirectory $script:fixtureSshKeyAlias
-                if (-not (Test-Path -LiteralPath $stagedKeyPath -PathType Leaf)) { continue }
-                if ((Get-FileHash -LiteralPath $stagedKeyPath -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $script:fixtureSshKeyHash) {
-                    Remove-Item -LiteralPath $stagedKeyPath -Force -ErrorAction Stop
-                } else {
-                    Add-Failure "SSH staged-key cleanup preserved unexpected content for alias $($script:fixtureSshKeyAlias)."
-                }
-            }
-        } catch { Add-Failure "SSH staged-key cleanup: $($_.Exception.Message)" }
-    }
+    Invoke-CvrNativeTargetCleanup -Gui $gui
     if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) { Add-Failure 'Temporary CVR service remained after cleanup.' }
     foreach ($name in @('clash-verge','clash-verge-service','verge-mihomo','verge-mihomo-alpha')) { if (Get-Process -Name $name -ErrorAction SilentlyContinue) { Add-Failure "Temporary process remained: $name" } }
-    foreach ($route in @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '198.18.0.0/16' -ErrorAction SilentlyContinue)) { try { $route | Remove-NetRoute -Confirm:$false -ErrorAction Stop } catch { Add-Failure "Could not remove exact synthetic route: $($_.Exception.Message)" } }
     try { Assert-SystemRoutesRemainScoped -OriginalDefaults $baselineDefaults -OriginalDns $baselineDns -Phase 'native cleanup' } catch { Add-Failure $_.Exception.Message }
 }
 $summary=@(
