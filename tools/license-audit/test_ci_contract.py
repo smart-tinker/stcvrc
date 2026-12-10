@@ -101,6 +101,32 @@ class DistributionAuditContractTests(unittest.TestCase):
             self.assertNotIn(forbidden, job)
         self.assertIn("tools/license-audit/**", workflow)
 
+    def test_active_go_toolchains_pin_1_26_12_and_preserve_rc7_rebuild(self):
+        workflow = (ROOT / ".github/workflows/test.yml").read_text(encoding="utf-8")
+        active_url = "https://go.dev/dl/go1.26.12.linux-amd64.tar.gz"
+        active_sha = "625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f"
+        old_url = "https://go.dev/dl/go1.26.11.linux-amd64.tar.gz"
+        old_sha = "9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec"
+        self.assertEqual(workflow.count(active_url), 4)
+        self.assertEqual(workflow.count(active_sha), 4)
+        self.assertEqual(workflow.count(old_url), 1)
+        self.assertEqual(workflow.count(old_sha), 1)
+        historical = workflow.split(
+            "      - name: Build fresh MIT-LZO source and verify the official installer pair\n", 1
+        )[1].split("\n      - name:", 1)[0]
+        self.assertIn(old_url, historical)
+        self.assertIn(old_sha, historical)
+
+        builder = (ROOT / "tools/source-build/ci.sh").read_text(encoding="utf-8")
+        self.assertIn("go1.26.12.linux-amd64.tar.gz", builder)
+        self.assertIn("go1.26.12.windows-amd64.zip", builder)
+        self.assertIn(active_sha, builder)
+        self.assertIn("9c7ccefaccc9865cc5493fb02f6eddc053d45acbc6e86f30ab6c400613d7fcf4", builder)
+        self.assertIn("go version go1.26.12 $host/amd64", builder)
+        self.assertIn('"go_version": "1.26.12"', builder)
+        collector = (ROOT / "tools/source-build/collect.sh").read_text(encoding="utf-8")
+        self.assertIn("= go1.26.12", collector)
+
     def test_release_documentation_links_the_audit_record(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("docs/license-audit.md", readme)

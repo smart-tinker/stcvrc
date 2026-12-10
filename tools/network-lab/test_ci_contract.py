@@ -244,12 +244,20 @@ class CIContractTests(unittest.TestCase):
         self.assertIn('--check-tls-rejection', SCRIPT)
         self.assertNotIn('build-windows.ps1', SCRIPT)
 
-    def test_candidate_go_toolchain_matches_fresh_rebuilds(self):
+    def test_candidate_go_toolchain_matches_historical_and_active_builds(self):
         manifest = json.loads((ROOT / "candidates/cvr-2.5.10/inputs.json").read_text(encoding="utf-8"))
-        builder = (ROOT / "tools/source-build/ci.sh").read_text(encoding="utf-8")
+        historical_builder = (ROOT / "tools/network-lab/ci.sh").read_text(encoding="utf-8")
         version = manifest["core"]["goVersion"]
-        self.assertIn(f"go{version}.linux-amd64.tar.gz", builder)
-        self.assertIn(f"go{version}.windows-amd64.zip", builder)
+        self.assertEqual(version, "1.26.11")
+        self.assertIn(f"go{version}.linux-amd64.tar.gz", historical_builder)
+        self.assertIn(f"readonly GO_SHA256={manifest['core']['goArchiveSha256']}", historical_builder)
+
+        builder = (ROOT / "tools/source-build/ci.sh").read_text(encoding="utf-8")
+        self.assertIn("go1.26.12.linux-amd64.tar.gz", builder)
+        self.assertIn("go1.26.12.windows-amd64.zip", builder)
+        self.assertIn("625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f", builder)
+        self.assertIn("9c7ccefaccc9865cc5493fb02f6eddc053d45acbc6e86f30ab6c400613d7fcf4", builder)
+
         job = WORKFLOWS["test.yml"].split("\n  cvr-windows-payload:\n", 1)[1].split("\n  assemble-draft-rc:\n", 1)[0]
         self.assertIn('tools/source-build/ci.sh', job)
         self.assertIn('STCVRC_BUILD_JSON', job)
@@ -482,6 +490,17 @@ class CIContractTests(unittest.TestCase):
             "run: govulncheck -show verbose -tags=with_gvisor -test ./...", scan_job
         )
 
+        x_module_versions = {
+            "golang.org/x/crypto": "v0.60.0",
+            "golang.org/x/net": "v0.64.0",
+            "golang.org/x/sync": "v0.25.0",
+            "golang.org/x/sys": "v0.50.0",
+            "golang.org/x/term": "v0.48.0",
+            "golang.org/x/text": "v0.44.0",
+            "golang.org/x/tools": "v0.52.0",
+            "golang.org/x/mod": "v0.42.0",
+            "golang.org/x/telemetry": "v0.0.0-20261009151841-97e8ea77aa2a",
+        }
         for module_file in (ROOT / "go.mod", ROOT / "test/go.mod"):
             content = module_file.read_text(encoding="utf-8")
             self.assertIn("github.com/gobwas/ws v1.5.0", content)
@@ -489,6 +508,8 @@ class CIContractTests(unittest.TestCase):
                 "github.com/insomniacslk/dhcp v0.0.0-20260719225207-c76316d4aa82",
                 content,
             )
+            for module, version in x_module_versions.items():
+                self.assertIn(f"{module} {version}", content, str(module_file))
 
         self.assertIn(
             'fetch_source "$core" https://github.com/smart-tinker/stcvrc.git '
@@ -518,6 +539,19 @@ class CIContractTests(unittest.TestCase):
             'grep -Fqx "github.com/insomniacslk/dhcp $dhcp_version"',
             source_build,
         )
+        self.assertIn('x_net_version="v0.64.0"', source_build)
+        self.assertIn(
+            'go mod edit -modfile=.ci-build.mod -require="golang.org/x/net@$x_net_version"',
+            source_build,
+        )
+        for module, version in x_module_versions.items():
+            self.assertIn(f"grep -Fqx '{module} {version}'", source_build)
+            self.assertIn(f'"{module}": "{version}"', source_build)
+        assembly = WORKFLOWS["test.yml"].split("\n  assemble-draft-rc:\n", 1)[1].split(
+            "\n  test-module:\n", 1
+        )[0]
+        for module, version in x_module_versions.items():
+            self.assertIn(f'"{module}": "{version}"', assembly)
 
         self.assertIn('$1 == "dep" && $2 == module {', source_build)
         self.assertIn("if ($3 != version) wrong=1", source_build)
