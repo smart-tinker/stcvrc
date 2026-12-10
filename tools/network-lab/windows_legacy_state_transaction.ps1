@@ -43,22 +43,61 @@ function Remove-CvrLegacyRunValue {
     } finally { $base.Dispose() }
 }
 
+function Assert-CvrLegacyStatePath {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    try {
+        $fullPath = [IO.Path]::GetFullPath($Path)
+        $currentPath = $fullPath
+        while (-not [string]::IsNullOrEmpty($currentPath)) {
+            $item = $null
+            try {
+                $item = Get-Item -LiteralPath $currentPath -Force -ErrorAction Stop
+            } catch {
+                if ($_.CategoryInfo.Category -ne [System.Management.Automation.ErrorCategory]::ObjectNotFound) { throw }
+            }
+            if ($item) {
+                $isLeaf = $currentPath -ieq $fullPath
+                if ((([int]$item.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0) -or
+                    ($isLeaf -and $item.PSIsContainer) -or (-not $isLeaf -and -not $item.PSIsContainer)) {
+                    throw 'unsafe path'
+                }
+            }
+            $parentPath = [IO.Path]::GetDirectoryName($currentPath)
+            if ([string]::IsNullOrEmpty($parentPath) -or $parentPath -ceq $currentPath) { break }
+            $currentPath = $parentPath
+        }
+        return $fullPath
+    } catch {
+        throw 'CVR window-state path validation failed.'
+    }
+}
+
 function Get-CvrLegacyState {
-    $windowStateRoot = Join-Path $env:APPDATA 'io.github.clash-verge-rev.clash-verge-rev'
+    $windowStateRoot = [IO.Path]::GetFullPath((Join-Path $env:APPDATA 'io.github.clash-verge-rev.clash-verge-rev'))
     $filePaths = @(
         (Join-Path $windowStateRoot 'window-state.json'),
         (Join-Path $windowStateRoot '.window-state.json')
     )
     $files = foreach ($path in $filePaths) {
-        if (Test-Path -LiteralPath $path -PathType Leaf) {
-            $acl = Get-Acl -LiteralPath $path
+        $path = [IO.Path]::GetFullPath($path)
+        $null = Assert-CvrLegacyStatePath -Path $path
+        if (Test-Path -LiteralPath $path -PathType Leaf -ErrorAction Stop) {
+            $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+            if ($item.Length -gt 262144) { throw 'CVR window-state preimage exceeds the bounded receipt size.' }
+            $acl = Get-Acl -LiteralPath $path -ErrorAction Stop
+            $null = Assert-CvrLegacyStatePath -Path $path
+            $bytes = [IO.File]::ReadAllBytes($path)
             [PSCustomObject]@{
                 path = $path
                 present = $true
-                bytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($path))
+                bytes = [Convert]::ToBase64String($bytes)
                 sddl = $acl.Sddl
                 acl = $acl
             }
+        } elseif (Test-Path -LiteralPath $path -ErrorAction Stop) {
+            throw 'CVR window-state target is not a regular file.'
         } else {
             [PSCustomObject]@{ path = $path; present = $false; bytes = $null; sddl = $null; acl = $null }
         }
@@ -71,6 +110,9 @@ function Get-CvrLegacyState {
     )
     $registry = foreach ($target in $registryTargets) {
         $value = Get-CvrLegacyRunValue -Hive $target.hive -Name $target.name
+        if ($value -and ($value.kind -notin @('String','ExpandString') -or $value.data -isnot [string] -or $value.data.Length -gt 4096)) {
+            throw 'CVR Run-value preimage is outside the bounded rollback contract.'
+        }
         [PSCustomObject]@{
             hive = $target.hive
             name = $target.name
@@ -97,29 +139,31 @@ function Assert-CvrLegacyState {
         $before = $Expected.files[$index]
         $after = $actual.files[$index]
         if ([bool]$after.present -ne [bool]$before.present) {
-            $failures.Add('window-state presence changed')
+            $failures.Add(('window-state[{0}]:presence' -f $index))
             continue
         }
         if ($before.present) {
-            if ($after.bytes -cne $before.bytes) { $failures.Add('window-state content changed') }
-            if ($after.sddl -cne $before.sddl) { $failures.Add('window-state ACL changed') }
+            if ($after.bytes -cne $before.bytes) { $failures.Add(('window-state[{0}]:content' -f $index)) }
+            if ($after.sddl -cne $before.sddl) { $failures.Add(('window-state[{0}]:acl' -f $index)) }
         }
     }
     for ($index = 0; $index -lt $Expected.registry.Count; $index++) {
         $before = $Expected.registry[$index]
         $after = $actual.registry[$index]
         if ([bool]$after.present -ne [bool]$before.present) {
-            $failures.Add("Run value presence changed: $($before.hive)/Registry64/$($before.name)")
+            $failures.Add(('run-value[{0}]:presence' -f $index))
             continue
         }
-        if ($before.present -and (
-            $after.kind -cne $before.kind -or
-            -not (Test-CvrRegistryDataEqual -Expected $before.data -Actual $after.data)
-        )) {
-            $failures.Add("Run value type/data changed: $($before.hive)/Registry64/$($before.name)")
+        if ($before.present) {
+            if ($after.kind -cne $before.kind) { $failures.Add(('run-value[{0}]:kind' -f $index)) }
+            if (-not (Test-CvrRegistryDataEqual -Expected $before.data -Actual $after.data)) {
+                $failures.Add(('run-value[{0}]:data' -f $index))
+            }
         }
     }
-    if ($failures.Count) { throw "CVR $Phase state mismatch: $($failures -join '; ')." }
+    if ($failures.Count) {
+        throw ('CVR legacy state mismatch: {0}.' -f [string]::Join('; ', $failures.ToArray()))
+    }
 }
 
 function Assert-CvrInstallerChangedLegacyPreimage {
@@ -144,40 +188,102 @@ function Assert-CvrInstallerChangedLegacyPreimage {
 
 function Restore-CvrLegacyState {
     param($State)
-    $failures = [Collections.Generic.List[string]]::new()
-    foreach ($entry in $State.files) {
+    $runtimeMutationLatch = Get-Variable -Name cvrRuntimeMutationBlocked -Scope Script -ErrorAction Ignore
+    if ($null -ne $runtimeMutationLatch -and
+        ($runtimeMutationLatch.Value -isnot [bool] -or [bool]$runtimeMutationLatch.Value)) {
+        throw 'CVR runtime mutation is blocked because process stop was not proven.'
+    }
+    $windowStateRoot = [IO.Path]::GetFullPath((Join-Path $env:APPDATA 'io.github.clash-verge-rev.clash-verge-rev'))
+    $expectedPaths = @(
+        (Join-Path $windowStateRoot 'window-state.json'),
+        (Join-Path $windowStateRoot '.window-state.json')
+    )
+    if (-not $State -or @($State.files).Count -ne $expectedPaths.Count) {
+        throw 'CVR preimage rollback was incomplete: legacy-state:shape-check:RuntimeException:0x80131501.'
+    }
+    for ($index = 0; $index -lt $expectedPaths.Count; $index++) {
+        $path = [IO.Path]::GetFullPath([string]$State.files[$index].path)
+        if ($path -ine $expectedPaths[$index]) {
+            throw ('CVR preimage rollback was incomplete: window-state[{0}]:path-identity:RuntimeException:0x80131501.' -f $index)
+        }
         try {
-            if (-not $entry.present) {
-                if (Test-Path -LiteralPath $entry.path) {
-                    if (-not (Test-Path -LiteralPath $entry.path -PathType Leaf)) { throw 'target is not a file' }
-                    Remove-Item -LiteralPath $entry.path -Force -ErrorAction Stop
-                }
-                continue
-            }
-            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $entry.path) | Out-Null
-            [IO.File]::WriteAllBytes($entry.path, [Convert]::FromBase64String($entry.bytes))
-            if ((Get-Acl -LiteralPath $entry.path).Sddl -cne $entry.sddl) {
-                Set-Acl -LiteralPath $entry.path -AclObject $entry.acl
-            }
+            $null = Assert-CvrLegacyStatePath -Path $path
         } catch {
-            $failures.Add('window-state preimage restore failed')
+            $failure = $_.Exception.GetBaseException()
+            $failureType = [string]$failure.GetType().Name
+            if ($failureType -notmatch '^[A-Za-z][A-Za-z0-9_.]{0,63}$') { $failureType = 'Exception' }
+            $failureHresult = '0x{0:X8}' -f ([BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$failure.HResult), 0))
+            throw ('CVR preimage rollback was incomplete: window-state[{0}]:path-check:{1}:{2}.' -f $index, $failureType, $failureHresult)
         }
     }
-    foreach ($entry in $State.registry) {
+
+    $failures = [Collections.Generic.List[string]]::new()
+    for ($fileIndex = 0; $fileIndex -lt $State.files.Count; $fileIndex++) {
+        $entry = $State.files[$fileIndex]
+        $failureStage = 'path-check'
+        try {
+            $path = [IO.Path]::GetFullPath([string]$entry.path)
+            $null = Assert-CvrLegacyStatePath -Path $path
+            if (-not $entry.present) {
+                $failureStage = 'delete-check'
+                if (Test-Path -LiteralPath $path -ErrorAction Stop) {
+                    $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+                    if ($item.PSIsContainer) { throw 'target is not a file' }
+                    $null = Assert-CvrLegacyStatePath -Path $path
+                    $failureStage = 'delete-file'
+                    Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+                }
+            } else {
+                $failureStage = 'preimage-bytes'
+                $bytes = [Convert]::FromBase64String([string]$entry.bytes)
+                if ($bytes.Length -gt 262144) { throw 'preimage too large' }
+                $acl = [Security.AccessControl.FileSecurity]::new()
+                $failureStage = 'acl-descriptor'
+                $acl.SetSecurityDescriptorSddlForm([string]$entry.sddl)
+                $failureStage = 'parent-directory'
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
+                $null = Assert-CvrLegacyStatePath -Path $path
+                $failureStage = 'file-write'
+                [IO.File]::WriteAllBytes($path, $bytes)
+                $failureStage = 'acl-read'
+                if ((Get-Acl -LiteralPath $path -ErrorAction Stop).Sddl -cne [string]$entry.sddl) {
+                    $failureStage = 'acl-write'
+                    Set-Acl -LiteralPath $path -AclObject $acl -ErrorAction Stop
+                }
+                $failureStage = 'acl-verify'
+                if ((Get-Acl -LiteralPath $path -ErrorAction Stop).Sddl -cne [string]$entry.sddl) {
+                    throw 'ACL verification'
+                }
+            }
+        } catch {
+            $failure = $_.Exception.GetBaseException()
+            $failureType = [string]$failure.GetType().Name
+            if ($failureType -notmatch '^[A-Za-z][A-Za-z0-9_.]{0,63}$') { $failureType = 'Exception' }
+            $failureHresult = '0x{0:X8}' -f ([BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$failure.HResult), 0))
+            $failures.Add(('window-state[{0}]:{1}:{2}:{3}' -f $fileIndex, $failureStage, $failureType, $failureHresult))
+        }
+    }
+    for ($registryIndex = 0; $registryIndex -lt $State.registry.Count; $registryIndex++) {
+        $entry = $State.registry[$registryIndex]
+        $failureStage = 'registry-write'
         try {
             if (-not $entry.present) {
+                $failureStage = 'registry-delete'
                 Remove-CvrLegacyRunValue -Hive $entry.hive -Name $entry.name
                 continue
             }
             Set-CvrLegacyRunValue -Hive $entry.hive -Name $entry.name -Kind $entry.kind -Data $entry.data
         } catch {
-            $failures.Add("Run-value preimage restore failed: $($entry.hive)/Registry64/$($entry.name)")
+            $failure = $_.Exception.GetBaseException()
+            $failureType = [string]$failure.GetType().Name
+            if ($failureType -notmatch '^[A-Za-z][A-Za-z0-9_.]{0,63}$') { $failureType = 'Exception' }
+            $failureHresult = '0x{0:X8}' -f ([BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$failure.HResult), 0))
+            $failures.Add(('run-value[{0}]:{1}:{2}:{3}' -f $registryIndex, $failureStage, $failureType, $failureHresult))
         }
     }
     if ($failures.Count) { throw "CVR preimage rollback was incomplete: $($failures -join '; ')." }
     Assert-CvrLegacyState -Expected $State -Phase 'preimage restore'
 }
-
 function New-CvrSyntheticLegacyPreimage {
     $baseline = Get-CvrLegacyState
     if (@($baseline.files | Where-Object { $_.present }).Count -or @($baseline.registry | Where-Object { $_.present }).Count) {

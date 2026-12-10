@@ -4,6 +4,15 @@ if (-not (Test-Path -LiteralPath $modulePath -PathType Leaf)) {
     throw 'Expected behavior RED: shared idle transaction module is missing.'
 }
 . $modulePath
+$moduleAutoLoadingPreference = $PSModuleAutoLoadingPreference
+try {
+    $PSModuleAutoLoadingPreference = 'None'
+    try { $null = Get-Acl -LiteralPath $env:SystemRoot -ErrorAction Stop } catch {
+        throw 'Expected behavior RED: shared idle helper must load its ACL module explicitly.'
+    }
+} finally {
+    $PSModuleAutoLoadingPreference = $moduleAutoLoadingPreference
+}
 $corePreimagePathScript = Join-Path $PSScriptRoot 'windows_core_preimage_paths.ps1'
 if (-not (Test-Path -LiteralPath $corePreimagePathScript -PathType Leaf)) {
     throw 'Shared core preimage restore helper is missing.'
@@ -69,6 +78,7 @@ function Assert-IdleTransactionOrder([string[]]$Expected) {
         throw 'Shared idle transaction callback order did not match.'
     }
 }
+function Get-IdleTransactionCallbackMarker { return 'helper-visible' }
 function Write-IdleProtectedBackup([string]$Path, [byte[]]$Bytes) {
     $directory = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path))
     $null = Set-CvrIdleCaptureAcl -Path $directory -Directory
@@ -107,16 +117,74 @@ try {
 Assert-IdleTransaction ($idleGuardFailure -ceq 'Idle baseline has owned GUI processes.') 'Invalid idle observation reached the candidate action.'
 Assert-IdleTransactionOrder @('capture')
 
+function New-IdleCallbackScopeProbe {
+    $capturedCallbackMarker = 'closure-local'
+    $callback = {
+        param($capture)
+        $capture.callbackProbe.entered = $true
+        $capture.callbackProbe.events.Add('action')
+        $capture.callbackProbe.localCaptured = ($capturedCallbackMarker -ceq 'closure-local')
+        try { $capture.callbackProbe.helperAvailable = ((Get-IdleTransactionCallbackMarker) -ceq 'helper-visible') } catch { $capture.callbackProbe.helperAvailable = $false }
+        throw 'synthetic-action-failure'
+    }.GetNewClosure()
+    return $callback
+}
+
 $script:idleTransactionEvents.Clear()
+$script:callbackProbe = [PSCustomObject]@{ entered = $false; localCaptured = $false; helperAvailable = $false; events = $script:idleTransactionEvents }
+$actionCallback = New-IdleCallbackScopeProbe
+$controlCapture = New-IdleTransactionCapture $false
+$null = Add-Member -InputObject $controlCapture -MemberType NoteProperty -Name callbackProbe -Value $script:callbackProbe -Force
+$callbackErrorType = $null
+try { & $actionCallback $controlCapture } catch { $callbackErrorType = $_.Exception.GetBaseException().GetType().Name }
+Assert-IdleTransaction ($script:callbackProbe.entered -is [bool] -and $script:callbackProbe.entered) 'Direct closure control did not enter the callback.'
+Assert-IdleTransaction ($script:callbackProbe.localCaptured -is [bool] -and $script:callbackProbe.localCaptured) 'Direct closure control did not retain its function-local value.'
+Assert-IdleTransaction ($callbackErrorType -ceq 'RuntimeException') 'Direct closure control did not propagate a terminating exception.'
+
+$script:idleTransactionEvents.Clear()
+$script:callbackProbe = [PSCustomObject]@{ entered = $false; localCaptured = $false; helperAvailable = $false; events = $script:idleTransactionEvents }
+$actionCallback = New-IdleCallbackScopeProbe
 $actionException = $null
+$failure = $null
 try {
-    $failure = Invoke-CvrIdleTransaction -CaptureScript { $script:idleTransactionEvents.Add('capture'); New-IdleTransactionCapture $false } -ActionScript { param($capture) $script:idleTransactionEvents.Add('action'); throw 'synthetic-action-failure' } -RestoreScript { param($capture) $script:idleTransactionEvents.Add('restore'); 'baseline' } -VerifyScript { param($capture,$restored) $script:idleTransactionEvents.Add('verify'); $true }
+    $failure = Invoke-CvrIdleTransaction -CaptureScript {
+        $script:idleTransactionEvents.Add('capture')
+        $capture = New-IdleTransactionCapture $false
+        $null = Add-Member -InputObject $capture -MemberType NoteProperty -Name callbackProbe -Value $script:callbackProbe -Force
+        return $capture
+    } -ActionScript $actionCallback -RestoreScript { param($capture) $script:idleTransactionEvents.Add('restore'); 'baseline' } -VerifyScript { param($capture,$restored) $script:idleTransactionEvents.Add('verify'); $true }
 } catch {
     $actionException = $_.Exception.Message
 }
 if ($actionException -or $script:idleTransactionEvents -notcontains 'restore') {
     throw 'Expected behavior RED: rollback callback was skipped after action failure.'
 }
+if (-not ($script:callbackProbe.entered -is [bool] -and $script:callbackProbe.entered)) {
+    $diagnosticProbe = [PSCustomObject]@{ entered = $false; localCaptured = $false; helperAvailable = $false; events = [Collections.Generic.List[string]]::new() }
+    $diagnosticCallback = New-IdleCallbackScopeProbe
+    $diagnosticCapture = New-IdleTransactionCapture $false
+    $null = Add-Member -InputObject $diagnosticCapture -MemberType NoteProperty -Name callbackProbe -Value $diagnosticProbe -Force
+    $diagnosticErrorType = $null
+    $diagnosticCategory = $null
+    $diagnosticCommand = $null
+    $diagnosticLine = 0
+    try {
+        $null = Invoke-CvrIdleCallback -Callback $diagnosticCallback -FunctionContext (Get-CvrIdleCallbackFunctionContext) -Arguments @($diagnosticCapture)
+    } catch {
+        $diagnosticErrorType = $_.Exception.GetBaseException().GetType().Name
+        $diagnosticCategory = [string]$_.CategoryInfo.Category
+        if ($_.InvocationInfo -and $_.InvocationInfo.MyCommand) {
+            $commandName = [string]$_.InvocationInfo.MyCommand.Name
+            if ($commandName -in @('Set-Item','Get-Item','Invoke-CvrIdleCallback','New-IdleCallbackScopeProbe')) { $diagnosticCommand = $commandName } else { $diagnosticCommand = 'other' }
+        }
+        if ($_.InvocationInfo) { $diagnosticLine = [int]$_.InvocationInfo.ScriptLineNumber }
+    }
+    $transactionActionOutcome = if ($failure.ActionFailure -ceq 'synthetic-action-failure') { 'synthetic' } elseif ($failure.ActionFailure) { 'other' } else { 'none' }
+    Write-Output ('Callback boundary diagnostic: transactionAction={0}; directErrorType={1}; directCategory={2}; directCommand={3}; directLine={4}; directEntered={5}; directLocal={6}; directHelper={7}' -f $transactionActionOutcome,$diagnosticErrorType,$diagnosticCategory,$diagnosticCommand,$diagnosticLine,$diagnosticProbe.entered,$diagnosticProbe.localCaptured,$diagnosticProbe.helperAvailable)
+}
+Assert-IdleTransaction ($script:callbackProbe.entered -is [bool] -and $script:callbackProbe.entered) 'Callback body was not entered.'
+Assert-IdleTransaction ($script:callbackProbe.localCaptured -is [bool] -and $script:callbackProbe.localCaptured) 'Callback closure did not retain its captured local.'
+Assert-IdleTransaction ($script:callbackProbe.helperAvailable -is [bool] -and $script:callbackProbe.helperAvailable) 'Callback closure did not resolve the injected helper function.'
 Assert-IdleTransaction ($failure.ActionFailure -ceq 'synthetic-action-failure') 'Action failure was not retained.'
 Assert-IdleTransaction ($failure.RestoreFailure -eq $null) 'Successful rollback was reported as failed.'
 Assert-IdleTransactionOrder @('capture','action','restore','verify')
@@ -1855,6 +1923,22 @@ if ($stageBindingFailures.Count) {
 $targetCapture.PSObject.Properties.Remove('profileMarker')
 
 if ($script:nativeCalls -ne 0) { throw 'Idle capture fixture reached a native action tripwire.' }
+# Preserve a safe PowerShell error classification without echoing the command or error text.
+$callbackDiagnosticOutput = @(
+    & {
+        try {
+            $null = Invoke-CvrIdleCallback -Callback {
+                Get-Command -Name 'STCVRC-SYNTHETIC-MISSING-COMMAND-DO-NOT-LOG' -ErrorAction Stop
+            } -FunctionContext (Get-CvrIdleCallbackFunctionContext)
+        } catch { }
+    } 6>&1
+)
+$callbackDiagnosticText = @($callbackDiagnosticOutput | ForEach-Object {
+    if ($_ -is [System.Management.Automation.InformationRecord]) { [string]$_.MessageData } else { [string]$_ }
+}) -join [Environment]::NewLine
+Assert-IdleTransaction ($callbackDiagnosticText -match 'Idle callback diagnostic.*errorClass=command-not-found') 'Callback diagnostic omitted safe command-not-found classification.'
+Assert-IdleTransaction ($callbackDiagnosticText -notmatch 'STCVRC-SYNTHETIC-MISSING-COMMAND-DO-NOT-LOG') 'Callback diagnostic leaked the synthetic command name.'
+
 $fixtureSha256 = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
 [pscustomobject]@{
     pass = $true

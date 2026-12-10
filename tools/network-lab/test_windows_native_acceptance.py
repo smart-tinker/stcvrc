@@ -55,16 +55,17 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
 
     def test_core_preimage_backups_require_pinned_path_hash_and_acl(self):
         source = INSTALLER_SMOKE.read_text(encoding="utf-8")
+        runtime = (INSTALLER_SMOKE.parent / "windows_idle_target_runtime.ps1").read_text(encoding="utf-8")
         path_helper = (INSTALLER_SMOKE.parent / "windows_core_preimage_paths.ps1").read_text(encoding="utf-8")
         idle_transaction = (INSTALLER_SMOKE.parent / "windows_idle_transaction.ps1").read_text(encoding="utf-8")
         workflow = (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
 
-        self.assertIn("-Label $target.backupLabel", source)
+        self.assertIn("-Label $target.backupLabel", runtime)
         self.assertIn("-Label '258-stock'", source)
-        self.assertIn("Save-CvrCorePreimageBackup", source)
-        self.assertIn("Get-CvrCorePreimageBackupBytes", source)
-        self.assertIn("backupPathPin = $backup.backupPathPin", source)
-        self.assertIn("backupDirectorySddl = $backup.backupDirectorySddl", source)
+        self.assertIn("Save-CvrCorePreimageBackup", source + runtime)
+        self.assertIn("Get-CvrCorePreimageBackupBytes", source + runtime)
+        self.assertIn("backupPathPin = $backup.backupPathPin", source + runtime)
+        self.assertIn("backupDirectorySddl = $backup.backupDirectorySddl", source + runtime)
         self.assertIn("[IO.Path]::GetFileName($backupPath) -cne 'verge-mihomo.exe'", path_helper)
         self.assertIn("$backupPath -ine $backupPathPin", path_helper)
         self.assertIn("backup SHA256 mismatch", path_helper)
@@ -75,8 +76,8 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         self.assertIn("[IO.Path]::GetFullPath([string]$pinnedFiles[$entryInfo.pin])", idle_transaction)
         self.assertIn("Get-CvrCorePreimageBackupBytes -Entry $entry", idle_transaction)
 
-        restore = source.split("function Restore-CvrCorePairPreimage", 1)[1].split(
-            "function Save-CvrSyntheticStockCore", 1
+        restore = runtime.split("function Restore-CvrCorePairPreimage", 1)[1].split(
+            "function Invoke-CvrOverlayReinstall", 1
         )[0]
         pf_validation = restore.index("Get-CvrCorePreimageBackupBytes -Entry $Preimage.programFiles")
         service_validation = restore.index("Get-CvrCorePreimageBackupBytes -Entry $Preimage.service")
@@ -89,34 +90,56 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         build = workflow.index("- name: Fresh native Windows core build")
         self.assertLess(check, build)
 
+    def test_packaged_idle_candidate_operator_contains_guarded_action_and_is_called(self):
+        smoke = INSTALLER_SMOKE.read_text(encoding="utf-8")
+        operator = (INSTALLER_SMOKE.parent / "windows_idle_preflight_target_operator.ps1").read_text(encoding="utf-8")
+        runtime = (INSTALLER_SMOKE.parent / "windows_idle_target_runtime.ps1").read_text(encoding="utf-8")
+        packager = (INSTALLER_SMOKE.parent / "rc11_stage_package.py").read_text(encoding="utf-8")
+        for staged in ("windows_idle_preflight_target_operator.ps1", "windows_idle_target_runtime.ps1", "idle-target-candidate-traffic.md"):
+            with self.subTest(staged=staged):
+                self.assertIn(staged, packager)
+        self.assertNotIn("windows_install_update.ps1", packager)
+        self.assertIn(". (Join-Path $script:idleStageRoot 'tools\\network-lab\\windows_idle_preflight_target_operator.ps1')", smoke)
+        self.assertIn("Invoke-CvrIdlePreflightTargetAcceptance", smoke)
+        self.assertIn("windows_idle_target_runtime.ps1", operator)
+        self.assertIn("Get-CvrIdlePackageStageBinding", operator)
+        self.assertIn("manifest.files", operator)
+        for callback in ("ActionScript = {", "CandidateCheckScript = {", "RestoreScript = {", "VerifyScript = {"):
+            with self.subTest(callback=callback):
+                self.assertIn(callback, operator)
+        self.assertIn("[Parameter(Mandatory)][scriptblock]$CandidateTrafficScript", operator)
+        self.assertIn("Assert-CvrIdleCandidateTrafficVerification", operator)
+        self.assertIn("Invoke-CvrIdleCallback -Callback $candidateTrafficScript -FunctionContext $callbackFunctions -Arguments @($callbackRequest)", operator)
+        self.assertNotIn("Invoke-CvrIdlePackagedNativePhase", operator)
+        self.assertIn("Invoke-NativePhase -Phase exercise", smoke)
+        self.assertIn("Invoke-NativePhase -Phase recovery", smoke)
     def test_recovery_restores_original_split_core_pair_before_native_check(self):
-        source = INSTALLER_SMOKE.read_text(encoding="utf-8")
-        self.assertIn("$originalCorePair = $idleBaselineCapture.corePair", source)
-        self.assertIn("Restore-CvrCorePairPreimage -Preimage $originalCorePair -HelperVersion '2.5.8'", source)
-        self.assertIn("-ExpectedProgramFilesCoreSha $originalCorePair.programFiles.sha256", source)
-        self.assertIn("-ExpectedServiceCoreSha $originalCorePair.service.sha256", source)
-        self.assertIn("-RecoveryServiceCorePreimagePath $originalCorePair.service.backup", source)
-        self.assertIn("-ExpectedProgramFilesCoreSha256 $ExpectedProgramFilesCoreSha", source)
-        self.assertIn("-ExpectedServiceCoreSha256 $ExpectedServiceCoreSha", source)
-        self.assertIn("if ($originalCorePair.programFiles.sha256 -cne $stockProgramFilesCore.sha256)", source)
-        self.assertIn("if ($originalCorePair.programFiles.sha256 -ceq $coreSha)", source)
-        self.assertIn("if ($originalCorePair.service.sha256 -cne $coreSha)", source)
-        self.assertIn("GetFileName([string]$env:CUSTOM_CORE) -cne 'verge-mihomo.exe'", source)
-        self.assertIn("$stockHelper.path --install-core $env:CUSTOM_CORE --sha256 $coreSha", source)
+        smoke = INSTALLER_SMOKE.read_text(encoding="utf-8")
+        operator = (INSTALLER_SMOKE.parent / "windows_idle_preflight_target_operator.ps1").read_text(encoding="utf-8")
+        runtime = (INSTALLER_SMOKE.parent / "windows_idle_target_runtime.ps1").read_text(encoding="utf-8")
         native = NATIVE_SMOKE.read_text(encoding="utf-8")
+        self.assertIn("Invoke-CvrIdlePreflightTargetAcceptance", smoke)
+        self.assertIn("Restore-CvrCorePairPreimage -Preimage $capture.corePair -HelperVersion '2.5.8'", operator)
+        self.assertIn("corePair.programFiles.sha256 -cne [string]$context.ExpectedPins.programFilesCore", operator)
+        self.assertIn("corePair.service.sha256 -cne [string]$context.ExpectedPins.serviceCore", operator)
+        self.assertNotIn("corePair.programFiles.sha256 -ceq $candidateCoreSha", operator)
+        self.assertNotIn("corePair.service.sha256 -cne $candidateCoreSha", operator)
+        self.assertIn("Invoke-CvrIdleStoppedMutation -StopScript", operator)
+        self.assertEqual(operator.count("Invoke-CvrIdleStoppedMutation -StopScript"), 3)
+        self.assertIn("Restore-CvrCorePairPreimage", runtime)
+        self.assertIn("Install-CvrIdleService -Version '2.5.8'", operator)
+        self.assertIn("recoveryServiceCorePreimagePath = [string]$capture.corePair.service.backup", operator)
+        self.assertIn("Join-Path ([IO.Path]::GetFullPath($env:STCVRC_STAGE_ROOT)) 'local'", native)
+        self.assertIn("-ExpectedProgramFilesCoreSha $request.expectedProgramFilesCoreSha256", smoke)
+        self.assertIn("-ExpectedServiceCoreSha $request.expectedServiceCoreSha256", smoke)
+        self.assertIn("--install-service --install-core $preimagePath --sha256 $script:expectedServiceCoreSha", native)
         self.assertIn("$script:expectedProgramFilesCoreSha -cne $coreSha", native)
         self.assertIn("$script:expectedServiceCoreSha -cne $coreSha", native)
         service_identity = native.split("function Assert-LiveCoreIdentity", 1)[1].split(
-            "function Assert-LiveSidecarCoreIdentity", 1
-        )[0]
-        sidecar_identity = native.split("function Assert-LiveSidecarCoreIdentity", 1)[1].split(
-            "function Get-RuntimeDnsListen", 1
+            "function Install-CvrRecoveryService", 1
         )[0]
         self.assertIn("$script:expectedServiceCoreSha", service_identity)
-        self.assertIn("$script:expectedProgramFilesCoreSha", sidecar_identity)
-        self.assertIn("original pair after native recovery", source)
-
-
+        self.assertIn("Assert-LiveCoreIdentity", native)
     def test_recovery_keeps_helper_service_running_and_checks_service_readiness(self):
         source = NATIVE_SMOKE.read_text(encoding="utf-8")
         recovery_install = source.split("function Install-CvrRecoveryService", 1)[1].split(
@@ -225,7 +248,12 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         self.assertLess(app_data_checks[0], check)
         self.assertLess(check, app_data_checks[1])
         self.assertIn("$env:APPDATA = $selfCheckAppDataRoot", step)
-        self.assertIn("Remove-Item -LiteralPath $selfCheckAppDataRoot -Recurse -Force -ErrorAction Stop", step)
+        self.assertIn("$syntheticStateRoot = Join-Path $selfCheckAppDataRoot", step)
+        self.assertIn("$remainingStateEntries = @(Get-ChildItem -LiteralPath $syntheticStateRoot -Force -ErrorAction Stop)", step)
+        self.assertIn("Remove-Item -LiteralPath $syntheticStateRoot -Force -ErrorAction Stop", step)
+        self.assertIn("$remainingAppDataEntries = @(Get-ChildItem -LiteralPath $selfCheckAppDataRoot -Force -ErrorAction Stop)", step)
+        self.assertIn("Remove-Item -LiteralPath $selfCheckAppDataRoot -Force -ErrorAction Stop", step)
+        self.assertNotIn("Remove-Item -LiteralPath $selfCheckAppDataRoot -Recurse", step)
         self.assertLess(workflow.index("Test-CvrInstallerActionFailureRollback"), build)
         self.assertIn("function Test-CvrInstallerActionFailureRollback", helper)
         self.assertIn("Invoke-CvrStateTransaction -Phase 'intentional action-failure self-check'", helper)
@@ -233,14 +261,33 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         self.assertNotIn("CUSTOM_CORE", helper)
 
     def test_install_update_and_recovery_run_native_phases_in_order(self):
-        source = INSTALLER_SMOKE.read_text(encoding="utf-8")
-        phases = ("-Phase seed", "-Phase exercise", "-Phase recovery")
-        positions = [source.index(phase) for phase in phases]
-        self.assertEqual(positions, sorted(positions))
-        self.assertIn("Invoke-CvrInstaller -Version '2.5.8'", source)
-        self.assertIn("Invoke-CvrInstaller -Version '2.5.10'", source)
-        self.assertIn("Invoke-NativePhase", source)
+        smoke = INSTALLER_SMOKE.read_text(encoding="utf-8")
+        operator = (INSTALLER_SMOKE.parent / "windows_idle_preflight_target_operator.ps1").read_text(encoding="utf-8")
+        seed = smoke.index("Invoke-NativePhase -Phase seed")
+        candidate_callback = smoke.index("$candidateTrafficScript = {")
+        exercise = smoke.index("Invoke-NativePhase -Phase exercise", candidate_callback)
+        recovery_callback = smoke.index("$recoveryVerificationScript = {", exercise)
+        recovery = smoke.index("Invoke-NativePhase -Phase recovery", recovery_callback)
+        invoke = smoke.index("Invoke-CvrIdlePreflightTargetAcceptance", recovery)
+        self.assertLess(seed, candidate_callback)
+        self.assertLess(candidate_callback, exercise)
+        self.assertLess(exercise, recovery_callback)
+        self.assertLess(recovery_callback, recovery)
+        self.assertLess(recovery, invoke)
 
+        action = operator.index("ActionScript = {")
+        traffic = operator.index("Invoke-CvrIdleCallback -Callback $candidateTrafficScript -FunctionContext $callbackFunctions -Arguments @($callbackRequest)", action)
+        candidate = operator.index("CandidateCheckScript = {", traffic)
+        restore = operator.index("RestoreScript = {", candidate)
+        recovery_check = operator.index("Invoke-CvrIdleCallback -Callback $recoveryVerificationCallback -FunctionContext $callbackFunctions -Arguments @($recoveryRequest)", restore)
+        verify = operator.index("VerifyScript = {", recovery_check)
+        self.assertLess(action, traffic)
+        self.assertLess(traffic, candidate)
+        self.assertLess(candidate, restore)
+        self.assertLess(restore, recovery_check)
+        self.assertLess(recovery_check, verify)
+        self.assertIn("Invoke-CvrInstaller -Version '2.5.10'", operator)
+        self.assertIn("Invoke-CvrInstaller -Version '2.5.8'", operator)
     def test_nsis_side_effects_and_split_core_preimages_are_restored(self):
         source = INSTALLER_SMOKE.read_text(encoding="utf-8")
         helper = (INSTALLER_SMOKE.parent / "windows_legacy_state_transaction.ps1").read_text(encoding="utf-8")
@@ -248,7 +295,9 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         self.assertIn("Invoke-CvrStateTransaction", helper)
         self.assertIn("Assert-CvrInstallerChangedLegacyPreimage", helper)
         self.assertIn("Restore-CvrLegacyState", helper)
-        self.assertIn("if ((Get-Acl -LiteralPath $entry.path).Sddl -cne $entry.sddl)", helper)
+        self.assertIn("$acl.SetSecurityDescriptorSddlForm([string]$entry.sddl)", helper)
+        self.assertIn("if ((Get-Acl -LiteralPath $path -ErrorAction Stop).Sddl -cne [string]$entry.sddl)", helper)
+        self.assertIn("Set-Acl -LiteralPath $path -AclObject $acl -ErrorAction Stop", helper)
         self.assertIn("Get-CvrCorePairPreimage", source)
         self.assertIn("Restore-CvrCorePairPreimage", source)
         self.assertIn("Set-CvrSyntheticSplitCorePreimage", source)
@@ -533,78 +582,69 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
 
 
     def test_cvr_2510_overlay_reinstall_starts_with_running_gui(self):
-        source = INSTALLER_SMOKE.read_text(encoding="utf-8")
-        self.assertIn("function Invoke-CvrOverlayReinstall", source)
-        overlay = source.split("function Invoke-CvrOverlayReinstallAction", 1)[1].split(
+        smoke = INSTALLER_SMOKE.read_text(encoding="utf-8")
+        operator = (INSTALLER_SMOKE.parent / "windows_idle_preflight_target_operator.ps1").read_text(encoding="utf-8")
+        runtime = (INSTALLER_SMOKE.parent / "windows_idle_target_runtime.ps1").read_text(encoding="utf-8")
+        self.assertIn("function Invoke-CvrOverlayReinstall", runtime)
+        overlay = runtime.split("function Invoke-CvrOverlayReinstallAction", 1)[1].split(
             "\nfunction ", 1
         )[0]
+        runtime_start = runtime.split("function Start-CvrRuntimeJob", 1)[1].split(
+            "\nfunction Complete-CvrRuntimeJob", 1
+        )[0]
         for assertion in (
-            "Start-Process -FilePath $guiPath -PassThru",
-            "Get-Process -Id $gui.Id",
-            "$installerPaths['2.5.10']",
-            "'/UPDATE'",
-            "Expected the pinned CVR GUI process to exit during overlay",
-            "if ($gui.HasExited -and $installerProcess.HasExited -and",
-            "$gui.ExitTime.ToUniversalTime() -lt $installerProcess.ExitTime.ToUniversalTime()",
+            "Start-CvrRuntimeJob -Role 'overlay-gui-2.5.10'",
+            "if ($guiJob.Job.RootHasExited)",
+            "if (-not $guiJob.Job.RootHasExited)",
+            "$installerJob = Start-CvrRuntimeJob -Role 'installer-2.5.10' -InstallerArguments @('/S','/P','/UPDATE','/NS')",
+            "Complete-CvrRuntimeJob -Process $installerJob",
+            "$guiExitUtc -eq [DateTime]::MinValue",
+            "$guiExitUtc -lt $installerJob.Job.StartedUtc",
+            "$guiExitUtc -ge $installerResult.RootExitUtc",
+            "WaitForTree(5000)",
+            "if (-not $guiResult.TreeStopped)",
+            "$guiResult.TimedOut",
+            "Close-CvrRuntimeJob -Process $installerJob",
+            "Close-CvrRuntimeJob -Process $guiJob",
+            "Get-FileHash -LiteralPath $guiPath -Algorithm SHA256",
             "Get-InstalledCvrDirectory -ExpectedVersion '2.5.10'",
         ):
             with self.subTest(assertion=assertion):
                 self.assertIn(assertion, overlay)
-        exit_time_fallback = overlay.split(
-            "if ($gui.HasExited -and $installerProcess.HasExited -and", 1
+        self.assertLess(
+            overlay.index("Start-CvrRuntimeJob -Role 'overlay-gui-2.5.10'"),
+            overlay.index("Start-CvrRuntimeJob -Role 'installer-2.5.10'"),
         )
-        self.assertEqual(len(exit_time_fallback), 2)
-        exit_time_fallback = exit_time_fallback[1].split(
-            "if (-not $installerProcess.HasExited)", 1
-        )[0]
+        self.assertNotIn("Start-Process", overlay)
         for assertion in (
-            "$gui.ExitTime.ToUniversalTime() -ge $installerProcess.StartTime.ToUniversalTime()",
-            "$gui.ExitTime.ToUniversalTime() -lt $installerProcess.ExitTime.ToUniversalTime()",
-            "$guiExitedDuringOverlay = $true",
+            "'installer-2.5.10' {",
+            "$version = '2.5.10'; $pinName = 'updateInstaller'; $timeoutSeconds = 120",
+            "$path = [string]$script:installerPaths[$version]",
+            "Pinned update installer path changed.",
+            "Get-CvrRuntimeExpectedPin -Name $pinName",
+            "Assert-CvrRuntimeFilePin -Path $path -ExpectedSha256 ([string]$expectedSha)",
+            "'overlay-gui-2.5.10' {",
+            "$expectedGui = if ($script:idleTargetRuntime)",
+            "Assert-CvrRuntimeFilePin -Path $path -ExpectedSha256 $expectedGui",
         ):
-            with self.subTest(fallback_assertion=assertion):
-                self.assertIn(assertion, exit_time_fallback)
-        polling = overlay.split("while ([DateTime]::UtcNow -lt $deadline)", 1)[1].split(
-            "if ($installerProcess.HasExited) { break }", 1
-        )[0]
-        self.assertIn("$gui.HasExited", polling)
-        gui_exit_observation = polling.split("$gui.HasExited", 1)[1]
-        for assertion in (
-            "$guiExitTime = $gui.ExitTime.ToUniversalTime()",
-            "$installerProcess.Refresh()",
-            "$guiExitTime -ge $installerProcess.StartTime.ToUniversalTime() -and",
-            "(-not $installerProcess.HasExited -or",
-            "$guiExitTime -lt $installerProcess.ExitTime.ToUniversalTime())",
-            "$guiExitedDuringOverlay = $true",
-        ):
-            with self.subTest(polling_assertion=assertion):
-                self.assertIn(assertion, gui_exit_observation)
-        if "$guiExitTime =" in gui_exit_observation and "$installerProcess.Refresh()" in gui_exit_observation:
-            self.assertLess(
-                gui_exit_observation.index("$guiExitTime ="),
-                gui_exit_observation.index("$installerProcess.Refresh()"),
-            )
-        if "$installerProcess.Refresh()" in gui_exit_observation and "$guiExitTime -ge $installerProcess.StartTime.ToUniversalTime()" in gui_exit_observation:
-            self.assertLess(
-                gui_exit_observation.index("$installerProcess.Refresh()"),
-                gui_exit_observation.index("$guiExitTime -ge $installerProcess.StartTime.ToUniversalTime()"),
-            )
-        self.assertIn(
-            "if ($guiExitTime -ge $installerProcess.StartTime.ToUniversalTime() -and\n"
-            "                    (-not $installerProcess.HasExited -or\n"
-            "                    $guiExitTime -lt $installerProcess.ExitTime.ToUniversalTime())) {\n"
-            "                    $guiExitedDuringOverlay = $true\n"
-            "                }",
-            gui_exit_observation,
+            with self.subTest(assertion=assertion):
+                self.assertIn(assertion, runtime_start)
+        action = operator.split("ActionScript = {", 1)[1].split("CandidateCheckScript = {", 1)[0]
+        first_core = action.index("Install-CandidateCore -InstallDirectory $install2510")
+        overlay_call = action.index("Invoke-CvrOverlayReinstall -InstallDirectory $install2510")
+        second_core = action.index("Install-CandidateCore -InstallDirectory $install2510", first_core + 1)
+        self.assertLess(first_core, overlay_call)
+        self.assertLess(overlay_call, second_core)
+        candidate_core_calls = [
+            line.strip()
+            for line in action.splitlines()
+            if "Install-CandidateCore -InstallDirectory $install2510" in line
+        ]
+        self.assertEqual(len(candidate_core_calls), 2)
+        self.assertTrue(
+            all("-CorePath $sourceCore -ExpectedSha256 $candidateCoreSha" in line for line in candidate_core_calls)
         )
-        overlay_call = "Invoke-CvrOverlayReinstall -InstallDirectory $install2510"
-        self.assertIn(overlay_call, source)
-        update_stage = source.index("Install-CandidateCore -InstallDirectory $install2510")
-        overlay_position = source.index(overlay_call)
-        exercise_position = source.index("Invoke-NativePhase -Phase exercise")
-        self.assertLess(update_stage, overlay_position)
-        self.assertLess(overlay_position, exercise_position)
-
+        self.assertIn("Invoke-NativePhase -Phase exercise", smoke)
     def test_service_ssh_key_file_is_used_by_authenticated_loopback_traffic(self):
         source = NATIVE_SMOKE.read_text(encoding="utf-8")
         self.assertIn("function Test-SshPrivateKeyInServiceMode", source)
@@ -782,150 +822,238 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
 
 
     def test_public_installer_runs_candidate_from_captured_idle_baseline_and_restores_it(self):
-        source = INSTALLER_SMOKE.read_text(encoding="utf-8")
-        helper = (INSTALLER_SMOKE.parent / "windows_legacy_state_transaction.ps1").read_text(encoding="utf-8")
-        guard = (INSTALLER_SMOKE.parent / "windows_idle_baseline_guard.ps1").read_text(encoding="utf-8")
+        smoke = INSTALLER_SMOKE.read_text(encoding="utf-8")
+        native = (INSTALLER_SMOKE.parent / "windows_native_acceptance.ps1").read_text(encoding="utf-8")
+        operator = (INSTALLER_SMOKE.parent / "windows_idle_preflight_target_operator.ps1").read_text(encoding="utf-8")
+        runtime = (INSTALLER_SMOKE.parent / "windows_idle_target_runtime.ps1").read_text(encoding="utf-8")
         adapter = (INSTALLER_SMOKE.parent / "windows_idle_transaction.ps1").read_text(encoding="utf-8")
+        packager = (INSTALLER_SMOKE.parent / "rc11_stage_package.py").read_text(encoding="utf-8")
+        workflow = (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
 
-        callbacks = source.index("$idleTransactionCallbacks = @{")
-        capture_call = source.index(
-            "CaptureScript = { New-CvrIdleTransactionCapture",
-            callbacks,
-        )
-        update = source.index("Invoke-CvrInstaller -Version '2.5.10'", capture_call)
-        exercise = source.index("Invoke-NativePhase -Phase exercise", update)
-        candidate_idle = source.index("Install-CvrIdleService -Version '2.5.10'", exercise)
-        candidate_guard = source.index("Assert-CvrIdleBaseline @candidateIdleObservation", candidate_idle)
-        recovery = source.index("Invoke-CvrInstaller -Version '2.5.8'", candidate_guard)
-        restore_callback = source.index(
-            "RestoreScript = { param($capture) Restore-CvrIdleTransaction -Capture $capture }",
-            recovery,
-        )
-        verify_callback = source.index("VerifyScript = {", restore_callback)
-        invoke = source.index("Invoke-CvrIdleTransaction @idleTransactionCallbacks", verify_callback)
-        self.assertLess(capture_call, update)
-        self.assertLess(update, exercise)
-        self.assertLess(exercise, candidate_idle)
-        self.assertLess(candidate_idle, candidate_guard)
-        self.assertLess(candidate_guard, recovery)
-        self.assertLess(recovery, restore_callback)
-        self.assertLess(restore_callback, verify_callback)
-        self.assertLess(verify_callback, invoke)
         for assertion in (
-            "$null = Assert-CvrIdleBaseline @restored",
-            "Assert-CvrCorePairPreimage -Preimage $capture.corePair",
-            "Assert-CvrLegacyState -Expected $capture.legacyState",
+            "windows_idle_capture_operator.ps1",
+            "Invoke-CvrIdleOperatorChild",
+            "STCVRC_STAGE_MANIFEST_SHA256",
+            "Get-CvrIdlePackageStageBinding",
+            "ExpectedPackageManifestSha256",
+            "ExpectedPlanSha256 = $ExpectedPlanSha256",
+            "ExpectedPins = $normalizedExpectedPins",
+            "RefreshObservationScript = {",
         ):
-            with self.subTest(assertion=assertion):
-                self.assertIn(assertion, source[verify_callback:invoke])
+            with self.subTest(smoke_assertion=assertion):
+                self.assertIn(assertion, smoke + operator)
 
-        action = adapter.index("& $ActionScript")
-        restore = adapter.index("& $RestoreScript")
-        verify = adapter.index("& $VerifyScript")
-        self.assertLess(action, restore)
-        self.assertLess(restore, verify)
-        self.assertIn("$intent.Value -isnot [bool] -or $intent.Value", adapter)
-        self.assertIn("ActionFailure = $actionFailure", adapter)
-        self.assertIn("RestoreFailure = $restoreFailure", adapter)
+        capture_seed = smoke[smoke.index("$captureSeed = [ordered]@{"):smoke.index("$captureChild = Invoke-CvrIdleOperatorChild")]
+        for assertion in (
+            "ExpectedOwnerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+            "ExpectedSessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId",
+            "ExpectedServiceAccountSid =",
+            "corePair = $script:idleCorePair",
+            "legacyState = $script:idleLegacyState",
+            "pinnedFiles = $script:idlePinnedFiles",
+        ):
+            with self.subTest(capture_assertion=assertion):
+                self.assertIn(assertion, capture_seed)
 
-        candidate_program_files_guard = source.index(
-            "$candidateProgramFilesCore = Join-Path $install2510 'verge-mihomo.exe'",
-            exercise,
-        )
-        candidate_service_stage = source.index(
-            "$candidateServiceHelper = Get-CvrServiceInstallHelper -Version '2.5.10'",
-            candidate_program_files_guard,
-        )
-        candidate_pair = source.index("$candidateCorePair = Get-CvrCorePairPreimage", candidate_service_stage)
-        self.assertLess(exercise, candidate_program_files_guard)
-        self.assertLess(candidate_program_files_guard, candidate_service_stage)
-        candidate_service_core_guard = source.index(
-            "$candidateServiceCore = Join-Path $serviceData 'cores\\verge-mihomo.exe'",
-            candidate_service_stage,
-        )
-        self.assertLess(candidate_service_stage, candidate_service_core_guard)
-        self.assertLess(candidate_service_core_guard, candidate_pair)
-        self.assertIn("Candidate service core SHA256 mismatch before idle preimage capture.", source)
-        self.assertIn("Candidate Program Files core changed after the 2.5.10 native exercise.", source)
-        self.assertIn("$candidateServiceHelper.path --install-core $env:CUSTOM_CORE --sha256 $coreSha", source)
+        action = operator.index("ActionScript = {")
+        candidate = operator.index("CandidateCheckScript = {", action)
+        restore = operator.index("RestoreScript = {", candidate)
+        verify = operator.index("VerifyScript = {", restore)
+        invoke = operator.index("Invoke-CvrIdlePreflightTargetTransaction @targetTransactionArguments", verify)
+        self.assertLess(action, candidate)
+        self.assertLess(candidate, restore)
+        candidate_check = operator[candidate:restore]
+        precheck = "Candidate Program Files core check failed:"
+        restage = "$null = Install-CandidateCore -InstallDirectory $installDirectory -Phase '2.5.10 post-native exercise' -HelperVersion '2.5.10' -CorePath ([string]$capture.pinnedFiles.candidateCore) -ExpectedSha256 $candidateCoreSha"
+        pair_check = "$progressState.ActionStep = 'candidate-verify-core-pair'"
+        self.assertIn(precheck, candidate_check)
+        self.assertIn(restage, candidate_check)
+        self.assertIn("Candidate core pair check failed:", candidate_check)
+        self.assertLess(candidate_check.index("$null = Stop-CvrRunnerRuntime"), candidate_check.index(precheck))
+        self.assertLess(candidate_check.index(precheck), candidate_check.index(restage))
+        self.assertLess(candidate_check.index(restage), candidate_check.index(pair_check))
+        action_script = operator[action:candidate]
+        candidate_overlay_core = "$null = Install-CandidateCore -InstallDirectory $install2510 -Phase '2.5.10 overlay'"
+        stop_runtime = "$null = Stop-CvrRunnerRuntime"
+        service_install = "Install-CvrIdleService -Version '2.5.10'"
+        traffic_invoke = "Invoke-CvrIdleCallback -Callback $candidateTrafficScript"
+        self.assertIn(candidate_overlay_core, action_script)
+        self.assertNotIn(service_install, action_script, "native exercise must install the candidate service from the pinned GUI")
+        self.assertIn(stop_runtime, action_script)
+        overlay_index = action_script.index(candidate_overlay_core)
+        post_overlay_stop = action_script.find(stop_runtime, overlay_index)
+        self.assertNotEqual(post_overlay_stop, -1, "native exercise must start with the candidate service removed")
+        self.assertLess(post_overlay_stop, action_script.index(traffic_invoke))
 
-        capture = source.split("function New-CvrIdleTransactionCapture", 1)[1].split(
-            "function Restore-CvrIdleTransaction", 1
+        candidate_core_function = runtime.split("function Install-CandidateCore {", 1)[1].split(
+            "\nfunction ", 1
         )[0]
         for assertion in (
-            "Get-CvrIdleBaselineObservation",
-            "Assert-CvrIdleTargetCapture -Capture $capture",
-            "Assert-CvrCorePairPreimage -Preimage $CorePair",
-            "Assert-CvrLegacyState -Expected $LegacyState",
+            "if (-not $CorePath) { $CorePath = $env:CUSTOM_CORE }",
+            "if (-not $ExpectedSha256) { $ExpectedSha256 = $coreSha }",
+            "Copy-Item -LiteralPath $CorePath -Destination $installedCore -Force",
+            "(Get-FileHash -LiteralPath $installedCore -Algorithm SHA256).Hash.ToLowerInvariant() -cne $ExpectedSha256",
+            "Get-CvrServiceInstallHelper -Version $HelperVersion",
+            "(Get-FileHash -LiteralPath $helpers[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $helperPin.sha256",
+            '$null = Invoke-CvrRuntimeJob -Role "helper-$HelperVersion-core" -CorePath $CorePath -CoreSha256 $ExpectedSha256',
+            "$stagedCore = Join-Path $serviceData 'cores\\verge-mihomo.exe'",
+            "(Get-FileHash -LiteralPath $stagedCore -Algorithm SHA256).Hash.ToLowerInvariant() -ne $ExpectedSha256",
         ):
-            with self.subTest(assertion=assertion):
-                self.assertIn(assertion, capture)
-        for mutation in (
-            "Get-CvrCorePairPreimage",
-            "Get-CvrLegacyState",
-            "Install-CvrIdleService",
-            "Assert-NoService",
-            "Assert-NoCvrProcesses",
-            "coreShouldBeRunning = [bool]$false",
-        ):
-            with self.subTest(mutation=mutation):
-                self.assertNotIn(mutation, capture)
-
-        setup = source.split("$idleTransactionCallbacks = @{", 1)[0]
-        for assertion in (
-            "$script:idleCoreShouldBeRunning = [bool]$false",
-            "$script:idleCorePair = Get-CvrCorePairPreimage -InstallDirectory $install258",
-            "$script:idleLegacyState = Get-CvrLegacyState",
-            "$idleSetupObservation = Install-CvrIdleService -Version '2.5.8'",
-        ):
-            with self.subTest(assertion=assertion):
-                self.assertIn(assertion, setup)
+            with self.subTest(candidate_helper_assertion=assertion):
+                self.assertIn(assertion, candidate_core_function)
+        helper_invocation = '$null = Invoke-CvrRuntimeJob -Role "helper-$HelperVersion-core" -CorePath $CorePath -CoreSha256 $ExpectedSha256'
         self.assertLess(
-            source.index("Install-CvrIdleService -Version '2.5.8'", 0, callbacks),
-            callbacks,
+            candidate_core_function.index("Copy-Item -LiteralPath $CorePath -Destination $installedCore -Force"),
+            candidate_core_function.index("(Get-FileHash -LiteralPath $installedCore -Algorithm SHA256).Hash.ToLowerInvariant() -cne $ExpectedSha256"),
         )
-        self.assertIn("-CoreShouldBeRunning $script:idleCoreShouldBeRunning", source[capture_call:update])
-        self.assertIn("-ExpectedTargetIdentity $script:idleTargetIdentity", source[capture_call:update])
-        self.assertIn("Restored idle owner intent differs from the captured intent.", source[verify_callback:invoke])
+        self.assertLess(
+            candidate_core_function.index("(Get-FileHash -LiteralPath $installedCore -Algorithm SHA256).Hash.ToLowerInvariant() -cne $ExpectedSha256"),
+            candidate_core_function.index(helper_invocation),
+        )
+        self.assertLess(
+            candidate_core_function.index(helper_invocation),
+            candidate_core_function.index("$stagedCore = Join-Path $serviceData"),
+        )
 
-        restore_function = source.split("function Restore-CvrIdleTransaction", 1)[1].split(
-            "function Invoke-NativePhase", 1
+        runtime_invoker = runtime.split("function Invoke-CvrRuntimeJob", 1)[1].split(
+            "\nfunction ", 1
         )[0]
         for assertion in (
-            "Restore-CvrCorePairPreimage",
-            "Restore-CvrLegacyState",
-            "ProgramFilesEntry $Capture.corePair.programFiles",
-            "Assert-CvrCorePairPreimage",
-            "Assert-CvrLegacyState",
-            "Get-CvrIdleBaselineObservation",
-            "Assert-CvrIdleBaseline",
+            "Start-CvrRuntimeJob -Role $Role -InstallerArguments $InstallerArguments -CorePath $CorePath -CoreSha256 $CoreSha256",
+            "return Complete-CvrRuntimeJob -Process $process",
+            "finally { Close-CvrRuntimeJob -Process $process }",
         ):
-            with self.subTest(assertion=assertion):
-                self.assertIn(assertion, restore_function)
-
-        transaction = helper.split("function Invoke-CvrStateTransaction", 1)[1].split(
-            "function Test-CvrInstallerActionFailureRollback", 1
+            with self.subTest(runtime_invoker_assertion=assertion):
+                self.assertIn(assertion, runtime_invoker)
+        runtime_completer = runtime.split("function Complete-CvrRuntimeJob", 1)[1].split(
+            "\nfunction ", 1
         )[0]
-        self.assertNotIn("Synthetic NSIS preimage fixture was not prepared.", transaction)
-        self.assertIn("if ($script:legacyStateFixture)", transaction)
-        self.assertIn(
-            "if ($CoreShouldBeRunning -isnot [bool] -or $ControllerListening -isnot [bool])",
-            guard,
-        )
-        self.assertIn(
-            "$idleBaselineGuardScript = Join-Path $PSScriptRoot 'windows_idle_baseline_guard.ps1'",
-            source,
-        )
-        self.assertIn(". $idleBaselineGuardScript", source)
-        self.assertIn(
-            "Get-Command -Name Assert-CvrIdleBaseline -CommandType Function",
-            source,
-        )
-        guard_import = source.index(". $idleBaselineGuardScript")
-        capture_call = source.index(
-            "CaptureScript = { New-CvrIdleTransactionCapture"
-        )
-        self.assertLess(guard_import, capture_call)
+        for assertion in (
+            "WaitForTree([int]$Process.TimeoutSeconds * 1000)",
+            "if (-not $result.TreeStopped)",
+            "if ($result.TimedOut)",
+            "if ($result.FailureReason -cne 'none')",
+            "if ($result.ExitCode -ne 0)",
+        ):
+            with self.subTest(runtime_completion_assertion=assertion):
+                self.assertIn(assertion, runtime_completer)
 
+        seed_start = smoke.index("$install258 = Invoke-CvrInstaller -Version '2.5.8'")
+        seed_end = smoke.index("Invoke-NativePhase -Phase seed", seed_start)
+        seed = smoke[seed_start:seed_end]
+        self.assertNotIn("$baselineServiceStageOutput = & $stockHelper.path --install-core", seed)
+        self.assertIn(
+            "Install-CandidateCore -InstallDirectory $install258 -Phase '2.5.8 baseline' -HelperVersion '2.5.8'",
+            seed,
+        )
+
+        callback_start = smoke.index("$candidateTrafficScript = {")
+        callback_end = smoke.index("$recoveryVerificationScript = {", callback_start)
+        candidate_callback = smoke[callback_start:callback_end]
+        native_exercise = "Invoke-NativePhase -Phase exercise"
+        service_executable_check = "$nativeCallbackContext.CandidateTrafficStage = 'service-executable'"
+        self.assertIn(native_exercise, candidate_callback)
+        self.assertNotIn(
+            service_executable_check,
+            candidate_callback,
+            "native cleanup removes the service executable before the outer callback returns",
+        )
+
+        start_service = native.split("function Start-CvrService", 1)[1].split("\nfunction ", 1)[0]
+        service_identity = native.split("function Assert-LiveServiceIdentity", 1)[1].split("\nfunction ", 1)[0]
+        self.assertLess(
+            start_service.index("Invoke-CvrCommand -Command 'install_service'"),
+            start_service.rindex("Assert-LiveServiceIdentity"),
+        )
+        for assertion in (
+            "if (-not [StringComparer]::OrdinalIgnoreCase.Equals($serviceExe, $expected))",
+            "if (-not (Test-Path -LiteralPath $serviceExe -PathType Leaf))",
+            "if ($serviceHash -ne $script:expectedServiceSha)",
+        ):
+            with self.subTest(service_identity=assertion):
+                self.assertIn(assertion, service_identity)
+        self.assertIn("candidateServiceExeSha256 = $script:expectedServiceSha", native)
+        self.assertIn(
+            "-not $candidateServiceExe -or [string]$candidateServiceExe.Value -cne [string]$Request.candidateServiceExeSha256",
+            operator,
+        )
+        self.assertLess(restore, verify)
+        self.assertLess(verify, invoke)
+
+        for assertion in (
+            "CandidateTrafficScript",
+            "Assert-CvrIdleCandidateTrafficVerification",
+            "capture.corePair.programFiles.sha256 -cne [string]$context.ExpectedPins.programFilesCore",
+            "capture.corePair.service.sha256 -cne [string]$context.ExpectedPins.serviceCore",
+            "Invoke-CvrInstaller -Version '2.5.10'",
+            "Invoke-CvrOverlayReinstall -InstallDirectory $install2510",
+            "Restore-CvrIdleFilePreimage -Entry $capture.rollbackState.gui",
+            "Restore-CvrIdleFilePreimage -Entry $capture.rollbackState.serviceExe",
+            "Restore-CvrCorePairPreimage -Preimage $capture.corePair -HelperVersion '2.5.8'",
+            "Restore-CvrLegacyState -State $capture.legacyState",
+            "Install-CvrIdleService -Version '2.5.8'",
+            "Assert-CvrIdleRollbackState",
+        ):
+            with self.subTest(operator_assertion=assertion):
+                self.assertIn(assertion, operator)
+
+        for assertion in (
+            "[string]$Context.ExpectedPins[$name]",
+            "CVR 2.5.10",
+            "Get-CvrServiceInstallHelper",
+            "Restore-CvrCorePairPreimage",
+            "Assert-CvrCorePairPreimage",
+            "Get-CvrIdleBaselineObservation",
+            "Stop-CvrRunnerRuntime",
+        ):
+            with self.subTest(runtime_assertion=assertion):
+                self.assertIn(assertion, runtime)
+
+        self.assertNotIn("windows_install_update.ps1", packager)
+        self.assertIn("windows_idle_target_runtime.ps1", packager)
+        self.assertIn("idle-target-candidate-traffic.md", packager)
+        self.assertIn("Invoke-NativePhase -Phase exercise", smoke)
+        self.assertIn("TrafficChallenge", smoke)
+        self.assertIn("TrafficReceiptPath", smoke)
+        self.assertIn("Invoke-NativePhase -Phase recovery", smoke)
+        for assertion in ("Assert-CvrLegacyStatePath", "Get-CvrIdleFilePreimageBackupBytes", "ActionFailure = $actionFailure", "RestoreFailure = $restoreFailure"):
+            with self.subTest(transaction_guard=assertion):
+                self.assertIn(assertion, adapter)
+
+        stage = workflow.split("- name: Package protected stage for native idle transaction", 1)[1].split(
+            "\n      - name:", 1
+        )[0]
+        self.assertIn("'pack','--source-root'", stage)
+        self.assertIn("& python $packager @packArguments", stage)
+        self.assertIn("Get-CvrIdlePackageStageBinding", stage)
+        self.assertIn("Set-CvrIdleCaptureAcl", stage)
+        self.assertIn("STCVRC_STAGE_ROOT=", stage)
+        self.assertLess(
+            workflow.index("- name: Package protected stage for native idle transaction"),
+            workflow.index("- name: Install, native acceptance, then recover to 2.5.8"),
+        )
+    def test_packaged_target_requires_candidate_traffic_evidence(self):
+        operator = (INSTALLER_SMOKE.parent / "windows_idle_preflight_target_operator.ps1").read_text(encoding="utf-8")
+        native = NATIVE_SMOKE.read_text(encoding="utf-8")
+        smoke = INSTALLER_SMOKE.read_text(encoding="utf-8")
+        self.assertIn("[Parameter(Mandatory)][scriptblock]$CandidateTrafficScript", operator)
+        self.assertIn("[Parameter(Mandatory)][scriptblock]$RecoveryVerificationScript", operator)
+        self.assertIn("Assert-CvrIdleCandidateTrafficVerification", operator)
+        self.assertIn("observedAtUtcMs", operator)
+        self.assertIn("Invoke-CvrIdleCallback -Callback $recoveryVerificationCallback -FunctionContext $callbackFunctions -Arguments @($recoveryRequest)", operator)
+        self.assertIn("CandidateTrafficScript", smoke)
+        self.assertIn("-RecoveryVerificationScript $recoveryVerificationScript", smoke)
+        self.assertIn("candidateServiceExeSha256 -cne [string]$nativeCallbackContext.CandidateServiceExeSha256", smoke)
+        self.assertIn("-NativeFailures $nativeCallbackContext.NativeFailures", smoke)
+        self.assertIn("candidateGuiSha256 -cne [string]$nativeCallbackContext.CandidateGuiSha256", smoke)
+        self.assertIn("candidateGuiSha256 = $expectedGuiSha", native)
+        self.assertIn("candidateServiceExeSha256 = $script:expectedServiceSha", native)
+        self.assertIn("candidateGuiSha256", operator)
+        self.assertIn("candidateServiceExeSha256", operator)
+        self.assertIn("TrafficReceiptPath", smoke)
+        self.assertIn("Add-CandidateTrafficProbeEvidence -Protocol dns", native)
+        self.assertIn("Add-CandidateTrafficProbeEvidence -Protocol http", native)
+        self.assertIn("Candidate traffic receipt did not cover exactly the approved probes.", native)
+        self.assertIn("verifiedPid", native)
 if __name__ == "__main__":
     unittest.main()
