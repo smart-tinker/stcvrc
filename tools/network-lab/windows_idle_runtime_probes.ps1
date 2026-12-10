@@ -12,6 +12,7 @@ $script:targetHandles = @{}
 $script:stageBinding = $null
 $script:result = $null
 $script:exitCode = 1
+$script:httpPhase = 'not-started'
 
 function Stop-CvrRuntimeProbe([string]$Reason) {
     throw [InvalidOperationException]::new('CVR_RUNTIME_PROBE:' + $Reason)
@@ -478,8 +479,11 @@ function Invoke-CvrRuntimeProbeHttp {
     }
     $proxyUri = [Uri]::new(('http://{0}:{1}/' -f $proxyAddress, [int]$Probe.proxyPort), [UriKind]::Absolute)
     $proxy = [Net.WebProxy]::new($proxyUri, $false)
+    $script:httpPhase = 'proxy-bypass'
     if ($proxy.IsBypassed($target)) { Stop-CvrRuntimeProbe 'http-response' }
+    $script:httpPhase = 'assembly-load'
     try { $null = [Reflection.Assembly]::Load('System.Net.Http') } catch { Stop-CvrRuntimeProbe 'http-response' }
+    $script:httpPhase = 'handler-setup'
     $handler = [Net.Http.HttpClientHandler]::new()
     $handler.UseProxy = $true
     $handler.Proxy = $proxy
@@ -491,6 +495,7 @@ function Invoke-CvrRuntimeProbeHttp {
     $handler.MaxResponseHeadersLength = 16
     $client = [Net.Http.HttpClient]::new($handler, $true)
     $client.Timeout = [Threading.Timeout]::InfiniteTimeSpan
+    $script:httpPhase = 'request-setup'
     $request = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get, $target)
     $null = $request.Headers.TryAddWithoutValidation('X-CVR-Probe-Challenge', $Challenge)
     $request.Headers.CacheControl = [Net.Http.Headers.CacheControlHeaderValue]::new()
@@ -499,27 +504,33 @@ function Invoke-CvrRuntimeProbeHttp {
     $response = $null
     $deadline = [DateTime]::UtcNow.AddMilliseconds([int]$Probe.timeoutMs)
     try {
+        $script:httpPhase = 'send-wait'
         $send = $client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $cancel.Token)
         $remaining = [int][Math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
         if (-not $send.Wait($remaining)) {
             $cancel.Cancel()
             Stop-CvrRuntimeProbe 'http-timeout'
         }
+        $script:httpPhase = 'send-result'
         try { $response = $send.GetAwaiter().GetResult() } catch { Stop-CvrRuntimeProbe 'http-response' }
+        $script:httpPhase = 'response-headers'
         if ([int]$response.StatusCode -ne [int]$Probe.expectedStatus -or
             ($response.Content.Headers.ContentLength -and [long]$response.Content.Headers.ContentLength -gt 65536)) {
             Stop-CvrRuntimeProbe 'http-response'
         }
+        $script:httpPhase = 'stream-open'
         $streamTask = $response.Content.ReadAsStreamAsync()
         $remaining = [int][Math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
         if (-not $streamTask.Wait($remaining)) {
             $cancel.Cancel()
             Stop-CvrRuntimeProbe 'http-timeout'
         }
+        $script:httpPhase = 'stream-result'
         $bodyStream = $streamTask.GetAwaiter().GetResult()
         $memory = [IO.MemoryStream]::new()
         $buffer = [byte[]]::new(4096)
         try {
+            $script:httpPhase = 'body-read'
             while ($true) {
                 $remaining = [int][Math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
                 $readTask = $bodyStream.ReadAsync($buffer, 0, $buffer.Length, $cancel.Token)
@@ -529,16 +540,21 @@ function Invoke-CvrRuntimeProbeHttp {
                 }
                 $read = [int]$readTask.GetAwaiter().GetResult()
                 if ($read -eq 0) { break }
+                $script:httpPhase = 'body-size'
                 if ($memory.Length + $read -gt 65536) { Stop-CvrRuntimeProbe 'http-response' }
+                $script:httpPhase = 'body-read'
                 $memory.Write($buffer, 0, $read)
             }
+            $script:httpPhase = 'body-digest'
             $bodySha = Get-CvrRuntimeProbeSha256 -Bytes ([byte[]]$memory.ToArray())
         } finally {
             $memory.Dispose()
             if ($bodyStream) { $bodyStream.Dispose() }
         }
         if ($bodySha -cne [string]$Probe.expectedBodySha256) { Stop-CvrRuntimeProbe 'http-response' }
+        $script:httpPhase = 'listener-recheck'
         $null = Assert-CvrRuntimeProbeListener -Transport 'tcp' -Address $proxyAddress -Port ([int]$Probe.proxyPort) -ExpectedProcessId $CoreProcessId
+        $script:httpPhase = 'verified'
         return [PSCustomObject]@{
             Protocol = [string]$Probe.protocol
             Passed = [bool]$true
@@ -736,6 +752,9 @@ try {
     $message = [string]$_.Exception.GetBaseException().Message
     if ($message -cmatch '^CVR_RUNTIME_PROBE:(stage-binding|input-protection|process-identity|listener-owner|input-invalid|dns-timeout|dns-response|http-timeout|http-response)$') {
         $reason = $Matches[1]
+    }
+    if ($script:httpPhase -cin @('proxy-bypass','assembly-load','handler-setup','request-setup','send-wait','send-result','response-headers','stream-open','stream-result','body-read','body-size','body-digest','listener-recheck','verified')) {
+        [Console]::Error.WriteLine(('CVR_RUNTIME_PROBE_HTTP_PHASE={0}' -f $script:httpPhase))
     }
     $script:result = [ordered]@{
         schemaVersion = 1

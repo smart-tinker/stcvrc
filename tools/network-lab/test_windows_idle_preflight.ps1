@@ -835,7 +835,9 @@ param(
     [Parameter(Mandatory=$true)][string]$DnsCountPath,
     [Parameter(Mandatory=$true)][string]$Challenge,
     [Parameter(Mandatory=$true)][string]$NoDnsResponsePath,
-    [string]$ExpectedTarget = ''
+    [string]$ExpectedTarget = '',
+    [string]$TargetMatchPath = '',
+    [string]$ChallengeMatchPath = ''
 )
 $ErrorActionPreference = 'Stop'
 $tcp = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
@@ -869,7 +871,11 @@ try {
                     $expectedHeader = '(?im)^X-CVR-Probe-Challenge:\s*' + [regex]::Escape($Challenge) + '\s*$'
                     $requestLine = [regex]::Split($headerText, '\r\n', 2)[0]
                     $expectedRequestLine = 'GET ' + $ExpectedTarget + ' HTTP/1.1'
-                    if ($requestLine -ceq $expectedRequestLine -and $headerText -cmatch $expectedHeader) { $body = 'core-probe:' + $Challenge } else { $body = 'core-invalid-request' }
+                    $requestLineMatches = [bool]($requestLine -ceq $expectedRequestLine)
+                    $challengeMatches = [bool]($headerText -cmatch $expectedHeader)
+                    if ($TargetMatchPath) { [IO.File]::WriteAllText($TargetMatchPath,$requestLineMatches.ToString().ToLowerInvariant(),[Text.UTF8Encoding]::new($false)) }
+                    if ($ChallengeMatchPath) { [IO.File]::WriteAllText($ChallengeMatchPath,$challengeMatches.ToString().ToLowerInvariant(),[Text.UTF8Encoding]::new($false)) }
+                    if ($requestLineMatches -and $challengeMatches) { $body = 'core-probe:' + $Challenge } else { $body = 'core-invalid-request' }
                     $httpCount++
                     [IO.File]::WriteAllText($HttpCountPath,[string]$httpCount,[Text.UTF8Encoding]::new($false))
                 } else {
@@ -931,7 +937,9 @@ param(
     [Parameter(Mandatory=$true)][string]$Challenge,
     [Parameter(Mandatory=$true)][string]$NoDnsResponsePath,
     [Parameter(Mandatory=$true)][string]$ChildPidPath,
-    [Parameter(Mandatory=$true)][string]$ExpectedTarget
+    [Parameter(Mandatory=$true)][string]$ExpectedTarget,
+    [Parameter(Mandatory=$true)][string]$TargetMatchPath,
+    [Parameter(Mandatory=$true)][string]$ChallengeMatchPath
 )
 $ErrorActionPreference = 'Stop'
 function Quote-Arg([string]$Value) {
@@ -943,7 +951,8 @@ $parts = @(
     '-Role','Core','-PortsPath',(Quote-Arg $PortsPath),'-StopPath',(Quote-Arg $StopPath),
     '-HttpCountPath',(Quote-Arg $HttpCountPath),'-DnsCountPath',(Quote-Arg $DnsCountPath),
     '-Challenge',(Quote-Arg $Challenge),'-NoDnsResponsePath',(Quote-Arg $NoDnsResponsePath),
-    '-ExpectedTarget',(Quote-Arg $ExpectedTarget)
+    '-ExpectedTarget',(Quote-Arg $ExpectedTarget),
+    '-TargetMatchPath',(Quote-Arg $TargetMatchPath),'-ChallengeMatchPath',(Quote-Arg $ChallengeMatchPath)
 )
 $startInfo = New-Object System.Diagnostics.ProcessStartInfo
 $startInfo.FileName = $PowerShellPath
@@ -972,10 +981,14 @@ exit $child.ExitCode
     $coreHttpCountPath = Join-Path $runtimeProbeServerRoot 'core-http-count.txt'
     $coreDnsCountPath = Join-Path $runtimeProbeServerRoot 'core-dns-count.txt'
     $corePidPath = Join-Path $runtimeProbeServerRoot 'core-pid.txt'
+    $coreTargetMatchPath = Join-Path $runtimeProbeServerRoot 'core-target-match.txt'
+    $coreChallengeMatchPath = Join-Path $runtimeProbeServerRoot 'core-challenge-match.txt'
     $runtimeProbeStopPaths = @($coreStopPath,$sentinelStopPath)
     foreach ($countPath in @($coreHttpCountPath,$coreDnsCountPath,$sentinelHttpCountPath,$sentinelDnsCountPath)) {
         [IO.File]::WriteAllText($countPath,'0',[Text.UTF8Encoding]::new($false))
     }
+    Write-PreflightTestFile -Path $coreTargetMatchPath -Bytes ([Text.Encoding]::ASCII.GetBytes('not-observed')) -Protected
+    Write-PreflightTestFile -Path $coreChallengeMatchPath -Bytes ([Text.Encoding]::ASCII.GetBytes('not-observed')) -Protected
     $sentinelProcess = Start-PreflightRuntimeProbeProcess -PowerShellPath $runtimeProbePowerShellPath -ScriptPath $runtimeProbeServerScript -ScriptArguments @(
         '-Role','Sentinel','-PortsPath',$sentinelPortsPath,'-StopPath',$sentinelStopPath,
         '-HttpCountPath',$sentinelHttpCountPath,'-DnsCountPath',$sentinelDnsCountPath,
@@ -988,7 +1001,8 @@ exit $child.ExitCode
         '-PortsPath',$corePortsPath,'-StopPath',$coreStopPath,'-HttpCountPath',$coreHttpCountPath,
         '-DnsCountPath',$coreDnsCountPath,'-Challenge',$runtimeProbeChallenge,
         '-NoDnsResponsePath',$noDnsResponsePath,'-ChildPidPath',$corePidPath,
-        '-ExpectedTarget',('http://probe.invalid:{0}/direct-sentinel' -f [int]$sentinelPorts.tcpPort)
+        '-ExpectedTarget',('http://probe.invalid:{0}/direct-sentinel' -f [int]$sentinelPorts.tcpPort),
+        '-TargetMatchPath',$coreTargetMatchPath,'-ChallengeMatchPath',$coreChallengeMatchPath
     )
     $null = $runtimeProbeProcesses.Add($serviceProcess)
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
@@ -1067,34 +1081,75 @@ exit $child.ExitCode
             Remove-Item -LiteralPath $requestPath -Force -ErrorAction Stop
         }
     }
+    function Get-PreflightRuntimeProbeCounterSnapshot {
+        return [PSCustomObject]@{
+            coreHttp = [int][IO.File]::ReadAllText($coreHttpCountPath)
+            sentinelHttp = [int][IO.File]::ReadAllText($sentinelHttpCountPath)
+            coreDns = [int][IO.File]::ReadAllText($coreDnsCountPath)
+            sentinelDns = [int][IO.File]::ReadAllText($sentinelDnsCountPath)
+        }
+    }
+    function Get-PreflightRuntimeProbeCounterDelta([object]$Before,[object]$After,[string]$Name) {
+        return ([int]$After.$Name - [int]$Before.$Name)
+    }
+    function Format-PreflightRuntimeProbeCounterDelta([int]$Delta) {
+        if ($Delta -ge 0 -and $Delta -le 10) { return [string]$Delta }
+        return 'unknown'
+    }
+    function Read-PreflightRuntimeProbeMatch([string]$Path) {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return 'not-observed' }
+        $value = [IO.File]::ReadAllText($Path).Trim()
+        if ($value -cin @('true','false')) { return $value }
+        return 'not-observed'
+    }
+    function Get-PreflightRuntimeProbeHttpPhase([string]$StandardError) {
+        $matches = [regex]::Matches($StandardError,'(?m)^CVR_RUNTIME_PROBE_HTTP_PHASE=(proxy-bypass|assembly-load|handler-setup|request-setup|send-wait|send-result|response-headers|stream-open|stream-result|body-read|body-size|body-digest|listener-recheck|verified)\r?$')
+        if ($matches.Count -ne 1) { return 'unknown' }
+        return [string]$matches[0].Groups[1].Value
+    }
     $probeTargetPaths = @($pinPaths.Values) + @($programFilesPath,$serviceCorePath,$guiPath,$serviceExePath,$manifestPath,$stagedProbePath,$runtimeProbeServiceManifestPath)
     $probeTargetSnapshot = Get-PreflightTestSnapshot -Paths $probeTargetPaths
     $probeOutputCountsBefore = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
     Write-Output 'idle-preflight-fixture: before-core-owned-runtime-probes'
     $loopbackBypassRequest = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $probeRequest -Depth 10 -Compress) -ErrorAction Stop
     $loopbackBypassRequest.probes[1].url = ('http://127.0.0.1:{0}/direct-sentinel' -f [int]$sentinelPorts.tcpPort)
-    $coreHttpBeforeLoopbackBypass = [int][IO.File]::ReadAllText($coreHttpCountPath)
-    $sentinelHttpBeforeLoopbackBypass = [int][IO.File]::ReadAllText($sentinelHttpCountPath)
+    $loopbackCountsBefore = Get-PreflightRuntimeProbeCounterSnapshot
     $loopbackBypass = Invoke-PreflightRuntimeProbeCase -Name 'loopback-http-bypass-refusal' -Request $loopbackBypassRequest
+    $loopbackCountsAfter = Get-PreflightRuntimeProbeCounterSnapshot
+    $loopbackPhase = Get-PreflightRuntimeProbeHttpPhase -StandardError ([string]$loopbackBypass.StdErr)
     Assert-PreflightTest (
         $loopbackBypass.ExitCode -eq 1 -and
         [string]$loopbackBypass.Document.status -ceq 'FAIL' -and
         [string]$loopbackBypass.Document.reason -ceq 'http-response' -and
         [int]$loopbackBypass.Document.exitCode -eq 1 -and
-        [bool]$loopbackBypass.Document.timedOut -eq $false
+        [bool]$loopbackBypass.Document.timedOut -eq $false -and
+        $loopbackPhase -ceq 'proxy-bypass'
     ) 'Loopback proxy bypass was not refused before issuing HTTP traffic.'
     Assert-PreflightTest (
-        [int][IO.File]::ReadAllText($coreHttpCountPath) -eq $coreHttpBeforeLoopbackBypass -and
-        [int][IO.File]::ReadAllText($sentinelHttpCountPath) -eq $sentinelHttpBeforeLoopbackBypass
-    ) 'Loopback proxy bypass contacted an HTTP listener.'
+        (Get-PreflightRuntimeProbeCounterDelta $loopbackCountsBefore $loopbackCountsAfter 'coreDns') -eq 1 -and
+        (Get-PreflightRuntimeProbeCounterDelta $loopbackCountsBefore $loopbackCountsAfter 'sentinelDns') -eq 0 -and
+        (Get-PreflightRuntimeProbeCounterDelta $loopbackCountsBefore $loopbackCountsAfter 'coreHttp') -eq 0 -and
+        (Get-PreflightRuntimeProbeCounterDelta $loopbackCountsBefore $loopbackCountsAfter 'sentinelHttp') -eq 0
+    ) 'Loopback bypass must run owned DNS first, then refuse HTTP before contacting either listener.'
     Write-Output 'idle-preflight-fixture: loopback-proxy-bypass-refusal-passed'
 
+    $probePositiveCountsBefore = Get-PreflightRuntimeProbeCounterSnapshot
     $probePositive = Invoke-PreflightRuntimeProbeCase -Name 'positive-explicit-core-binding' -Request $probeRequest
+    $probePositiveCountsAfter = Get-PreflightRuntimeProbeCounterSnapshot
     $probePositiveDoc = $probePositive.Document
+    $probeCoreDnsDelta = Get-PreflightRuntimeProbeCounterDelta $probePositiveCountsBefore $probePositiveCountsAfter 'coreDns'
+    $probeSentinelDnsDelta = Get-PreflightRuntimeProbeCounterDelta $probePositiveCountsBefore $probePositiveCountsAfter 'sentinelDns'
+    $probeCoreHttpDelta = Get-PreflightRuntimeProbeCounterDelta $probePositiveCountsBefore $probePositiveCountsAfter 'coreHttp'
+    $probeSentinelHttpDelta = Get-PreflightRuntimeProbeCounterDelta $probePositiveCountsBefore $probePositiveCountsAfter 'sentinelHttp'
+    $requestLineMatch = Read-PreflightRuntimeProbeMatch $coreTargetMatchPath
+    $challengeMatch = Read-PreflightRuntimeProbeMatch $coreChallengeMatchPath
     $diagnosticStatus = 'unknown'
     $diagnosticReason = 'unknown'
+    $diagnosticPhase = Get-PreflightRuntimeProbeHttpPhase -StandardError ([string]$probePositive.StdErr)
     $diagnosticReceiptExit = 'unknown'
     $diagnosticProcessExit = 'unknown'
+    $diagnosticTimedOut = 'unknown'
+    $diagnosticProbeCount = 'absent'
     if ($probePositiveDoc -is [PSCustomObject]) {
         if ([string]$probePositiveDoc.status -cin @('PASS','FAIL')) { $diagnosticStatus = [string]$probePositiveDoc.status }
         if ([string]$probePositiveDoc.reason -cin @('verified','stage-binding','input-protection','process-identity','listener-owner','input-invalid','dns-timeout','dns-response','http-timeout','http-response','internal')) {
@@ -1105,13 +1160,25 @@ exit $child.ExitCode
             [long]$receiptExit.Value -ge 0 -and [long]$receiptExit.Value -le 999) {
             $diagnosticReceiptExit = [string]$receiptExit.Value
         }
+        $timedOutProperty = $probePositiveDoc.PSObject.Properties['timedOut']
+        if ($timedOutProperty -and $timedOutProperty.Value -is [bool]) {
+            $diagnosticTimedOut = $timedOutProperty.Value.ToString().ToLowerInvariant()
+        }
+        $probesProperty = $probePositiveDoc.PSObject.Properties['probes']
+        if ($probesProperty) {
+            $count = @($probesProperty.Value).Count
+            if ($count -ge 0 -and $count -le 2) { $diagnosticProbeCount = [string]$count }
+        }
     }
     if (($probePositive.ExitCode -is [int] -or $probePositive.ExitCode -is [long]) -and
         [long]$probePositive.ExitCode -ge 0 -and [long]$probePositive.ExitCode -le 999) {
         $diagnosticProcessExit = [string]$probePositive.ExitCode
     }
-    Write-Output ('runtime-probe-diagnostic status={0} reason={1} receiptExit={2} processExit={3}' -f
-        $diagnosticStatus,$diagnosticReason,$diagnosticReceiptExit,$diagnosticProcessExit)
+    Write-Output ('runtime-probe-diagnostic status={0} reason={1} phase={2} receiptExit={3} processExit={4} timedOut={5} probeCount={6} coreDnsDelta={7} sentinelDnsDelta={8} coreHttpDelta={9} sentinelHttpDelta={10} requestLineMatch={11} challengeMatch={12}' -f
+        $diagnosticStatus,$diagnosticReason,$diagnosticPhase,$diagnosticReceiptExit,$diagnosticProcessExit,$diagnosticTimedOut,$diagnosticProbeCount,
+        (Format-PreflightRuntimeProbeCounterDelta $probeCoreDnsDelta),(Format-PreflightRuntimeProbeCounterDelta $probeSentinelDnsDelta),
+        (Format-PreflightRuntimeProbeCounterDelta $probeCoreHttpDelta),(Format-PreflightRuntimeProbeCounterDelta $probeSentinelHttpDelta),
+        $requestLineMatch,$challengeMatch)
     Assert-PreflightTest (
         $probePositive.ExitCode -eq 0 -and
         [string]$probePositiveDoc.status -ceq 'PASS' -and
@@ -1130,17 +1197,28 @@ exit $child.ExitCode
         [int]$probePositiveDoc.probes[1].processId -eq $coreEvidence.processId -and
         [int]$probePositiveDoc.probes[1].listenerOwnerPid -eq $coreEvidence.processId -and
         [string]$probePositiveDoc.probes[1].coreSha256 -ceq $candidateCoreSha -and
-        [string]$probePositiveDoc.probes[1].route -ceq 'explicit-core-proxy'
+        [string]$probePositiveDoc.probes[1].route -ceq 'explicit-core-proxy' -and
+        $requestLineMatch -ceq 'true' -and
+        $challengeMatch -ceq 'true'
     ) 'Core-owned DNS/explicit proxy probe did not return process-bound PASS evidence.'
-    Assert-PreflightTest ([int][IO.File]::ReadAllText($coreHttpCountPath) -eq 1 -and [int][IO.File]::ReadAllText($sentinelHttpCountPath) -eq 0) 'Explicit core proxy did not defeat the direct-sentinel response path.'
-    Assert-PreflightTest ([int][IO.File]::ReadAllText($coreDnsCountPath) -eq 1 -and [int][IO.File]::ReadAllText($sentinelDnsCountPath) -eq 0) 'DNS probe reached a non-core owner.'
+    Assert-PreflightTest (
+        $probeCoreDnsDelta -eq 1 -and $probeSentinelDnsDelta -eq 0 -and
+        $probeCoreHttpDelta -eq 1 -and $probeSentinelHttpDelta -eq 0
+    ) 'Positive core-owned probes must produce one owned DNS and HTTP exchange and no sentinel traffic.'
     Write-Output 'idle-preflight-fixture: core-owned-probe-positive-passed'
 
     $wrongServiceStagePin = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $probeRequest -Depth 10 -Compress) -ErrorAction Stop
     $wrongServiceStagePin.candidateServiceExeSha256 = [string]$expectedPins.updateHelper
+    $wrongServicePinCountsBefore = Get-PreflightRuntimeProbeCounterSnapshot
     $wrongServicePinResult = Invoke-PreflightRuntimeProbeCase -Name 'wrong-service-stage-pin' -Request $wrongServiceStagePin
+    $wrongServicePinCountsAfter = Get-PreflightRuntimeProbeCounterSnapshot
     Assert-PreflightTest ($wrongServicePinResult.ExitCode -eq 1 -and [string]$wrongServicePinResult.Document.status -ceq 'FAIL' -and [string]$wrongServicePinResult.Document.reason -ceq 'stage-binding') 'Service image hash not bound to the stage manifest did not fail closed.'
-    Assert-PreflightTest ([int][IO.File]::ReadAllText($coreHttpCountPath) -eq 1 -and [int][IO.File]::ReadAllText($coreDnsCountPath) -eq 1 -and [int][IO.File]::ReadAllText($sentinelHttpCountPath) -eq 0 -and [int][IO.File]::ReadAllText($sentinelDnsCountPath) -eq 0) 'Wrong service stage pin reached a network listener.'
+    Assert-PreflightTest (
+        (Get-PreflightRuntimeProbeCounterDelta $wrongServicePinCountsBefore $wrongServicePinCountsAfter 'coreHttp') -eq 0 -and
+        (Get-PreflightRuntimeProbeCounterDelta $wrongServicePinCountsBefore $wrongServicePinCountsAfter 'sentinelHttp') -eq 0 -and
+        (Get-PreflightRuntimeProbeCounterDelta $wrongServicePinCountsBefore $wrongServicePinCountsAfter 'coreDns') -eq 0 -and
+        (Get-PreflightRuntimeProbeCounterDelta $wrongServicePinCountsBefore $wrongServicePinCountsAfter 'sentinelDns') -eq 0
+    ) 'Wrong service stage pin reached a network listener.'
 
     $wrongHttpOwner = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $probeRequest -Depth 10 -Compress) -ErrorAction Stop
     $wrongHttpOwner.probes[1].proxyPort = [int]$sentinelPorts.tcpPort
