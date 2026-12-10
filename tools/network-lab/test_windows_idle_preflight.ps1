@@ -3030,7 +3030,7 @@ exit ([int]$operatorExitCode)
         $legacyGuardLatchBefore = $script:cvrRuntimeMutationBlocked
         try {
             $script:cvrRuntimeMutationBlocked = $false
-            $legacyGuardFixture = New-CvrSyntheticLegacyPreimage
+            $legacyGuardFixture = $legacyFixture
             $script:legacyStateFixture = $legacyGuardFixture
             $mutateSyntheticLegacyState = {
                 foreach ($entry in @($legacyGuardFixture.state.files)) {
@@ -3101,8 +3101,10 @@ exit ([int]$operatorExitCode)
             $script:cvrRuntimeMutationBlocked = $false
             $legacyCleanupFailed = $false
             if ($legacyGuardFixture) {
-                try { Remove-CvrSyntheticLegacyPreimage -Fixture $legacyGuardFixture }
-                catch { $legacyCleanupFailed = $true }
+                try {
+                    Restore-CvrLegacyState -State $legacyGuardFixture.state
+                    Assert-CvrLegacyState -Expected $legacyGuardFixture.state -Phase 'nested synthetic legacy transaction cleanup'
+                } catch { $legacyCleanupFailed = $true }
             }
             $script:legacyStateFixture = $legacyGuardFixtureBefore
             $script:cvrRuntimeMutationBlocked = $legacyGuardLatchBefore
