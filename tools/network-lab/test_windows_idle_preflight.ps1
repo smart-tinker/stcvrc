@@ -3025,77 +3025,127 @@ exit ([int]$operatorExitCode)
             @($blockedEntryMessages | Where-Object { $_ -cne 'CVR runtime mutation is blocked because process stop was not proven.' }).Count -eq 0 -and
             $blockedMutationUnchanged
         ) 'An action or rollback entry failed to honor the unconfirmed-stop latch before its first target write or launch.'
-        $legacyGuardFixture = $null
+        $legacyGuardFixture = $legacyFixture
         $legacyGuardFixtureBefore = $script:legacyStateFixture
         $legacyGuardLatchBefore = $script:cvrRuntimeMutationBlocked
+        $legacyMutationVariableBefore = Get-Variable -Name legacyRollbackMutation -Scope Script -ErrorAction SilentlyContinue
+        $legacyEvidenceVariableBefore = Get-Variable -Name legacyRollbackEvidence -Scope Script -ErrorAction SilentlyContinue
         try {
+            if (-not $legacyGuardFixture) { throw 'Existing synthetic legacy fixture is unavailable.' }
             $script:cvrRuntimeMutationBlocked = $false
-            $legacyGuardFixture = $legacyFixture
             $script:legacyStateFixture = $legacyGuardFixture
-            $mutateSyntheticLegacyState = {
-                foreach ($entry in @($legacyGuardFixture.state.files)) {
-                    $text = '{"fixture":"' + [string]$legacyGuardFixture.fixtureId + '","phase":"mutated"}' + [Environment]::NewLine
+            $script:legacyRollbackEvidence = [PSCustomObject]@{
+                MutationCalls = 0
+                BytesChanged = $false
+                AclChanged = $false
+                RunChanged = $false
+                ChangedState = $null
+            }
+            $script:legacyRollbackMutation = {
+                $evidence = $script:legacyRollbackEvidence
+                $evidence.MutationCalls = [int]$evidence.MutationCalls + 1
+                $mutationOrdinal = [int]$evidence.MutationCalls
+                foreach ($entry in @($script:legacyStateFixture.state.files)) {
+                    $text = '{"fixture":"' + [string]$script:legacyStateFixture.fixtureId + '","mutation":' + [string]$mutationOrdinal + '}' + [Environment]::NewLine
                     [IO.File]::WriteAllBytes([string]$entry.path, [Text.UTF8Encoding]::new($false).GetBytes($text))
-                    $acl = Get-Acl -LiteralPath ([string]$entry.path)
-                    $acl.SetAccessRuleProtection($true, $true)
-                    Set-Acl -LiteralPath ([string]$entry.path) -AclObject $acl
+                    Add-PreflightTestAclDrift -Path ([string]$entry.path)
                 }
-                foreach ($entry in @($legacyGuardFixture.state.registry)) {
-                    $changedData = 'STCVRC-fixture-changed-{0}-{1}-{2}' -f [string]$legacyGuardFixture.fixtureId, [string]$entry.hive, [string]$entry.name
+                foreach ($entry in @($script:legacyStateFixture.state.registry)) {
+                    $changedData = 'STCVRC-fixture-changed-{0}-{1}-{2}-{3}' -f [string]$script:legacyStateFixture.fixtureId, [string]$mutationOrdinal, [string]$entry.hive, [string]$entry.name
                     Set-CvrLegacyRunValue -Hive ([string]$entry.hive) -Name ([string]$entry.name) -Kind ([string]$entry.kind) -Data $changedData
                 }
                 $changedState = Get-CvrLegacyState
-                $fileChangesPresent = $true
-                for ($index = 0; $index -lt $legacyGuardFixture.state.files.Count; $index++) {
-                    $before = $legacyGuardFixture.state.files[$index]
+                $fileBytesChanged = $true
+                $fileAclChanged = $true
+                for ($index = 0; $index -lt $script:legacyStateFixture.state.files.Count; $index++) {
+                    $before = $script:legacyStateFixture.state.files[$index]
                     $after = $changedState.files[$index]
-                    if (-not $after.present -or $after.bytes -ceq $before.bytes -or $after.sddl -ceq $before.sddl) {
-                        $fileChangesPresent = $false
-                    }
+                    if (-not $after.present -or $after.bytes -ceq $before.bytes) { $fileBytesChanged = $false }
+                    if (-not $after.present -or $after.sddl -ceq $before.sddl) { $fileAclChanged = $false }
                 }
-                $runChangesPresent = $true
-                for ($index = 0; $index -lt $legacyGuardFixture.state.registry.Count; $index++) {
-                    $before = $legacyGuardFixture.state.registry[$index]
+                $runValuesChanged = $true
+                for ($index = 0; $index -lt $script:legacyStateFixture.state.registry.Count; $index++) {
+                    $before = $script:legacyStateFixture.state.registry[$index]
                     $after = $changedState.registry[$index]
-                    if (-not $after.present -or $after.data -ceq $before.data) { $runChangesPresent = $false }
+                    if (-not $after.present -or $after.data -ceq $before.data) { $runValuesChanged = $false }
                 }
-                if (-not $fileChangesPresent -or -not $runChangesPresent) {
+                $evidence.BytesChanged = $fileBytesChanged
+                $evidence.AclChanged = $fileAclChanged
+                $evidence.RunChanged = $runValuesChanged
+                $evidence.ChangedState = $changedState
+                if (-not $fileBytesChanged -or -not $fileAclChanged -or -not $runValuesChanged) {
                     throw 'Synthetic legacy transaction did not change both files, ACLs, and Run values.'
                 }
-                $legacyGuardFixture | Add-Member -MemberType NoteProperty -Name 'ChangedState' -Value $changedState -Force
-            }.GetNewClosure()
-            $legacyTransactionCallback = {
-                param($mutator, [bool]$markStopUnconfirmed)
-                $action = {
-                    & $mutator
-                    if ($markStopUnconfirmed) { Set-CvrRuntimeStopUnconfirmed }
+            }
+
+            $ordinaryFailureText = $null
+            $ordinaryReturned = $false
+            $ordinaryReturnCount = 0
+            try {
+                $ordinaryOutput = @(Invoke-CvrStateTransaction -Phase 'synthetic legacy transaction' -HelperVersion '2.5.8' -InstallDirectory '' -Action {
+                    & $script:legacyRollbackMutation
                     throw 'synthetic action failure after legacy state mutation'
-                }.GetNewClosure()
-                $failureText = $null
-                try {
-                    $null = Invoke-CvrStateTransaction -Phase 'synthetic legacy transaction' -HelperVersion '2.5.8' -InstallDirectory '' -Action $action
-                } catch { $failureText = [string]$_.Exception.Message }
-                [PSCustomObject]@{
-                    Failure = $failureText
-                    State = (Get-CvrLegacyState)
-                }
-            }.GetNewClosure()
+                })
+                $ordinaryReturned = $true
+                $ordinaryReturnCount = $ordinaryOutput.Count
+            } catch {
+                $ordinaryFailureText = [string]$_.Exception.Message
+            }
+            $ordinaryEvidence = $script:legacyRollbackEvidence
+            $ordinaryActionError = $ordinaryFailureText -ceq 'CVR synthetic legacy transaction failed after its preimages were restored: synthetic action failure after legacy state mutation'
+            $ordinaryRestoreError = $ordinaryFailureText -like 'CVR synthetic legacy transaction rollback failed;*'
+            $ordinaryMutatorReached = [int]$ordinaryEvidence.MutationCalls -eq 1
+            $ordinaryExactPreimage = $false
+            try {
+                Assert-CvrLegacyState -Expected $legacyGuardFixture.state -Phase 'ordinary synthetic legacy rollback'
+                $ordinaryExactPreimage = $true
+            } catch {}
 
-            $callbackContext = Get-CvrIdleCallbackFunctionContext
-            $ordinaryLegacyResult = Invoke-CvrIdleCallback -Callback $legacyTransactionCallback -FunctionContext $callbackContext -Arguments @($mutateSyntheticLegacyState, $false)
-            Assert-PreflightTest (
-                $ordinaryLegacyResult.Succeeded -and @($ordinaryLegacyResult.Output).Count -eq 1 -and
-                [string]$ordinaryLegacyResult.Output[0].Failure -ceq 'CVR synthetic legacy transaction failed after its preimages were restored: synthetic action failure after legacy state mutation'
-            ) 'Ordinary legacy transaction did not restore its exact preimage after an action failure.'
-            Assert-CvrLegacyState -Expected $legacyGuardFixture.state -Phase 'ordinary synthetic legacy rollback'
+            $script:cvrRuntimeMutationBlocked = $false
+            $script:legacyRollbackEvidence = [PSCustomObject]@{
+                MutationCalls = 0
+                BytesChanged = $false
+                AclChanged = $false
+                RunChanged = $false
+                ChangedState = $null
+            }
+            $blockedFailureText = $null
+            $blockedReturned = $false
+            $blockedReturnCount = 0
+            try {
+                $blockedOutput = @(Invoke-CvrStateTransaction -Phase 'synthetic legacy transaction' -HelperVersion '2.5.8' -InstallDirectory '' -Action {
+                    & $script:legacyRollbackMutation
+                    Set-CvrRuntimeStopUnconfirmed
+                    throw 'synthetic action failure after legacy state mutation'
+                })
+                $blockedReturned = $true
+                $blockedReturnCount = $blockedOutput.Count
+            } catch {
+                $blockedFailureText = [string]$_.Exception.Message
+            }
+            $blockedEvidence = $script:legacyRollbackEvidence
+            $blockedActionError = $blockedFailureText -like '*synthetic action failure after legacy state mutation*'
+            $blockedRestoreError = $blockedFailureText -like 'CVR synthetic legacy transaction rollback failed;*'
+            $blockedLatchReason = $blockedFailureText -like '*CVR runtime mutation is blocked because process stop was not proven.*'
+            $blockedMutatorReached = [int]$blockedEvidence.MutationCalls -eq 1
+            $blockedLatchSet = $script:cvrRuntimeMutationBlocked -ceq $true
+            $blockedStatePreserved = $false
+            try {
+                Assert-CvrLegacyState -Expected $blockedEvidence.ChangedState -Phase 'blocked legacy rollback preservation'
+                $blockedStatePreserved = $true
+            } catch {}
 
-            $blockedLegacyResult = Invoke-CvrIdleCallback -Callback $legacyTransactionCallback -FunctionContext $callbackContext -Arguments @($mutateSyntheticLegacyState, $true)
+            Write-Output ('idle-preflight-fixture: legacy ordinary returned={0} count={1} actionError={2} restoreError={3} mutator={4} bytesChanged={5} aclChanged={6} runChanged={7} exactPreimage={8}; blocked returned={9} count={10} actionError={11} restoreError={12} latchReason={13} mutator={14} bytesChanged={15} aclChanged={16} runChanged={17} latchSet={18} changedStatePreserved={19}' -f
+                $ordinaryReturned,$ordinaryReturnCount,$ordinaryActionError,$ordinaryRestoreError,$ordinaryMutatorReached,$ordinaryEvidence.BytesChanged,$ordinaryEvidence.AclChanged,$ordinaryEvidence.RunChanged,$ordinaryExactPreimage,
+                $blockedReturned,$blockedReturnCount,$blockedActionError,$blockedRestoreError,$blockedLatchReason,$blockedMutatorReached,$blockedEvidence.BytesChanged,$blockedEvidence.AclChanged,$blockedEvidence.RunChanged,$blockedLatchSet,$blockedStatePreserved)
+
             Assert-PreflightTest (
-                $blockedLegacyResult.Succeeded -and @($blockedLegacyResult.Output).Count -eq 1 -and
-                [string]$blockedLegacyResult.Output[0].Failure -like 'CVR synthetic legacy transaction rollback failed;*' -and
-                [string]$blockedLegacyResult.Output[0].Failure -like '*CVR runtime mutation is blocked because process stop was not proven.*'
-            ) 'Unconfirmed-stop legacy rollback was not refused before the first legacy write.'
-            Assert-CvrLegacyState -Expected $legacyGuardFixture.ChangedState -Phase 'blocked legacy rollback preserves changed files ACLs and Run values'
+                -not $ordinaryReturned -and $ordinaryReturnCount -eq 0 -and $ordinaryActionError -and -not $ordinaryRestoreError -and
+                $ordinaryMutatorReached -and $ordinaryEvidence.BytesChanged -and $ordinaryEvidence.AclChanged -and $ordinaryEvidence.RunChanged -and $ordinaryExactPreimage -and
+                -not $blockedReturned -and $blockedReturnCount -eq 0 -and $blockedActionError -and $blockedRestoreError -and $blockedLatchReason -and
+                $blockedMutatorReached -and $blockedEvidence.BytesChanged -and $blockedEvidence.AclChanged -and $blockedEvidence.RunChanged -and
+                $blockedLatchSet -and $blockedStatePreserved
+            ) 'Legacy transaction did not restore after action failure or refuse rollback after an unconfirmed runtime stop.'
             Write-Output 'idle-preflight-fixture: ordinary-and-stop-unconfirmed-legacy-rollback-passed'
         } finally {
             $script:cvrRuntimeMutationBlocked = $false
@@ -3107,6 +3157,16 @@ exit ([int]$operatorExitCode)
                 } catch { $legacyCleanupFailed = $true }
             }
             $script:legacyStateFixture = $legacyGuardFixtureBefore
+            if ($legacyMutationVariableBefore) {
+                Set-Variable -Name legacyRollbackMutation -Scope Script -Value $legacyMutationVariableBefore.Value
+            } else {
+                Remove-Variable -Name legacyRollbackMutation -Scope Script -ErrorAction SilentlyContinue
+            }
+            if ($legacyEvidenceVariableBefore) {
+                Set-Variable -Name legacyRollbackEvidence -Scope Script -Value $legacyEvidenceVariableBefore.Value
+            } else {
+                Remove-Variable -Name legacyRollbackEvidence -Scope Script -ErrorAction SilentlyContinue
+            }
             $script:cvrRuntimeMutationBlocked = $legacyGuardLatchBefore
             if ($legacyCleanupFailed) { throw 'Synthetic legacy rollback-latch cleanup failed.' }
         }
