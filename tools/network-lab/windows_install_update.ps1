@@ -344,11 +344,7 @@ $install258 = Invoke-CvrInstaller -Version '2.5.8' -Arguments @('/S', '/P', '/NS
 $script:installDirectory = $install258
 $stockProgramFilesCore = Save-CvrSyntheticStockCore -InstallDirectory $install258
 $script:stockProgramFilesCore = $stockProgramFilesCore
-$stockHelper = Get-CvrServiceInstallHelper -Version '2.5.8'
 if ([IO.Path]::GetFileName([string]$env:CUSTOM_CORE) -cne 'verge-mihomo.exe') { throw 'Fresh source-built core basename does not match the service helper contract.' }
-$baselineServiceStageOutput = & $stockHelper.path --install-core $env:CUSTOM_CORE --sha256 $coreSha 2>&1
-$baselineServiceStageExit = $LASTEXITCODE
-if ($baselineServiceStageExit -ne 0) { throw "Pinned 2.5.8 helper could not stage the source-built baseline service core ($baselineServiceStageExit)." }
 Install-CandidateCore -InstallDirectory $install258 -Phase '2.5.8 baseline' -HelperVersion '2.5.8'
 Invoke-NativePhase -Phase seed -InstallDirectory $install258 -ExpectedProgramFilesCoreSha $coreSha -ExpectedServiceCoreSha $coreSha -NativeFailures $script:nativeFailures -NativeIntervals $script:nativeIntervals -PhaseBoundaries $script:phaseBoundaries
 Set-CvrSyntheticSplitCorePreimage -InstallDirectory $install258 -StockCore $stockProgramFilesCore

@@ -635,6 +635,15 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         second_core = action.index("Install-CandidateCore -InstallDirectory $install2510", first_core + 1)
         self.assertLess(first_core, overlay_call)
         self.assertLess(overlay_call, second_core)
+        candidate_core_calls = [
+            line.strip()
+            for line in action.splitlines()
+            if "Install-CandidateCore -InstallDirectory $install2510" in line
+        ]
+        self.assertEqual(len(candidate_core_calls), 2)
+        self.assertTrue(
+            all("-CorePath $sourceCore -ExpectedSha256 $candidateCoreSha" in line for line in candidate_core_calls)
+        )
         self.assertIn("Invoke-NativePhase -Phase exercise", smoke)
     def test_service_ssh_key_file_is_used_by_authenticated_loopback_traffic(self):
         source = NATIVE_SMOKE.read_text(encoding="utf-8")
@@ -875,6 +884,68 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         post_overlay_stop = action_script.find(stop_runtime, overlay_index)
         self.assertNotEqual(post_overlay_stop, -1, "native exercise must start with the candidate service removed")
         self.assertLess(post_overlay_stop, action_script.index(traffic_invoke))
+
+        candidate_core_function = runtime.split("function Install-CandidateCore {", 1)[1].split(
+            "\nfunction ", 1
+        )[0]
+        for assertion in (
+            "if (-not $CorePath) { $CorePath = $env:CUSTOM_CORE }",
+            "if (-not $ExpectedSha256) { $ExpectedSha256 = $coreSha }",
+            "Copy-Item -LiteralPath $CorePath -Destination $installedCore -Force",
+            "(Get-FileHash -LiteralPath $installedCore -Algorithm SHA256).Hash.ToLowerInvariant() -cne $ExpectedSha256",
+            "Get-CvrServiceInstallHelper -Version $HelperVersion",
+            "(Get-FileHash -LiteralPath $helpers[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $helperPin.sha256",
+            '$null = Invoke-CvrRuntimeJob -Role "helper-$HelperVersion-core" -CorePath $CorePath -CoreSha256 $ExpectedSha256',
+            "$stagedCore = Join-Path $serviceData 'cores\\verge-mihomo.exe'",
+            "(Get-FileHash -LiteralPath $stagedCore -Algorithm SHA256).Hash.ToLowerInvariant() -ne $ExpectedSha256",
+        ):
+            with self.subTest(candidate_helper_assertion=assertion):
+                self.assertIn(assertion, candidate_core_function)
+        helper_invocation = '$null = Invoke-CvrRuntimeJob -Role "helper-$HelperVersion-core" -CorePath $CorePath -CoreSha256 $ExpectedSha256'
+        self.assertLess(
+            candidate_core_function.index("Copy-Item -LiteralPath $CorePath -Destination $installedCore -Force"),
+            candidate_core_function.index("(Get-FileHash -LiteralPath $installedCore -Algorithm SHA256).Hash.ToLowerInvariant() -cne $ExpectedSha256"),
+        )
+        self.assertLess(
+            candidate_core_function.index("(Get-FileHash -LiteralPath $installedCore -Algorithm SHA256).Hash.ToLowerInvariant() -cne $ExpectedSha256"),
+            candidate_core_function.index(helper_invocation),
+        )
+        self.assertLess(
+            candidate_core_function.index(helper_invocation),
+            candidate_core_function.index("$stagedCore = Join-Path $serviceData"),
+        )
+
+        runtime_invoker = runtime.split("function Invoke-CvrRuntimeJob", 1)[1].split(
+            "\nfunction ", 1
+        )[0]
+        for assertion in (
+            "Start-CvrRuntimeJob -Role $Role -InstallerArguments $InstallerArguments -CorePath $CorePath -CoreSha256 $CoreSha256",
+            "return Complete-CvrRuntimeJob -Process $process",
+            "finally { Close-CvrRuntimeJob -Process $process }",
+        ):
+            with self.subTest(runtime_invoker_assertion=assertion):
+                self.assertIn(assertion, runtime_invoker)
+        runtime_completer = runtime.split("function Complete-CvrRuntimeJob", 1)[1].split(
+            "\nfunction ", 1
+        )[0]
+        for assertion in (
+            "WaitForTree([int]$Process.TimeoutSeconds * 1000)",
+            "if (-not $result.TreeStopped)",
+            "if ($result.TimedOut)",
+            "if ($result.FailureReason -cne 'none')",
+            "if ($result.ExitCode -ne 0)",
+        ):
+            with self.subTest(runtime_completion_assertion=assertion):
+                self.assertIn(assertion, runtime_completer)
+
+        seed_start = smoke.index("$install258 = Invoke-CvrInstaller -Version '2.5.8'")
+        seed_end = smoke.index("Invoke-NativePhase -Phase seed", seed_start)
+        seed = smoke[seed_start:seed_end]
+        self.assertNotIn("$baselineServiceStageOutput = & $stockHelper.path --install-core", seed)
+        self.assertIn(
+            "Install-CandidateCore -InstallDirectory $install258 -Phase '2.5.8 baseline' -HelperVersion '2.5.8'",
+            seed,
+        )
 
         callback_start = smoke.index("$candidateTrafficScript = {")
         callback_end = smoke.index("$recoveryVerificationScript = {", callback_start)

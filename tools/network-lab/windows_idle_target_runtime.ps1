@@ -380,7 +380,7 @@ function Install-CandidateCore {
             throw "Installed CVR $HelperVersion service helper does not match its extracted installer pin."
         }
         Assert-CvrRuntimeMutationAllowed
-        $null = Invoke-CvrRuntimeJob -Role "helper-$HelperVersion-core" -CorePath $installedCore -CoreSha256 $ExpectedSha256
+        $null = Invoke-CvrRuntimeJob -Role "helper-$HelperVersion-core" -CorePath $CorePath -CoreSha256 $ExpectedSha256
         $stagedCore = Join-Path $serviceData 'cores\verge-mihomo.exe'
         if (-not (Test-Path -LiteralPath $stagedCore -PathType Leaf) -or
             (Get-FileHash -LiteralPath $stagedCore -Algorithm SHA256).Hash.ToLowerInvariant() -ne $ExpectedSha256) {
