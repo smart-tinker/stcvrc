@@ -1,5 +1,58 @@
 $ErrorActionPreference = 'Stop'
 
+function Assert-CvrNativeWaitFixtureRunnerScope {
+    if ($env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_REPOSITORY -ne 'smart-tinker/stcvrc') {
+        throw 'Native wait fixture is restricted to the disposable public STCVRC GitHub runner.'
+    }
+}
+Assert-CvrNativeWaitFixtureRunnerScope
+
+function Assert-CvrRunnerScopeBehavior {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][scriptblock]$Guard,
+        [Parameter(Mandatory)][string]$ExpectedMessage,
+        [Parameter(Mandatory)][ValidateSet('acceptance','waits')][string]$Entry
+    )
+    $priorActions = [Environment]::GetEnvironmentVariable('GITHUB_ACTIONS', 'Process')
+    $priorRepository = [Environment]::GetEnvironmentVariable('GITHUB_REPOSITORY', 'Process')
+    $actionsRejected = $false
+    $repositoryRejected = $false
+    try {
+        [Environment]::SetEnvironmentVariable('GITHUB_ACTIONS', 'false', 'Process')
+        [Environment]::SetEnvironmentVariable('GITHUB_REPOSITORY', 'smart-tinker/stcvrc', 'Process')
+        try { & $Guard } catch { $actionsRejected = ($_.Exception.Message -ceq $ExpectedMessage) }
+        [Environment]::SetEnvironmentVariable('GITHUB_ACTIONS', 'true', 'Process')
+        [Environment]::SetEnvironmentVariable('GITHUB_REPOSITORY', 'example/other', 'Process')
+        try { & $Guard } catch { $repositoryRejected = ($_.Exception.Message -ceq $ExpectedMessage) }
+    } finally {
+        [Environment]::SetEnvironmentVariable('GITHUB_ACTIONS', $priorActions, 'Process')
+        [Environment]::SetEnvironmentVariable('GITHUB_REPOSITORY', $priorRepository, 'Process')
+    }
+    if (-not $actionsRejected -or -not $repositoryRejected) { throw "Runner scope guard did not reject both mismatches: $Entry" }
+    & $Guard
+    Write-Host "STCVRC_SCOPE_GUARD entry=$Entry actionsMismatch=REJECT repositoryMismatch=REJECT normalScope=PASS result=PASS"
+}
+Assert-CvrRunnerScopeBehavior -Guard { Assert-CvrNativeWaitFixtureRunnerScope } -ExpectedMessage 'Native wait fixture is restricted to the disposable public STCVRC GitHub runner.' -Entry 'waits'
+
+$fixtureSourceForScope = [IO.File]::ReadAllText($PSCommandPath, [Text.UTF8Encoding]::new($false, $true))
+$fixtureGuardCallIndex = $fixtureSourceForScope.IndexOf("`nAssert-CvrNativeWaitFixtureRunnerScope`n", [StringComparison]::Ordinal)
+$fixtureHelperPathMarker = '$helperPath =' + ' Join-Path'
+$fixtureHelperLoadMarker = '. ' + '$helperPath'
+$fixtureAddTypeMarker = 'Add-Type' + ' -TypeDefinition'
+$fixtureSocketMarker = '[Net.Sockets.TcpListener]' + '::new'
+$fixtureProcessMarker = 'Start-Process' + ' -FilePath'
+$fixtureHelperPathIndex = $fixtureSourceForScope.IndexOf($fixtureHelperPathMarker, [StringComparison]::Ordinal)
+$fixtureHelperLoadIndex = $fixtureSourceForScope.IndexOf($fixtureHelperLoadMarker, [StringComparison]::Ordinal)
+$fixtureAddTypeIndex = $fixtureSourceForScope.IndexOf($fixtureAddTypeMarker, [StringComparison]::Ordinal)
+$fixtureSocketIndex = $fixtureSourceForScope.IndexOf($fixtureSocketMarker, [StringComparison]::Ordinal)
+$fixtureProcessIndex = $fixtureSourceForScope.IndexOf($fixtureProcessMarker, [StringComparison]::Ordinal)
+if ($fixtureGuardCallIndex -lt 0 -or $fixtureHelperPathIndex -le $fixtureGuardCallIndex -or
+    $fixtureHelperLoadIndex -le $fixtureGuardCallIndex -or $fixtureAddTypeIndex -le $fixtureGuardCallIndex -or
+    $fixtureSocketIndex -le $fixtureGuardCallIndex -or $fixtureProcessIndex -le $fixtureGuardCallIndex) {
+    throw 'Native wait fixture scope guard must run before loading helpers, creating sockets, or starting processes.'
+}
+
 $helperPath = Join-Path $PSScriptRoot 'windows_native_waits.ps1'
 if (-not (Test-Path -LiteralPath $helperPath -PathType Leaf)) {
     throw 'Expected behavior RED: bounded native waits helper is missing.'
@@ -299,6 +352,27 @@ foreach ($call in @('Connect-CvrWebSocketWithDeadline','Send-CvrWebSocketMessage
 if ($acceptanceSource -match 'ConnectAsync\([^;]*CancellationToken\]::None|SendAsync\([^;]*CancellationToken\]::None|ReceiveAsync\([^;]*CancellationToken\]::None') {
     throw 'Native acceptance retains an unbounded WebSocket wait.'
 }
+
+$scopeGuardText = 'if ($env:GITHUB_ACTIONS -ne ''true'' -or $env:GITHUB_REPOSITORY -ne ''smart-tinker/stcvrc'')'
+$scopeGuardDefinitionIndex = $acceptanceSource.IndexOf('function Assert-CvrNativeAcceptanceRunnerScope', [StringComparison]::Ordinal)
+$scopeGuardCallIndex = $acceptanceSource.IndexOf("`nAssert-CvrNativeAcceptanceRunnerScope`n", [StringComparison]::Ordinal)
+$sourceInputsIndex = $acceptanceSource.IndexOf('if (-not $env:PR_SOURCE -or -not $env:CUSTOM_CORE', [StringComparison]::Ordinal)
+$portPlanInputsIndex = $acceptanceSource.IndexOf('if (-not $env:STCVRC_NATIVE_PORT_PLAN)', [StringComparison]::Ordinal)
+$nativeWaitPathIndex = $acceptanceSource.IndexOf('$nativeWaitScript = Join-Path', [StringComparison]::Ordinal)
+$nativeWaitLoadIndex = $acceptanceSource.IndexOf('. $nativeWaitScript', [StringComparison]::Ordinal)
+if ($acceptanceSource.IndexOf($scopeGuardText, [StringComparison]::Ordinal) -lt 0 -or
+    $scopeGuardDefinitionIndex -lt 0 -or $scopeGuardCallIndex -le $scopeGuardDefinitionIndex -or
+    $sourceInputsIndex -le $scopeGuardCallIndex -or $portPlanInputsIndex -le $sourceInputsIndex -or
+    $nativeWaitPathIndex -le $portPlanInputsIndex -or $nativeWaitLoadIndex -le $nativeWaitPathIndex) {
+    throw 'Native acceptance must validate runner scope and required source inputs before loading the wait helper.'
+}
+$scopeTokens = $null; $scopeParseErrors = $null
+$scopeAst = [System.Management.Automation.Language.Parser]::ParseInput($acceptanceSource, [ref]$scopeTokens, [ref]$scopeParseErrors)
+if ($scopeParseErrors.Count -gt 0) { throw 'Native acceptance runner-scope source did not parse.' }
+$acceptanceGuardAst = $scopeAst.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Assert-CvrNativeAcceptanceRunnerScope' }, $true)
+if (-not $acceptanceGuardAst) { throw 'Native acceptance runner-scope guard is missing.' }
+Invoke-Expression $acceptanceGuardAst.Extent.Text
+Assert-CvrRunnerScopeBehavior -Guard { Assert-CvrNativeAcceptanceRunnerScope } -ExpectedMessage 'Native acceptance is restricted to the disposable public STCVRC GitHub runner.' -Entry 'acceptance'
 
 
 function Test-CvrNativeWaitProcessIdentity {

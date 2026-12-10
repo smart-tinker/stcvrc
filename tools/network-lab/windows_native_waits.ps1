@@ -290,7 +290,7 @@ function Wait-CvrProcessWithDeadline {
         $rootExited = [bool]$Process.HasExited
         $exitCode = if ($rootExited) { [Nullable[int]]$Process.ExitCode } else { $null }
         $watch.Stop()
-        $outcome = if ($rootExited) { 'success' } else { 'failure' }
+        $outcome = if ($rootExited -and (-not $timedOut -or $taskkillReportedSuccess)) { 'success' } else { 'failure' }
         Write-Host (New-CvrNativeDiagnosticLine -Phase $phase -Event 'finish' -Stage 'process-cleanup' -ElapsedMs $watch.ElapsedMilliseconds -Outcome $outcome -ExitCode $exitCode -TimedOut ([bool]$timedOut))
         Write-Host ("STCVRC_PROCESS_CLEANUP phase=$phase rootExited=$rootExited childStopped=False treeKillSucceeded=False taskkillReportedSuccess=$taskkillReportedSuccess treeClosure=unconfirmed")
         return [pscustomobject]@{
