@@ -989,7 +989,7 @@ try{
     }
     $runnerStopDiagnosticsPass117=($runnerStopDiagnosticsFailures117.Count -eq 0 -and $script:runnerStopNativeCalls117 -eq 0)
 }finally{
-    Microsoft.PowerShell.Management\Remove-Item -Path Function:\Get-CimInstance,Function:\Get-CvrNativeWaitProbeState117,Function:\Invoke-CvrNativeJobProcess,Function:\Invoke-CvrRunnerStopDiagnostic117,Function:\Get-CvrRunnerStopSnapshot,Function:\New-CvrRunnerStopUnconfirmed,Function:\Stop-CvrRunnerRuntime -ErrorAction SilentlyContinue
+    Microsoft.PowerShell.Management\Remove-Item -Path Function:\Get-CimInstance,Function:\Invoke-CvrNativeJobProcess,Function:\Invoke-CvrRunnerStopDiagnostic117,Function:\Get-CvrRunnerStopSnapshot,Function:\New-CvrRunnerStopUnconfirmed,Function:\Stop-CvrRunnerRuntime -ErrorAction SilentlyContinue
     foreach($name117 in $installNames117){
         if($priorFunctions117[$name117]){Set-Item -Path ("Function:\"+$name117) -Value $priorFunctions117[$name117].ScriptBlock}
     }
@@ -1034,6 +1034,7 @@ if(-not $runnerStopDiagnosticsPass117){throw 'Expected behavior RED: stop diagno
     if ($probePid117 -gt 0 -and -not $cleanup117) {
         $cleanup117 = -not (Test-CvrNativeWaitProcessIdentity -ProcessId $probePid117 -StartTimeUtcTicks ([long]$probeJob117.Job.StartedUtc.Ticks))
     }
+    Microsoft.PowerShell.Management\Remove-Item -Path Function:\Get-CvrNativeWaitProbeState117 -ErrorAction SilentlyContinue
 }
 $pass117 = $pass117 -and $cleanup117
 Write-Host ("STCVRC_CASE issue=117 case=cim-datetime timestampType=$timestampType117 stopDiagnostics=$runnerStopDiagnosticsPass117 wrongIdentityRejected=$wrongReject117 correctIdentityRequest=$correctRequest117 creationDeltaTicks=$identityDelta117 treeCleanup=$cleanup117 result=$(if($pass117){'PASS'}else{'RED'})")
