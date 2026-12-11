@@ -1002,14 +1002,20 @@ try{
 if(-not $runnerStopDiagnosticsPass117){throw 'Expected behavior RED: stop diagnostics must preserve a sanitized stage/reason and typed unconfirmed result.'}
 
     $wrong117 = [Stcvrc.CvrJobProcess]::RequestTerminateExisting($probePid117,([long]$converted117 + 100),$powerShell117)
-    $wrongSnapshot117 = Get-CvrNativeJobProcessSnapshot -NativeProcess $probeJob117
-    $wrongReject117 = ([string]$wrong117.Outcome -ceq 'identity-mismatch' -and
-        -not [bool]$wrongSnapshot117.RootExited -and [uint64]$wrongSnapshot117.ActiveProcesses -eq 1)
+    $wrongSnapshot117=Get-CvrNativeWaitProbeState117 -NativeProcess $probeJob117 -CimCommandName $cimQualifiedName117 -ProcessId $probePid117 -StartFileTimeUtc $probeCreationTicks117 -ExpectedPath $powerShell117
+    $wrongOutcome117=if([string]$wrong117.Outcome -ceq 'identity-mismatch'){'identity-mismatch'}else{'other'}
+    $wrongReject117=($wrongOutcome117 -ceq 'identity-mismatch' -and $wrongSnapshot117.JobQueryValid -and
+        -not [bool]$wrongSnapshot117.RootExited -and [uint64]$wrongSnapshot117.ActiveProcesses -eq [uint64]$probeBaseline117.ActiveProcesses -and
+        $wrongSnapshot117.JobPidMatches -and $wrongSnapshot117.JobStartMatches -and $wrongSnapshot117.CimQueryValid -and
+        $wrongSnapshot117.ProcessIdMatches -and $wrongSnapshot117.PathMatches -and $wrongSnapshot117.CreationMatches)
+    Write-Host ("STCVRC_CASE issue=117 case=wrong-identity outcome=$wrongOutcome117 queryValid=$($wrongSnapshot117.JobQueryValid) baselineActive=$($probeBaseline117.ActiveProcesses) activeAfter=$($wrongSnapshot117.ActiveProcesses) rootExited=$($wrongSnapshot117.RootExited) jobPidMatch=$($wrongSnapshot117.JobPidMatches) jobStartMatch=$($wrongSnapshot117.JobStartMatches) processPidMatch=$($wrongSnapshot117.ProcessIdMatches) pathMatch=$($wrongSnapshot117.PathMatches) creationMatch=$($wrongSnapshot117.CreationMatches) result=$(if($wrongReject117){'PASS'}else{'RED'})")
     $right117 = [Stcvrc.CvrJobProcess]::RequestTerminateExisting($probePid117,[long]$converted117,$powerShell117)
-    $correctRequest117 = ([string]$right117.Outcome -ceq 'request-sent')
+    $correctOutcome117=if([string]$right117.Outcome -ceq 'request-sent'){'request-sent'}else{'other'}
+    $correctRequest117 = ($correctOutcome117 -ceq 'request-sent')
     $wait117 = $probeJob117.Job.WaitForTree(5000,10000)
-    $pass117 = ($runnerStopDiagnosticsPass117 -and $timestampType117 -ceq 'DateTime' -and $wrongReject117 -and $correctRequest117 -and
-        [bool]$wait117.TreeStopped -and [bool]$wait117.RootExited -and [uint64]$wait117.ActiveProcesses -eq 0)
+    $treeZero117=([bool]$wait117.TreeStopped -and [bool]$wait117.RootExited -and [uint64]$wait117.ActiveProcesses -eq 0)
+    Write-Host ("STCVRC_CASE issue=117 case=correct-identity outcome=$correctOutcome117 treeStopped=$([bool]$wait117.TreeStopped) rootExited=$([bool]$wait117.RootExited) activeProcesses=$([uint64]$wait117.ActiveProcesses) result=$(if($correctRequest117 -and $treeZero117){'PASS'}else{'RED'})")
+    $pass117 = ($runnerStopDiagnosticsPass117 -and $timestampType117 -ceq 'DateTime' -and $wrongReject117 -and $correctRequest117 -and $treeZero117)
 } catch {
     Write-Host "STCVRC_CASE issue=117 case=cim-datetime exceptionType=$($_.Exception.GetType().Name) result=RED"
 } finally {
