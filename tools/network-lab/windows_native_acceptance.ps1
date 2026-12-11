@@ -1138,8 +1138,26 @@ function Start-SshFixtureServer {
     $coreSource = Join-Path $buildRoot 'core'
     $go = Join-Path $buildRoot 'go\bin\go.exe'
     $fixtureSource = Join-Path $env:PR_SOURCE 'tools\network-lab\ssh_fixture.go'
-    if (-not (Test-Path -LiteralPath $go -PathType Leaf) -or -not (Test-Path -LiteralPath (Join-Path $coreSource 'go.mod') -PathType Leaf)) {
-        throw 'The exact source-build Go tool or core module is missing for the loopback SSH fixture.'
+    $coreModulePath = Join-Path $coreSource 'go.mod'
+    $verifiedCandidateModfile = Join-Path $coreSource '.ci-build.mod'
+    $verifiedCandidateModsum = Join-Path $coreSource '.ci-build.sum'
+    if (-not (Test-Path -LiteralPath $go -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $coreModulePath -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $verifiedCandidateModfile -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $verifiedCandidateModsum -PathType Leaf)) {
+        throw 'The exact source-build Go tool, core module, or candidate module overlay pair is missing for the loopback SSH fixture.'
+    }
+    $expectedCandidateModfileSha = [string]$build.modfile_sha256
+    $expectedCandidateModsumSha = [string]$build.modsum_sha256
+    if ($expectedCandidateModfileSha -notmatch '^[0-9a-f]{64}$' -or
+        $expectedCandidateModsumSha -notmatch '^[0-9a-f]{64}$') {
+        throw 'The fresh build report has no valid candidate module overlay hashes for the loopback SSH fixture.'
+    }
+    $actualCandidateModfileSha = (Get-FileHash -LiteralPath $verifiedCandidateModfile -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actualCandidateModsumSha = (Get-FileHash -LiteralPath $verifiedCandidateModsum -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualCandidateModfileSha -cne $expectedCandidateModfileSha -or
+        $actualCandidateModsumSha -cne $expectedCandidateModsumSha) {
+        throw 'The candidate module overlay changed after the verified source build.'
     }
     if (-not (Test-Path -LiteralPath $fixtureSource -PathType Leaf)) { throw 'The loopback SSH fixture source is missing.' }
 
@@ -1162,7 +1180,7 @@ function Start-SshFixtureServer {
         $env:GOAMD64 = 'v1'
         $env:GOMAXPROCS = '2'
         $env:GOFLAGS = '-mod=readonly -p=2'
-        $buildArgs = @('-C', $coreSource, 'build', '-mod=readonly', '-trimpath', '-o', $fixtureExe, $fixtureSource)
+        $buildArgs = @('-C', $coreSource, 'build', "-modfile=$verifiedCandidateModfile", '-mod=readonly', '-trimpath', '-o', $fixtureExe, $fixtureSource)
         & $go @buildArgs
         if ($LASTEXITCODE -ne 0) { throw "Fresh-source SSH fixture build failed with exit code $LASTEXITCODE." }
     } finally {

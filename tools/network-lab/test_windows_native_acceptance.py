@@ -633,6 +633,28 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         ):
             with self.subTest(assertion=assertion):
                 self.assertIn(assertion, scenario)
+        builder = source.split("function Start-SshFixtureServer", 1)[1].split("\nfunction ", 1)[0]
+        for assertion in (
+            "Join-Path $coreSource 'go.mod'",
+            "Join-Path $coreSource '.ci-build.mod'",
+            "Join-Path $coreSource '.ci-build.sum'",
+            "Test-Path -LiteralPath $verifiedCandidateModfile -PathType Leaf",
+            "Test-Path -LiteralPath $verifiedCandidateModsum -PathType Leaf",
+            "$build.modfile_sha256",
+            "$build.modsum_sha256",
+            "Get-FileHash -LiteralPath $verifiedCandidateModfile -Algorithm SHA256",
+            "Get-FileHash -LiteralPath $verifiedCandidateModsum -Algorithm SHA256",
+            '"-modfile=$verifiedCandidateModfile"',
+            "'-mod=readonly'",
+            "'-trimpath'",
+            "$fixtureSource",
+            "& $go @buildArgs",
+            "$env:GOTOOLCHAIN = 'local'",
+            "Join-Path $buildRoot 'gomodcache'",
+        ):
+            with self.subTest(builder_assertion=assertion):
+                self.assertIn(assertion, builder)
+
         self.assertNotIn("$runtimeYaml = Get-RuntimeYaml", scenario)
         self.assertNotIn("ssh-private-key-", scenario)
         self.assertNotIn("SSH_FIXTURE_AUTH_OK", scenario)
