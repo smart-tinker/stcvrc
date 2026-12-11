@@ -540,25 +540,34 @@ if (-not $waitAst) { throw 'Expected behavior RED: Wait-ServiceReady is missing.
 $waitText = $waitAst.Extent.Text
 $deadlineAnchor = '$deadline = [DateTime]::UtcNow.AddSeconds(45)'
 if (-not $waitText.Contains($deadlineAnchor)) { throw 'Expected behavior RED: readiness deadline anchor changed.' }
-# Exercise the source function with only its 45-second budget shortened for a fast deterministic fixture.
-Invoke-Expression ($waitText.Replace($deadlineAnchor, '$deadline = [DateTime]::UtcNow.AddMilliseconds(80)'))
+# Exercise only the extracted function with a synthetic clock; production remains unchanged.
+$waitFixtureText = $waitText.Replace($deadlineAnchor, '$deadline = $script:readinessClockNow.AddMilliseconds(80)')
+$waitFixtureText = $waitFixtureText.Replace('[DateTime]::UtcNow', '$script:readinessClockNow')
+if ($waitFixtureText.Contains('[DateTime]::UtcNow')) { throw 'Readiness fixture clock substitution was incomplete.' }
+Invoke-Expression $waitFixtureText
 
 $script:readinessMode = 'late-reply'
+$script:readinessClockNow = [DateTime]::UtcNow
 $script:readinessCalls = @()
 $script:readinessSleeps = @()
 function Invoke-CvrCommand {
     param([string]$Command, [DateTime]$DeadlineUtc = [DateTime]::MinValue)
-    $script:readinessCalls += [PSCustomObject]@{ command=$Command; deadlineUtc=$DeadlineUtc; calledUtc=[DateTime]::UtcNow }
+    $script:readinessCalls += [PSCustomObject]@{ command=$Command; deadlineUtc=$DeadlineUtc; calledUtc=$script:readinessClockNow }
     if ($Command -eq 'get_runtime_state') {
         if ($script:readinessMode -eq 'ready') { return [PSCustomObject]@{ mode='service'; service='ready'; serviceUsable=$true } }
         if ($script:readinessMode -eq 'unready') {
             $script:unreadyReadCount++
-            if ($script:unreadyReadCount -ge 3) { throw [InvalidOperationException]::new('synthetic-final-read-error') }
-            [Threading.Thread]::Sleep(5)
+            if ($script:unreadyReadCount -ge 3) {
+                $script:unreadyErrorInjected = $true
+                $script:readinessClockNow = $DeadlineUtc
+                throw [InvalidOperationException]::new('synthetic-final-read-error')
+            }
         } else {
-            [Threading.Thread]::Sleep(120)
-            if ($DeadlineUtc -ne [DateTime]::MinValue -and [DateTime]::UtcNow -ge $DeadlineUtc) {
-                throw [TimeoutException]::new('Synthetic readiness reply exceeded its deadline.')
+            if ($DeadlineUtc -ne [DateTime]::MinValue) {
+                $script:readinessClockNow = $DeadlineUtc.AddMilliseconds(1)
+                if ($script:readinessClockNow -ge $DeadlineUtc) {
+                    throw [TimeoutException]::new('Synthetic readiness reply exceeded its deadline.')
+                }
             }
         }
         return [PSCustomObject]@{ mode='service'; service='starting'; serviceUsable=$false }
@@ -570,7 +579,7 @@ function Start-Sleep {
     param([int]$Milliseconds)
     $script:readinessSleeps += $Milliseconds
     $actualMilliseconds = if ($script:readinessMode -eq 'unready') { [Math]::Min(5, $Milliseconds) } else { $Milliseconds }
-    [Threading.Thread]::Sleep($actualMilliseconds)
+    $script:readinessClockNow = $script:readinessClockNow.AddMilliseconds($actualMilliseconds)
 }
 
 $script:nativeWaitTimedOut = $false
@@ -587,10 +596,12 @@ $latePass = ($lateException -is [TimeoutException] -and $lateNativeWaitTimedOut 
 Write-Host ("STCVRC_CASE issue=101 case=late-reply budgetForwarded=$lateBudget nativeWaitTimedOut=$lateNativeWaitTimedOut diagnosticCallsAfterDeadline=$($lateDiagnostic.Count) pollSleeps=$($script:readinessSleeps.Count) elapsedMs=$($watch.ElapsedMilliseconds) result=$(if ($latePass) { 'PASS' } else { 'RED' })")
 
 $script:readinessMode = 'unready'
+$script:readinessClockNow = [DateTime]::UtcNow
 $script:readinessCalls = @()
 $script:readinessSleeps = @()
 $script:nativeWaitTimedOut = $false
 $script:unreadyReadCount = 0
+$script:unreadyErrorInjected = $false
 $unreadyException = $null
 $watch = [Diagnostics.Stopwatch]::StartNew()
 try { $null = Wait-ServiceReady } catch { $unreadyException = $_.Exception }
@@ -602,15 +613,20 @@ $unreadyMessage = if ($unreadyException) { [string]$unreadyException.Message } e
 $unreadyTypedTimeout = ($unreadyException -is [TimeoutException])
 $unreadyStateRetained = ($unreadyMessage.Contains('lastState=') -and $unreadyMessage.Contains('"service":"starting"'))
 $unreadyReadErrorRetained = $unreadyMessage.Contains('lastReadError=synthetic-final-read-error')
-$sleepWithinBudget = ($script:readinessSleeps.Count -gt 0 -and
+$sleepWithinBudget = ($script:readinessSleeps.Count -eq 2 -and
+    $script:readinessSleeps[0] -eq 80 -and $script:readinessSleeps[1] -eq 75 -and
     @($script:readinessSleeps | Where-Object { $_ -le 0 -or $_ -gt 80 }).Count -eq 0)
-$unreadyBudget = ($unreadyPoll.Count -gt 0 -and
-    @($unreadyPoll | Where-Object { $_.deadlineUtc -eq [DateTime]::MinValue }).Count -eq 0)
+$unreadyBudget = ($unreadyPoll.Count -eq 3 -and
+    @($unreadyPoll | Where-Object { $_.deadlineUtc -eq [DateTime]::MinValue }).Count -eq 0 -and
+    @($unreadyPoll | Where-Object { $_.deadlineUtc -ne $unreadyPoll[0].deadlineUtc }).Count -eq 0)
+$unreadyErrorInjected = [bool]$script:unreadyErrorInjected
 $sleepPass = ($unreadyTypedTimeout -and $unreadyNativeWaitTimedOut -and $unreadyStateRetained -and $unreadyReadErrorRetained -and
+    $unreadyErrorInjected -and $unreadyReadCount -eq 3 -and
     $unreadyBudget -and $sleepWithinBudget -and $unreadyDiagnostic.Count -eq 0 -and $watch.Elapsed.TotalSeconds -lt 1.5)
-Write-Host ("STCVRC_CASE issue=101 case=bounded-poll-sleep typedTimeout=$unreadyTypedTimeout nativeWaitTimedOut=$unreadyNativeWaitTimedOut lastStateRetained=$unreadyStateRetained lastReadErrorRetained=$unreadyReadErrorRetained budgetForwarded=$unreadyBudget sleepCount=$($script:readinessSleeps.Count) diagnosticCallsAfterDeadline=$($unreadyDiagnostic.Count) result=$(if ($sleepPass) { 'PASS' } else { 'RED' })")
+Write-Host ("STCVRC_CASE issue=101 case=bounded-poll-sleep typedTimeout=$unreadyTypedTimeout nativeWaitTimedOut=$unreadyNativeWaitTimedOut lastStateRetained=$unreadyStateRetained lastReadErrorRetained=$unreadyReadErrorRetained errorInjected=$unreadyErrorInjected readCount=$unreadyReadCount budgetForwarded=$unreadyBudget sleep0=$(if($script:readinessSleeps.Count -gt 0){$script:readinessSleeps[0]}else{0}) sleep1=$(if($script:readinessSleeps.Count -gt 1){$script:readinessSleeps[1]}else{0}) sleepCount=$($script:readinessSleeps.Count) diagnosticCallsAfterDeadline=$($unreadyDiagnostic.Count) result=$(if ($sleepPass) { 'PASS' } else { 'RED' })")
 
 $script:readinessMode = 'ready'
+$script:readinessClockNow = [DateTime]::UtcNow
 $script:readinessCalls = @()
 $script:readinessSleeps = @()
 $script:nativeWaitTimedOut = $false
