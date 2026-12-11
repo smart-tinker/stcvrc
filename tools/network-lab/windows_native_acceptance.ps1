@@ -1716,8 +1716,19 @@ function Assert-CvrNativeServerJobIdentity {
         throw 'Native fixture readiness receipt is not bound to the contained server process.'
     }
     $jobSnapshot = Get-CvrNativeJobProcessSnapshot -NativeProcess $NativeProcess
+    $rootExited = [bool]$jobSnapshot.RootExited
     $active = [uint64]$jobSnapshot.ActiveProcesses
-    if ([bool]$jobSnapshot.RootExited -or $active -ne 1 -or $active -eq [uint32]::MaxValue) {
+    if ($rootExited -or $active -ne 1 -or $active -eq [uint32]::MaxValue) {
+        $failureReason = 'unknown'
+        $jobQuery = 'unknown'
+        switch -CaseSensitive ([string]$jobSnapshot.FailureReason) {
+            'none' { $failureReason = 'none'; $jobQuery = 'ok' }
+            'job-query' { $failureReason = 'job-query'; $jobQuery = 'failed' }
+        }
+        $receiptRootPidMatch = ([int]$Receipt.serverPid -eq $rootPid)
+        try {
+            Write-Host ("STCVRC_DIAG native-server-job-root rootExited={0} activeProcesses={1} jobQuery={2} failure={3} receiptRootPidMatch={4}" -f $rootExited.ToString().ToLowerInvariant(), $active, $jobQuery, $failureReason, $receiptRootPidMatch.ToString().ToLowerInvariant())
+        } catch {}
         throw 'Native fixture server Job Object does not prove the expected live root.'
     }
     $rows = @(Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$rootPid" -OperationTimeoutSec 5 -ErrorAction Stop)
