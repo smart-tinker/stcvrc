@@ -508,7 +508,15 @@ class CIContractTests(unittest.TestCase):
                 "github.com/insomniacslk/dhcp v0.0.0-20260719225207-c76316d4aa82",
                 content,
             )
-            for module, version in x_module_versions.items():
+            expected_module_versions = x_module_versions
+            if module_file == ROOT / "test/go.mod":
+                self.assertNotIn("golang.org/x/telemetry ", content, str(module_file))
+                expected_module_versions = {
+                    module: version
+                    for module, version in x_module_versions.items()
+                    if module != "golang.org/x/telemetry"
+                }
+            for module, version in expected_module_versions.items():
                 self.assertIn(f"{module} {version}", content, str(module_file))
 
         self.assertIn(
