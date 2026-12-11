@@ -3,10 +3,10 @@ module mihomo-test
 go 1.26.0
 
 require (
-	github.com/docker/docker v20.10.21+incompatible
-	github.com/docker/go-connections v0.4.0
 	github.com/metacubex/mihomo v0.0.0
 	github.com/miekg/dns v1.1.63
+	github.com/moby/moby/api v1.57.1
+	github.com/moby/moby/client v0.6.4
 	github.com/stretchr/testify v1.11.1
 	golang.org/x/net v0.64.0
 )

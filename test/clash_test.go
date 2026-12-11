@@ -16,9 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/docker/docker/api/types"
-	"github.com/docker/docker/client"
-	"github.com/docker/go-connections/nat"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
 	"github.com/metacubex/mihomo/adapter/outbound"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub/executor"
@@ -45,16 +44,16 @@ var (
 	waitTime = time.Second
 	localIP  = netip.MustParseAddr("127.0.0.1")
 
-	defaultExposedPorts = nat.PortSet{
-		"10002/tcp": struct{}{},
-		"10002/udp": struct{}{},
+	defaultExposedPorts = network.PortSet{
+		network.MustParsePort("10002/tcp"): struct{}{},
+		network.MustParsePort("10002/udp"): struct{}{},
 	}
-	defaultPortBindings = nat.PortMap{
-		"10002/tcp": []nat.PortBinding{
-			{HostPort: "10002", HostIP: "0.0.0.0"},
+	defaultPortBindings = network.PortMap{
+		network.MustParsePort("10002/tcp"): []network.PortBinding{
+			{HostPort: "10002", HostIP: netip.MustParseAddr("0.0.0.0")},
 		},
-		"10002/udp": []nat.PortBinding{
-			{HostPort: "10002", HostIP: "0.0.0.0"},
+		network.MustParsePort("10002/udp"): []network.PortBinding{
+			{HostPort: "10002", HostIP: netip.MustParseAddr("0.0.0.0")},
 		},
 	}
 	isDarwin = runtime.GOOS == "darwin"
@@ -75,13 +74,13 @@ func init() {
 		}
 	}
 
-	c, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	c, err := client.New(client.FromEnv)
 	if err != nil {
 		panic(err)
 	}
 	defer c.Close()
 
-	list, err := c.ImageList(context.Background(), types.ImageListOptions{All: true})
+	list, err := c.ImageList(context.Background(), client.ImageListOptions{All: true})
 	if err != nil {
 		panic(err)
 	}
@@ -103,12 +102,12 @@ func init() {
 	}
 
 	for _, image := range images {
-		if hasLocalImageReference(list, image) {
+		if hasLocalImageReference(list.Items, image) {
 			continue
 		}
 
 		println("pulling image:", image)
-		imageStream, err := c.ImagePull(context.Background(), image, types.ImagePullOptions{})
+		imageStream, err := c.ImagePull(context.Background(), image, client.ImagePullOptions{})
 		if err != nil {
 			panic(err)
 		}
