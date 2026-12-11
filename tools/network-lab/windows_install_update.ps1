@@ -491,7 +491,12 @@ function Invoke-CvrOverlayReinstallAction {
         if ($treeCleanupFailure) {
             $script:nativeProcessTreeClosureUnconfirmed = $true
             if (-not $script:nativeProcessTreeClosureFailure) { $script:nativeProcessTreeClosureFailure = $treeCleanupFailure }
-            throw $treeCleanupFailure
+        }
+        if ($script:nativeProcessTreeClosureUnconfirmed) {
+            if ($script:nativeProcessTreeClosureFailure -is [Stcvrc.CvrNativeProcessException] -and -not [bool]$script:nativeProcessTreeClosureFailure.TreeStopped) {
+                throw $script:nativeProcessTreeClosureFailure
+            }
+            throw (New-CvrNativeProcessException -Role 'gui-2.5.10' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false)
         }
         if ($otherCleanupFailure) { throw $otherCleanupFailure }
     }

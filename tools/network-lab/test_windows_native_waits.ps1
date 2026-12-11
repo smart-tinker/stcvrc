@@ -346,8 +346,16 @@ if (-not $acceptanceSource.Contains('Invoke-CvrCdpRequest -Socket $script:cdp -P
     -not $acceptanceSource.Contains('stage=webview-ipc reason=$ipcFailureReason')) {
     throw 'Native acceptance does not preserve the absolute readiness deadline, normal command budget, or sanitized readiness reason.'
 }
-foreach ($call in @('Connect-CvrWebSocketWithDeadline','Send-CvrWebSocketMessage','Invoke-CvrCdpRequest','Close-CvrWebSocketWithDeadline','Wait-CvrProcessWithDeadline')) {
+foreach ($call in @('Connect-CvrWebSocketWithDeadline','Send-CvrWebSocketMessage','Invoke-CvrCdpRequest','Close-CvrWebSocketWithDeadline')) {
     if (-not $acceptanceSource.Contains($call)) { throw "Native acceptance does not use bounded CDP helper: $call" }
+}
+foreach ($call in @(
+    'Start-CvrNativeJobProcess -Role ''fixture-server''',
+    'Start-CvrNativeJobProcess -Role $guiRole',
+    'Stop-CvrNativeProcessTree -NativeProcess $script:serverNativeJob',
+    'Stop-CvrNativeProcessTree -NativeProcess $script:guiNativeJob'
+)) {
+    if (-not $acceptanceSource.Contains($call)) { throw "Native acceptance does not contain the bounded native process tree call site: $call" }
 }
 if ($acceptanceSource -match 'ConnectAsync\([^;]*CancellationToken\]::None|SendAsync\([^;]*CancellationToken\]::None|ReceiveAsync\([^;]*CancellationToken\]::None') {
     throw 'Native acceptance retains an unbounded WebSocket wait.'
@@ -1197,5 +1205,80 @@ try {
 }
 Write-Host ("STCVRC_CASE issue=116 case=transaction-boundary typedLatch=$($script:nativeProcessTreeClosureUnconfirmed) noRollbackWrites=$($transactionBoundary116Counters.stop -eq 0 -and $transactionBoundary116Counters.installer -eq 0 -and $transactionBoundary116Counters.coreRestore -eq 0 -and $transactionBoundary116Counters.legacyRestore -eq 0 -and $transactionBoundary116Counters.serviceInstall -eq 0) actionFailure=$([bool]$transactionBoundary116Result.ActionFailure) restoreFailure=$([bool]$transactionBoundary116Result.RestoreFailure) result=$(if($transactionBoundary116Pass){'PASS'}else{'RED'})")
 if (-not $transactionBoundary116Pass) { throw 'Expected behavior RED: unconfirmed native child closure must latch across the idle transaction and suppress restore writes.' }
+
+
+# Issue 123: execute the production overlay catch/finalizer and legacy rollback gate with synthetic errors.
+$installPath123 = Join-Path $PSScriptRoot 'windows_install_update.ps1'
+$installText123 = [IO.File]::ReadAllText($installPath123, [Text.UTF8Encoding]::new($false,$true))
+$installTokens123=$null; $installErrors123=$null
+$installAst123=[System.Management.Automation.Language.Parser]::ParseInput($installText123,[ref]$installTokens123,[ref]$installErrors123)
+if($installErrors123.Count){throw 'Issue 123 overlay source did not parse.'}
+$actionAst123=$installAst123.Find({param($n)$n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-CvrOverlayReinstallAction'},$true)
+$tryAst123=@($actionAst123.Body.EndBlock.Statements | Where-Object {$_ -is [System.Management.Automation.Language.TryStatementAst]}) | Select-Object -First 1
+if(-not $tryAst123 -or $tryAst123.CatchClauses.Count -ne 1 -or -not $tryAst123.Finally){throw 'Issue 123 overlay catch/finally is missing.'}
+$legacyPath123=Join-Path $PSScriptRoot 'windows_legacy_state_transaction.ps1'
+$legacyText123=[IO.File]::ReadAllText($legacyPath123,[Text.UTF8Encoding]::new($false,$true))
+$legacyTokens123=$null;$legacyErrors123=$null
+$legacyAst123=[System.Management.Automation.Language.Parser]::ParseInput($legacyText123,[ref]$legacyTokens123,[ref]$legacyErrors123)
+if($legacyErrors123.Count){throw 'Issue 123 legacy source did not parse.'}
+$functionNames123=@('Invoke-CvrStateTransaction','Test-CvrLegacyTransactionStopUnconfirmed','Get-CvrLegacyState','Get-CvrCorePairPreimage','Stop-CvrRunnerRuntime','Restore-CvrLegacyState','Restore-CvrCorePairPreimage','Stop-CvrNativeJobProcess','Stop-CvrNativeProcessTree','Close-CvrNativeJobProcess')
+$priorFunctions123=@{}
+foreach($name123 in $functionNames123){$priorFunctions123[$name123]=Get-Command $name123 -CommandType Function -ErrorAction SilentlyContinue}
+$priorVars123=@{}
+foreach($name123 in @('legacyStateFixture','nativeProcessTreeClosureUnconfirmed','nativeProcessTreeClosureFailure','phaseBoundaries','overlay123','installerNative123','guiNative123','overlayAction123','bodyTyped123','laterTyped123')){$priorVars123[$name123]=Get-Variable $name123 -Scope Script -ErrorAction SilentlyContinue}
+try{
+    foreach($name123 in @('Invoke-CvrStateTransaction','Test-CvrLegacyTransactionStopUnconfirmed')){
+        $node123=$legacyAst123.Find({param($n)$n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name123},$true)
+        if(-not $node123){throw "Issue 123 legacy function is missing: $name123"}
+        Invoke-Expression $node123.Extent.Text
+    }
+    $script:legacyStateFixture=$null
+    $script:nativeProcessTreeClosureUnconfirmed=$false
+    $script:nativeProcessTreeClosureFailure=$null
+    $script:phaseBoundaries=[Collections.Generic.List[object]]::new()
+    $script:overlay123=[PSCustomObject]@{scenario='';legacyRead=0;coreRead=0;runtimeStop=0;legacyWrite=0;coreWrite=0;installerStop=0;guiStop=0;closed=0}
+    $script:installerNative123=[PSCustomObject]@{Completed=$false;Closed=$false}
+    $script:guiNative123=[PSCustomObject]@{Closed=$false}
+    function Get-CvrLegacyState{$script:overlay123.legacyRead++;return [PSCustomObject]@{files=@();values=@()}}
+    function Get-CvrCorePairPreimage{param([string]$InstallDirectory)$script:overlay123.coreRead++;return [PSCustomObject]@{fixture=$true}}
+    function Stop-CvrRunnerRuntime{$script:overlay123.runtimeStop++;throw 'unexpected runtime write'}
+    function Restore-CvrLegacyState{param([object]$State)$script:overlay123.legacyWrite++;throw 'unexpected legacy restore write'}
+    function Restore-CvrCorePairPreimage{param([object]$Preimage,[string]$HelperVersion)$script:overlay123.coreWrite++;throw 'unexpected core restore write'}
+    function Stop-CvrNativeJobProcess{param([object]$NativeProcess)$script:overlay123.installerStop++;if($script:overlay123.scenario -ceq 'later-typed-and-ordinary'){throw $script:laterTyped123};return [PSCustomObject]@{TreeStopped=$true}}
+    function Stop-CvrNativeProcessTree{param([object]$NativeProcess,[int]$GraceWaitMilliseconds)$script:overlay123.guiStop++;throw [IO.IOException]::new('synthetic GUI cleanup error')}
+    function Close-CvrNativeJobProcess{param([object]$NativeProcess)$script:overlay123.closed++;$NativeProcess.Closed=$true}
+    $catchText123='catch '+$tryAst123.CatchClauses[0].Body.Extent.Text
+    $finallyText123='finally '+$tryAst123.Finally.Extent.Text
+    $newline123=[Environment]::NewLine
+    $script:overlayAction123=[ScriptBlock]::Create(
+        '$installerNative = $script:installerNative123'+$newline123+
+        '$guiNative = $script:guiNative123'+$newline123+
+        '$gui = $null; $installerWatch = [Diagnostics.Stopwatch]::StartNew()'+$newline123+
+        '$overlayInterval = $null; $started = [DateTime]::UtcNow'+$newline123+
+        '$treeCleanupFailure = $null; $otherCleanupFailure = $null'+$newline123+
+        'try { throw $script:bodyTyped123 } '+$catchText123+' '+$finallyText123
+    )
+    $all123=$true
+    foreach($scenario123 in @('later-typed-and-ordinary','later-ordinary-only')){
+        $script:overlay123.scenario=$scenario123
+        foreach($key123 in @('legacyRead','coreRead','runtimeStop','legacyWrite','coreWrite','installerStop','guiStop','closed')){$script:overlay123.$key123=0}
+        $script:nativeProcessTreeClosureUnconfirmed=$false;$script:nativeProcessTreeClosureFailure=$null
+        $script:installerNative123.Completed=$false;$script:installerNative123.Closed=$false;$script:guiNative123.Closed=$false
+        $script:bodyTyped123=New-CvrNativeProcessException -Role 'installer-2.5.10' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $true -ElapsedMilliseconds 17
+        $script:laterTyped123=New-CvrNativeProcessException -Role 'installer-2.5.10' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false -ElapsedMilliseconds 19
+        $caught123=$null
+        try{Invoke-CvrStateTransaction -Phase 'synthetic overlay' -HelperVersion '2.5.10' -InstallDirectory (Join-Path $env:RUNNER_TEMP 'synthetic') -PreserveCorePair -Action {& $script:overlayAction123}}catch{$caught123=$_.Exception}
+        $firstPreserved123=[object]::ReferenceEquals($caught123,$script:bodyTyped123)
+        $bothClosed123=($script:overlay123.installerStop -eq 1 -and $script:overlay123.guiStop -eq 1 -and $script:overlay123.closed -eq 2)
+        $noWrites123=($script:overlay123.runtimeStop -eq 0 -and $script:overlay123.legacyWrite -eq 0 -and $script:overlay123.coreWrite -eq 0)
+        $casePass123=($firstPreserved123 -and $caught123 -is [Stcvrc.CvrNativeProcessException] -and -not [bool]$caught123.TreeStopped -and $script:nativeProcessTreeClosureUnconfirmed -and [object]::ReferenceEquals($script:nativeProcessTreeClosureFailure,$script:bodyTyped123) -and $bothClosed123 -and $noWrites123 -and $script:overlay123.legacyRead -eq 1 -and $script:overlay123.coreRead -eq 1)
+        Write-Host ("STCVRC_CASE issue=123 scenario=$scenario123 originalTypedPreserved=$firstPreserved123 bothHandlesAttempted=$bothClosed123 noDependentWrites=$noWrites123 result=$(if($casePass123){'PASS'}else{'RED'})")
+        if(-not $casePass123){$all123=$false}
+    }
+}catch{$all123=$false;Write-Host "STCVRC_CASE issue=123 scenario=fixture exceptionType=$($_.Exception.GetType().Name) result=RED"}finally{
+    foreach($name123 in $functionNames123){if($priorFunctions123[$name123]){Set-Item -Path ("Function:"+[char]92+$name123) -Value $priorFunctions123[$name123].ScriptBlock}else{Microsoft.PowerShell.Management\Remove-Item -Path ("Function:"+[char]92+$name123) -ErrorAction SilentlyContinue}}
+    foreach($name123 in $priorVars123.Keys){if($priorVars123[$name123]){Set-Variable -Scope Script -Name $name123 -Value $priorVars123[$name123].Value -Force}else{Remove-Variable -Scope Script -Name $name123 -ErrorAction SilentlyContinue}}
+}
+if(-not $all123){throw 'Expected behavior RED: overlay finalizer must preserve the first typed closure failure and suppress rollback writes.'}
 
 Write-Host 'Native CDP deadlines, process cleanup state, and sanitized phase diagnostics passed.'

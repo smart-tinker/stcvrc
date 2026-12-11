@@ -572,6 +572,8 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
             "Stop-CvrNativeJobProcess -NativeProcess $installerNative",
             "if (-not $cleanup.TreeStopped)",
             "if ($treeCleanupFailure) {",
+            "if ($script:nativeProcessTreeClosureUnconfirmed) {",
+            "throw $script:nativeProcessTreeClosureFailure",
             "if ($otherCleanupFailure) { throw $otherCleanupFailure }",
         ):
             with self.subTest(assertion=assertion):
@@ -588,6 +590,10 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         )
         self.assertLess(
             overlay.index("if ($treeCleanupFailure) {"),
+            overlay.index("if ($script:nativeProcessTreeClosureUnconfirmed) {"),
+        )
+        self.assertLess(
+            overlay.index("if ($script:nativeProcessTreeClosureUnconfirmed) {"),
             overlay.index("if ($otherCleanupFailure) { throw $otherCleanupFailure }"),
         )
         polling = overlay.split(
@@ -1049,6 +1055,11 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
             overlay.index("$script:nativeProcessTreeClosureUnconfirmed = $true"),
             overlay.index("throw $_.Exception"),
         )
+        overlay_finalizer = overlay.split("if ($treeCleanupFailure) {", 1)[1]
+        self.assertIn("if ($script:nativeProcessTreeClosureUnconfirmed)", overlay_finalizer)
+        latched_throw = overlay_finalizer.index("throw $script:nativeProcessTreeClosureFailure")
+        generic_throw = overlay_finalizer.index("if ($otherCleanupFailure) { throw $otherCleanupFailure }")
+        self.assertLess(latched_throw, generic_throw)
         restore = runner.split("function Restore-CvrIdleTransaction", 1)[1].split(
             "function Invoke-NativePhase", 1
         )[0]
