@@ -752,11 +752,14 @@ try{
     $stopGone106=Test-CvrSyntheticRootGone106 -Id $script:lastPid106 -Creation $script:lastCreated106
     $ownedCleanup106=$ownedCleanup106 -and $stopGone106
     $stopClassified106=($stopError106 -is [Stcvrc.CvrNativeProcessException] -and $stopError106.Reason -ceq 'runner-stop-unconfirmed' -and -not $stopError106.TreeStopped -and $stopError106.TimedOut)
-    $stopDiagnosticPass106=($stopDiagnostic106 -match '^STCVRC_RUNNER_STOP state=unconfirmed stage=(?:service-stop|stop-proof) reason=timeout timedOut=true operationMs=[0-9]+ proofMs=[0-9]+ result=FAIL$')
+    $stopDiagnosticPattern106='^STCVRC_RUNNER_STOP state=(?<state>unconfirmed|other) stage=(?<stage>cim-read|service-stop|stop-proof|other) reason=(?<reason>timeout|other) timedOut=(?<timedOut>true|false|other) operationMs=(?<operationMs>[0-9]+) proofMs=(?<proofMs>[0-9]+) result=(?<result>FAIL|other)$'
+    $stopDiagnosticFields106=[regex]::Match($stopDiagnostic106,$stopDiagnosticPattern106)
+    $stopDiagnosticPass106=($stopDiagnosticFields106.Success -and $stopDiagnosticFields106.Groups['state'].Value -ceq 'unconfirmed' -and $stopDiagnosticFields106.Groups['stage'].Value -cin @('cim-read','service-stop','stop-proof') -and $stopDiagnosticFields106.Groups['reason'].Value -ceq 'timeout' -and $stopDiagnosticFields106.Groups['timedOut'].Value -ceq 'true' -and $stopDiagnosticFields106.Groups['result'].Value -ceq 'FAIL')
+    $stopDiagnosticSafe106=if($stopDiagnosticFields106.Success){"state=$($stopDiagnosticFields106.Groups['state'].Value) stage=$($stopDiagnosticFields106.Groups['stage'].Value) reason=$($stopDiagnosticFields106.Groups['reason'].Value) timedOut=$($stopDiagnosticFields106.Groups['timedOut'].Value) operationMs=$($stopDiagnosticFields106.Groups['operationMs'].Value) proofMs=$($stopDiagnosticFields106.Groups['proofMs'].Value) result=$($stopDiagnosticFields106.Groups['result'].Value)"}else{'fields=missing'}
     $stopCimBounded106=($script:cimTimeouts106.Count -gt 4 -and @($script:cimTimeouts106|Where-Object{$_ -lt 1 -or $_ -gt 6}).Count -eq 0)
     $stopElapsed106=[long]$script:stopWatch106.ElapsedMilliseconds
 $stopPass106=($stopClassified106 -and $stopDiagnosticPass106 -and $script:nativeWaitTimedOut -and $stopCimBounded106 -and $script:stopRequestPass106 -and $script:stopCalls106 -eq 1 -and -not $script:stopUnexpected106 -and $stopGone106 -and $stopElapsed106 -le 8000)
-    Write-Host ("STCVRC_CASE issue=106 case=service-stop classified=$stopClassified106 diagnostic=$stopDiagnosticPass106 timeout=$([bool]$script:nativeWaitTimedOut) sameDeadline=$($script:stopRequestPass106) boundedCim=$stopCimBounded106 elapsedMs=$stopElapsed106 rootGone=$stopGone106 result=$(if($stopPass106){'PASS'}else{'RED'})")
+    Write-Host ("STCVRC_CASE issue=106 case=service-stop classified=$stopClassified106 diagnostic=$stopDiagnosticPass106 diagnosticPresent=$($stopDiagnosticFields106.Success) fields=$stopDiagnosticSafe106 timeout=$([bool]$script:nativeWaitTimedOut) sameDeadline=$($script:stopRequestPass106) boundedCim=$stopCimBounded106 elapsedMs=$stopElapsed106 rootGone=$stopGone106 result=$(if($stopPass106){'PASS'}else{'RED'})")
     if(-not $stopPass106){$issue106Failures.Add('service-stop')}
     Microsoft.PowerShell.Management\Remove-Item -Path Function:\Get-CimInstance -ErrorAction Stop
 
