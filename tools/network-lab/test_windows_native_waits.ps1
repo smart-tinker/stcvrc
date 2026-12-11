@@ -821,6 +821,34 @@ $probeJob117 = $null
 $probeWatch117 = [Diagnostics.Stopwatch]::StartNew()
 $powerShell117 = [IO.Path]::GetFullPath((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'))
 $powerShellSha117 = (Get-FileHash -LiteralPath $powerShell117 -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+$cimCmdlet117=Get-Command -Name Get-CimInstance -CommandType Cmdlet -ErrorAction Stop
+$cimQualifiedName117=[string]$cimCmdlet117.ModuleName+'\Get-CimInstance'
+function Get-CvrNativeWaitProbeState117 {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][object]$NativeProcess,[Parameter(Mandatory)][string]$CimCommandName,[Parameter(Mandatory)][int]$ProcessId,[Parameter(Mandatory)][long]$StartFileTimeUtc,[Parameter(Mandatory)][string]$ExpectedPath)
+    $active=[uint64][uint32]::MaxValue;$rootExited=$true;$jobQueryValid=$false;$jobPidMatches=$false;$jobStartMatches=$false
+    try {
+        $job=Get-CvrNativeJobProcessSnapshot -NativeProcess $NativeProcess
+        $active=[uint64]$job.ActiveProcesses;$rootExited=[bool]$job.RootExited
+        $jobQueryValid=([string]$job.FailureReason -ceq 'none' -and $active -gt 0 -and $active -lt [uint64][uint32]::MaxValue)
+        $jobPidMatches=([int]$NativeProcess.Job.RootProcessId -eq $ProcessId)
+        $jobStartMatches=([long]$NativeProcess.Job.StartedUtc.ToFileTimeUtc() -eq $StartFileTimeUtc)
+    } catch { }
+    $cimQueryValid=$false;$processIdMatches=$false;$pathMatches=$false;$creationMatches=$false
+    try {
+        $rows=@(& $CimCommandName -ClassName 'Win32_Process' -Filter ('ProcessId='+[string]$ProcessId) -OperationTimeoutSec 5 -ErrorAction Stop)
+        if($rows.Count -eq 1){
+            $cimQueryValid=$true
+            $processIdMatches=([int]$rows[0].ProcessId -eq $ProcessId -and [string]$rows[0].Name -ieq 'powershell.exe')
+            $pathMatches=[StringComparer]::OrdinalIgnoreCase.Equals([IO.Path]::GetFullPath([string]$rows[0].ExecutablePath),[IO.Path]::GetFullPath($ExpectedPath))
+            if($rows[0].CreationDate -is [DateTime]){
+                $created=ConvertTo-CvrNativeProcessCreationFileTimeUtc -CreationDate $rows[0].CreationDate
+                $creationMatches=([Math]::Abs([long]$created-$StartFileTimeUtc) -le 10)
+            }
+        }
+    } catch { }
+    return [PSCustomObject]@{JobQueryValid=$jobQueryValid;ActiveProcesses=$active;RootExited=$rootExited;JobPidMatches=$jobPidMatches;JobStartMatches=$jobStartMatches;CimQueryValid=$cimQueryValid;ProcessIdMatches=$processIdMatches;PathMatches=$pathMatches;CreationMatches=$creationMatches}
+}
 try {
     $probeJob117 = Start-CvrNativeJobProcess -Role 'fixture-helper' -FilePath $powerShell117 -ExpectedSha256 $powerShellSha117 -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60') -WorkingDirectory (Split-Path -Parent $powerShell117) -DeadlineWatch $probeWatch117 -DeadlineMilliseconds 60000 -CleanupTimeoutMilliseconds 10000
     $probePid117 = [int]$probeJob117.Job.RootProcessId
@@ -929,21 +957,39 @@ try{
         $line117=if($line117.Count){[string]$line117[0]}else{''}
         return [PSCustomObject]@{Exception=$exception117;Diagnostic=$line117;NativeWaitTimedOut=[bool]$script:nativeWaitTimedOut}
     }
+    $probeBaseline117=Get-CvrNativeWaitProbeState117 -NativeProcess $probeJob117 -CimCommandName $cimQualifiedName117 -ProcessId $probePid117 -StartFileTimeUtc $probeCreationTicks117 -ExpectedPath $powerShell117
+    $probeBaselinePass117=($probeBaseline117.JobQueryValid -and -not $probeBaseline117.RootExited -and
+        $probeBaseline117.JobPidMatches -and $probeBaseline117.JobStartMatches -and $probeBaseline117.CimQueryValid -and
+        $probeBaseline117.ProcessIdMatches -and $probeBaseline117.PathMatches -and $probeBaseline117.CreationMatches -and
+        $script:runnerStopNativeCalls117 -eq 0)
+    Write-Host ("STCVRC_CASE issue=117 case=probe-baseline queryValid=$($probeBaseline117.JobQueryValid) activeProcesses=$($probeBaseline117.ActiveProcesses) rootExited=$($probeBaseline117.RootExited) jobPidMatch=$($probeBaseline117.JobPidMatches) jobStartMatch=$($probeBaseline117.JobStartMatches) cimQueryValid=$($probeBaseline117.CimQueryValid) processPidMatch=$($probeBaseline117.ProcessIdMatches) pathMatch=$($probeBaseline117.PathMatches) creationMatch=$($probeBaseline117.CreationMatches) nativeCalls=$script:runnerStopNativeCalls117 result=$(if($probeBaselinePass117){'PASS'}else{'RED'})")
+    if(-not $probeBaselinePass117){throw 'Expected behavior RED: live synthetic process baseline must have valid Job and PID/path/creation identity.'}
+    $diagnosticFieldsPattern117='^STCVRC_RUNNER_STOP state=(?<state>unconfirmed) stage=(?<stage>cim-read|service-identity|process-identity|creation-time|termination-proof) reason=(?<reason>cim-read-failed|service-identity-refused|process-identity-refused|creation-time-invalid|termination-unconfirmed) timedOut=(?<timedOut>true|false) operationMs=(?<operationMs>[0-9]+) proofMs=(?<proofMs>[0-9]+) result=(?<result>FAIL)$'
     foreach($case117 in $runnerStopCases117){
         $result117=Invoke-CvrRunnerStopDiagnostic117 -Scenario $case117.Scenario
         $pattern117='^STCVRC_RUNNER_STOP state=unconfirmed stage='+[regex]::Escape($case117.Stage)+' reason='+[regex]::Escape($case117.Reason)+' timedOut='+$case117.TimedOut.ToString().ToLowerInvariant()+' operationMs=[0-9]+ proofMs=[0-9]+ result=FAIL$'
         $typed117=($result117.Exception -is [Stcvrc.CvrNativeProcessException] -and $result117.Exception.Reason -ceq 'runner-stop-unconfirmed' -and -not [bool]$result117.Exception.TreeStopped -and [bool]$result117.Exception.TimedOut -eq [bool]$case117.TimedOut)
         $timeoutFlag117=([bool]$script:nativeWaitTimedOut -eq [bool]$case117.TimedOut)
         $diagnostic117=($result117.Diagnostic -match $pattern117)
-        $live117=Get-CvrNativeJobProcessSnapshot -NativeProcess $probeJob117
-        $noMutation117=([uint64]$live117.ActiveProcesses -eq 1 -and -not [bool]$live117.RootExited -and $script:runnerStopNativeCalls117 -eq 0)
-        $casePass117=($typed117 -and $timeoutFlag117 -and $diagnostic117 -and $noMutation117)
-        Write-Host ("STCVRC_CASE issue=117 case=runner-stop-diagnostic scenario=$($case117.Scenario) stage=$($case117.Stage) reason=$($case117.Reason) timeout=$timeoutFlag117 typed=$typed117 noMutation=$noMutation117 result=$(if($casePass117){'PASS'}else{'RED'})")
+        $diagFields117=[regex]::Match([string]$result117.Diagnostic,$diagnosticFieldsPattern117)
+        $diagStage117=if($diagFields117.Success){$diagFields117.Groups['stage'].Value}else{'missing'}
+        $diagReason117=if($diagFields117.Success){$diagFields117.Groups['reason'].Value}else{'missing'}
+        $diagTimedOut117=if($diagFields117.Success){$diagFields117.Groups['timedOut'].Value}else{'missing'}
+        $diagOperationMs117=if($diagFields117.Success){$diagFields117.Groups['operationMs'].Value}else{'missing'}
+        $diagProofMs117=if($diagFields117.Success){$diagFields117.Groups['proofMs'].Value}else{'missing'}
+        $live117=Get-CvrNativeWaitProbeState117 -NativeProcess $probeJob117 -CimCommandName $cimQualifiedName117 -ProcessId $probePid117 -StartFileTimeUtc $probeCreationTicks117 -ExpectedPath $powerShell117
+        $activeStable117=([uint64]$live117.ActiveProcesses -eq [uint64]$probeBaseline117.ActiveProcesses)
+        $noMutation117=($live117.JobQueryValid -and -not [bool]$live117.RootExited -and $activeStable117 -and
+            $live117.JobPidMatches -and $live117.JobStartMatches -and $live117.CimQueryValid -and
+            $live117.ProcessIdMatches -and $live117.PathMatches -and $live117.CreationMatches -and
+            $script:runnerStopNativeCalls117 -eq 0)
+        $casePass117=($typed117 -and $timeoutFlag117 -and $diagnostic117 -and $diagFields117.Success -and $noMutation117)
+        Write-Host ("STCVRC_CASE issue=117 case=runner-stop-diagnostic scenario=$($case117.Scenario) timeout=$timeoutFlag117 typed=$typed117 diagnostic=$diagnostic117 diagStage=$diagStage117 diagReason=$diagReason117 diagTimedOut=$diagTimedOut117 diagOperationMs=$diagOperationMs117 diagProofMs=$diagProofMs117 queryValid=$($live117.JobQueryValid) baselineActive=$($probeBaseline117.ActiveProcesses) activeAfter=$($live117.ActiveProcesses) activeStable=$activeStable117 rootExited=$($live117.RootExited) jobPidMatch=$($live117.JobPidMatches) jobStartMatch=$($live117.JobStartMatches) cimQueryValid=$($live117.CimQueryValid) processPidMatch=$($live117.ProcessIdMatches) pathMatch=$($live117.PathMatches) creationMatch=$($live117.CreationMatches) nativeCalls=$script:runnerStopNativeCalls117 noMutation=$noMutation117 result=$(if($casePass117){'PASS'}else{'RED'})")
         if(-not $casePass117){$runnerStopDiagnosticsFailures117.Add($case117.Scenario)}
     }
     $runnerStopDiagnosticsPass117=($runnerStopDiagnosticsFailures117.Count -eq 0 -and $script:runnerStopNativeCalls117 -eq 0)
 }finally{
-    Microsoft.PowerShell.Management\Remove-Item -Path Function:\Get-CimInstance,Function:\Invoke-CvrNativeJobProcess,Function:\Invoke-CvrRunnerStopDiagnostic117,Function:\Get-CvrRunnerStopSnapshot,Function:\New-CvrRunnerStopUnconfirmed,Function:\Stop-CvrRunnerRuntime -ErrorAction SilentlyContinue
+    Microsoft.PowerShell.Management\Remove-Item -Path Function:\Get-CimInstance,Function:\Get-CvrNativeWaitProbeState117,Function:\Invoke-CvrNativeJobProcess,Function:\Invoke-CvrRunnerStopDiagnostic117,Function:\Get-CvrRunnerStopSnapshot,Function:\New-CvrRunnerStopUnconfirmed,Function:\Stop-CvrRunnerRuntime -ErrorAction SilentlyContinue
     foreach($name117 in $installNames117){
         if($priorFunctions117[$name117]){Set-Item -Path ("Function:\"+$name117) -Value $priorFunctions117[$name117].ScriptBlock}
     }
