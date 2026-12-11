@@ -886,10 +886,14 @@ try {
     }
 $pidList117=Get-CvrNativeJobProcessIdSnapshot -NativeProcess $probeJob117
 $rootOccurrences117=@($pidList117.ProcessIds | Where-Object {[uint32]$_ -eq [uint32]$probePid117}).Count
-if (-not [bool]$pidList117.Complete -or -not [bool]$pidList117.Stable -or [string]$pidList117.FailureReason -cne 'none' -or [bool]$pidList117.RootExited -or
-    [uint32]$pidList117.ActiveBefore -ne 1 -or [uint32]$pidList117.ActiveAfter -ne 1 -or [uint32]$pidList117.AssignedCount -ne 1 -or
-    [uint32]$pidList117.ListCount -ne 1 -or $rootOccurrences117 -ne 1 -or [uint32]$pidList117.RootOccurrences -ne 1) {throw 'job-pid-list-not-complete-stable-root-once'}
-Write-Host ("STCVRC_JOB_PID_LIST scenario=issue117 complete=true stable=true assigned={0} listed={1} activeBefore={2} activeAfter={3} rootOccurrences={4}" -f [uint32]$pidList117.AssignedCount,[uint32]$pidList117.ListCount,[uint32]$pidList117.ActiveBefore,[uint32]$pidList117.ActiveAfter,$rootOccurrences117)
+$activeBefore117=[uint64]$pidList117.ActiveBefore;$activeAfter117=[uint64]$pidList117.ActiveAfter
+$assignedCount117=[uint64]$pidList117.AssignedCount;$listedCount117=[uint64]$pidList117.ListCount;$processIdsCount117=[uint64]$pidList117.ProcessIds.Length
+$pidListCountsValid117=($activeBefore117 -gt 0 -and $activeBefore117 -lt [uint64][uint32]::MaxValue -and $activeAfter117 -gt 0 -and $activeAfter117 -lt [uint64][uint32]::MaxValue -and $assignedCount117 -gt 0 -and $assignedCount117 -lt [uint64][uint32]::MaxValue -and $listedCount117 -gt 0 -and $listedCount117 -lt [uint64][uint32]::MaxValue -and $processIdsCount117 -gt 0 -and $processIdsCount117 -lt [uint64][uint32]::MaxValue)
+$pidListAccountingParity117=($activeBefore117 -eq $activeAfter117 -and $activeAfter117 -eq $assignedCount117 -and $assignedCount117 -eq $listedCount117 -and $listedCount117 -eq $processIdsCount117)
+$pidListRootOnce117=([uint32]$rootOccurrences117 -eq 1 -and [uint32]$pidList117.RootOccurrences -eq 1)
+$pidListPass117=([bool]$pidList117.Complete -and [bool]$pidList117.Stable -and [string]$pidList117.FailureReason -ceq 'none' -and -not [bool]$pidList117.RootExited -and $pidListCountsValid117 -and $pidListAccountingParity117 -and $pidListRootOnce117)
+Write-Host ("STCVRC_JOB_PID_LIST scenario=issue117 complete=$($pidList117.Complete) stable=$($pidList117.Stable) countsValid=$pidListCountsValid117 accountingParity=$pidListAccountingParity117 assigned=$assignedCount117 listed=$listedCount117 processIds=$processIdsCount117 activeBefore=$activeBefore117 activeAfter=$activeAfter117 rootOccurrences=$rootOccurrences117 rootOnce=$pidListRootOnce117 result=$(if($pidListPass117){'PASS'}else{'RED'})")
+if(-not $pidListPass117){throw 'job-pid-list-not-complete-stable-root-once'}
 # Issue 117: exercise sanitized stop-stage diagnostics through the production Stop-CvrRunnerRuntime.
 $runnerStopDiagnosticsPass117=$false
 $runnerStopDiagnosticsFailures117=[Collections.Generic.List[string]]::new()

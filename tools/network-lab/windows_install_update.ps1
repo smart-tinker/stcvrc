@@ -442,6 +442,11 @@ function Invoke-CvrOverlayReinstallAction {
         Write-Host 'CVR 2.5.10 overlay completed while the pinned GUI process was running; app exited during overlay and both owned process trees were closed.'
     } catch {
         $overlayFailureRecord = $_
+        if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $overlayFailureRecord) {
+            $script:nativeProcessTreeClosureUnconfirmed = $true
+            if (-not $script:nativeProcessTreeClosureFailure) { $script:nativeProcessTreeClosureFailure = $_.Exception }
+            throw $_.Exception
+        }
         try {
             $safeOverlayStage=if([string]$overlayDiagnosticStage -in @('snapshot','gui-refresh','exit-time-compare','installer-complete')){[string]$overlayDiagnosticStage}else{'unknown'}
             $safeOverlayType='unknown';try{$candidateOverlayType=[string]$overlayFailureRecord.Exception.GetType().Name;if($candidateOverlayType -match '^[A-Za-z][A-Za-z0-9]{0,63}$'){$safeOverlayType=$candidateOverlayType}}catch{}
@@ -449,11 +454,6 @@ function Invoke-CvrOverlayReinstallAction {
             try{$overlayInfo=$overlayFailureRecord.InvocationInfo;$candidateOverlayLine=[int]$overlayInfo.ScriptLineNumber;if($candidateOverlayLine -ge 1 -and $candidateOverlayLine -le 10000){$safeOverlayLine=$candidateOverlayLine};if([IO.Path]::GetFileName([string]$overlayInfo.ScriptName) -ceq 'windows_install_update.ps1'){$safeOverlayScript='windows_install_update.ps1'}}catch{}
             Write-Host ("STCVRC_DIAG overlay-first-failure stage={0} type={1} line={2} script={3}" -f $safeOverlayStage,$safeOverlayType,$safeOverlayLine,$safeOverlayScript)
         } catch {}
-        if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $overlayFailureRecord) {
-            $script:nativeProcessTreeClosureUnconfirmed = $true
-            if (-not $script:nativeProcessTreeClosureFailure) { $script:nativeProcessTreeClosureFailure = $_.Exception }
-            throw $overlayFailureRecord.Exception
-        }
         throw
     } finally {
         try {
