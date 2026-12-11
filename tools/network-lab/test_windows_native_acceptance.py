@@ -6,6 +6,7 @@ wired into that native job.
 """
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -971,6 +972,12 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         source = NATIVE_SMOKE.read_text(encoding="utf-8")
         waits = (NATIVE_SMOKE.parent / "windows_native_waits.ps1").read_text(encoding="utf-8")
         runner = INSTALLER_SMOKE.read_text(encoding="utf-8")
+        server_code_match = re.search(
+            r"(?ms)^\$serverCode[ \t]*=[ \t]*@'\r?\n(.*?)^'@\r?$",
+            source,
+        )
+        self.assertIsNotNone(server_code_match)
+        server_code = server_code_match.group(1)
         server_identity = source.split("function Assert-CvrNativeServerJobIdentity", 1)[1].split(
             "foreach ($path in @($script:serverStdoutPath", 1
         )[0]
@@ -991,7 +998,12 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         self.assertNotIn("Start-Process -FilePath $guiPath", source)
         self.assertNotIn("Start-Process -FilePath $python", source)
         for assertion in (
-            "serverPid=os.getpid()",
+            'receipt={"schemaVersion":1,"serverPid":os.getpid()}',
+            'json.dump(receipt,output,separators=(",",":"))',
+        ):
+            with self.subTest(assertion=assertion):
+                self.assertIn(assertion, server_code)
+        for assertion in (
             "$Receipt.serverPid -ne $rootPid",
             "Get-CimInstance -ClassName Win32_Process -Filter \"ProcessId=$rootPid\"",
             "$rows[0].CreationDate -isnot [DateTime]",
@@ -1043,12 +1055,16 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         close_latch = restore.index("if ($script:nativeProcessTreeClosureUnconfirmed)")
         first_runtime_write = restore.index("Stop-CvrRunnerRuntime")
         self.assertLess(close_latch, first_runtime_write)
-        cleanup = runner.split("if ($script:nativeProcessTreeClosureUnconfirmed) {", 1)[1].split(
+        cleanup = runner.rsplit("if ($script:nativeProcessTreeClosureUnconfirmed) {", 1)[1].split(
             "if ($transactionFailure)", 1
         )[0]
-        self.assertIn("STCVRC_NATIVE_TRANSACTION_CLEANUP outcome=suppressed", cleanup)
-        self.assertIn("elseif ($script:legacyStateFixture)", cleanup)
-        self.assertIn("Remove-CvrSyntheticLegacyPreimage -Fixture", cleanup)
+        suppressed, separator, legacy_cleanup = cleanup.partition(
+            "} elseif ($script:legacyStateFixture) {"
+        )
+        self.assertTrue(separator)
+        self.assertIn("STCVRC_NATIVE_TRANSACTION_CLEANUP outcome=suppressed", suppressed)
+        self.assertNotIn("Remove-CvrSyntheticLegacyPreimage -Fixture", suppressed)
+        self.assertIn("Remove-CvrSyntheticLegacyPreimage -Fixture", legacy_cleanup)
         final = source[source.rindex("} finally {"):]
         self.assertIn("Invoke-CvrNativeTargetCleanup", final)
         self.assertIn("if ($script:nativeProcessTreeClosureFailure -is [Stcvrc.CvrNativeProcessException]", source)

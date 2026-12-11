@@ -1925,9 +1925,11 @@ Microsoft.PowerShell.Management\Remove-Item -Path Function:\Get-CvrLegacyState,F
 
 # The actual acceptance helper catch must preserve the typed stop-unconfirmed signal and its finally gate must short-circuit.
 $acceptanceScript106=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'windows_native_acceptance.ps1'),[Text.UTF8Encoding]::new($false,$true))
+$cleanupCallIndex106=$acceptanceScript106.LastIndexOf('Invoke-CvrNativeTargetCleanup')
+$cleanupCallLine106=if($cleanupCallIndex106 -ge 0){($acceptanceScript106.Substring($cleanupCallIndex106).Split([char]10)[0]).Trim()}else{''}
 $acceptanceSourceContract106=($acceptanceScript106.Contains('if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) { throw $_.Exception }') -and
     $acceptanceScript106.Contains('if ($script:nativeProcessTreeClosureUnconfirmed) {') -and
-    $acceptanceScript106.Contains('Invoke-CvrNativeTargetCleanup -Gui $gui'))
+    $cleanupCallLine106 -ceq 'Invoke-CvrNativeTargetCleanup')
 $cleanupNode106=$closureFailureNode106=$acceptanceAst106=$null
 $acceptanceTokens106=$null;$acceptanceErrors106=$null
 $acceptanceAst106=[System.Management.Automation.Language.Parser]::ParseInput($acceptanceScript106,[ref]$acceptanceTokens106,[ref]$acceptanceErrors106)
@@ -1977,11 +1979,11 @@ function Remove-NetRoute {
 }
 $cleanupLatchPass106=$false
 try {
-    Invoke-CvrNativeTargetCleanup -Gui $null
+    Invoke-CvrNativeTargetCleanup
     $existingUnknownGuard106=($script:targetCleanupStop106 -eq 0 -and $script:targetCleanupWrites106 -eq 0)
     $script:nativeProcessTreeClosureUnconfirmed=$false
     $script:nativeProcessTreeClosureFailure=$null
-    Invoke-CvrNativeTargetCleanup -Gui $null
+    Invoke-CvrNativeTargetCleanup
     $typedUnknownStop106=($script:nativeProcessTreeClosureFailure -is [Stcvrc.CvrNativeProcessException] -and -not [bool]$script:nativeProcessTreeClosureFailure.TreeStopped)
     $newUnknownGuard106=($script:targetCleanupStop106 -eq 1 -and $script:nativeProcessTreeClosureUnconfirmed -and $typedUnknownStop106 -and $script:targetCleanupWrites106 -eq 0)
     $cleanupLatchPass106=($acceptanceSourceContract106 -and $existingUnknownGuard106 -and $newUnknownGuard106 -and $script:targetCleanupFailures106 -eq 2)
