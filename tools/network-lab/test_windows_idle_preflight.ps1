@@ -189,6 +189,153 @@ function Assert-CaptureOperatorNoOutput([object]$Before, [object]$After, [string
     ) ('Capture operator ' + $Reason + ' refusal created protected output.')
 }
 
+function Get-CaptureOperatorPublicAudit {
+    param(
+        [AllowEmptyString()][string]$StdOut,
+        [AllowEmptyString()][string]$StdErr,
+        [string]$ExpectedStatus,
+        [string[]]$ProtectedValues = @()
+    )
+
+    $singleJsonRecord = $false
+    $schemaMatch = $false
+    $protectedValueFound = $false
+    $pidFieldPresent = $false
+    $document = $null
+    $records = @($StdOut -split '\r?\n' | Where-Object { -not [string]::IsNullOrEmpty($_) })
+    if ($records.Count -eq 1) {
+        $jsonLine = $records[0].Trim()
+        if ($jsonLine.StartsWith('{') -and $jsonLine.EndsWith('}')) {
+            try {
+                $document = ConvertFrom-Json -InputObject $jsonLine -ErrorAction Stop
+                $singleJsonRecord = $true
+            } catch {
+                $document = $null
+            }
+        }
+    }
+
+    if ($document -is [PSCustomObject]) {
+        $actualNames = @($document.PSObject.Properties | ForEach-Object { [string]$_.Name })
+        foreach ($name in $actualNames) {
+            if ($name -match '(?i)(pid|processid)') { $pidFieldPresent = $true }
+        }
+
+        $expectedNames = @('status','reason','result','exitCode')
+        if ($ExpectedStatus -ceq 'COMPLETE') {
+            $expectedNames += @('timedOut','childStopped','receiptId','planSha256','sourceManifestSha256')
+            if ($actualNames -ccontains 'childExitCode') { $expectedNames += 'childExitCode' }
+        }
+
+        $schemaMatch = $actualNames.Count -eq $expectedNames.Count
+        foreach ($name in $expectedNames) {
+            if ($actualNames -cnotcontains $name) { $schemaMatch = $false }
+            $tokenPattern = '"' + [regex]::Escape($name) + '"\s*:'
+            if ([regex]::Matches($jsonLine, $tokenPattern).Count -ne 1) { $schemaMatch = $false }
+        }
+
+        $typed = (
+            $document.status -is [string] -and
+            $document.reason -is [string] -and [string]$document.reason -cmatch '^[a-z][a-z0-9-]{0,63}$' -and
+            $document.result -is [string] -and [string]$document.result -cin @('UNKNOWN','PASS','FAIL','TIMEOUT') -and
+            $document.exitCode -is [int] -and [int]$document.exitCode -in @(0,1,2,124) -and
+            [string]$document.status -ceq $ExpectedStatus
+        )
+        if ($ExpectedStatus -ceq 'COMPLETE') {
+            $typed = $typed -and
+                $document.timedOut -is [bool] -and
+                $document.childStopped -is [bool] -and
+                $document.receiptId -is [string] -and [string]$document.receiptId -cmatch '^[0-9a-f]{32}$' -and
+                $document.planSha256 -is [string] -and [string]$document.planSha256 -cmatch '^[0-9a-f]{64}$' -and
+                $document.sourceManifestSha256 -is [string] -and [string]$document.sourceManifestSha256 -cmatch '^[0-9a-f]{64}$'
+            if ($actualNames -ccontains 'childExitCode') { $typed = $typed -and $document.childExitCode -is [int] }
+        } else {
+            $typed = $typed -and [string]$document.result -ceq 'UNKNOWN' -and [int]$document.exitCode -eq 2
+        }
+        $schemaMatch = $schemaMatch -and $typed
+    }
+
+    foreach ($protected in @($ProtectedValues)) {
+        if ([string]::IsNullOrEmpty([string]$protected)) { continue }
+        $jsonEncoded = ConvertTo-Json -InputObject ([string]$protected) -Compress -ErrorAction Stop
+        $jsonEncodedValue = $jsonEncoded.Substring(1, $jsonEncoded.Length - 2)
+        if ($StdOut.Contains([string]$protected) -or $StdOut.Contains($jsonEncodedValue) -or
+            $StdErr.Contains([string]$protected) -or $StdErr.Contains($jsonEncodedValue)) {
+            $protectedValueFound = $true
+        }
+        if ($document -is [PSCustomObject]) {
+            foreach ($property in $document.PSObject.Properties) {
+                if ($property.Value -is [string] -and $property.Value.Contains([string]$protected)) {
+                    $protectedValueFound = $true
+                }
+            }
+        }
+    }
+
+    return [PSCustomObject]@{
+        singleJsonRecord = [bool]$singleJsonRecord
+        schemaMatch = [bool]$schemaMatch
+        protectedValueFound = [bool]$protectedValueFound
+        pidFieldPresent = [bool]$pidFieldPresent
+    }
+}
+
+function Assert-CaptureOperatorSchemaFixtures {
+    $safeComplete = [ordered]@{
+        status = 'COMPLETE'
+        reason = 'preflight-complete'
+        result = 'PASS'
+        exitCode = 0
+        timedOut = $false
+        childStopped = $true
+        childExitCode = 0
+        receiptId = ('8101' + ('c' * 28))
+        planSha256 = (('a' * 60) + '8102')
+        sourceManifestSha256 = (('b' * 60) + '8101')
+    }
+    $safeJson = ConvertTo-Json -InputObject $safeComplete -Depth 4 -Compress -ErrorAction Stop
+    $safeAudit = Get-CaptureOperatorPublicAudit -StdOut $safeJson -StdErr '' -ExpectedStatus 'COMPLETE'
+    Assert-PreflightTest (
+        $safeAudit.singleJsonRecord -and $safeAudit.schemaMatch -and
+        -not $safeAudit.protectedValueFound -and -not $safeAudit.pidFieldPresent
+    ) 'Safe digest and receipt PID-digit fixture was rejected.'
+
+    $refusal = [ordered]@{ status = 'INCOMPLETE'; reason = 'stage-pin'; result = 'UNKNOWN'; exitCode = 2 }
+    $refusalJson = ConvertTo-Json -InputObject $refusal -Depth 4 -Compress -ErrorAction Stop
+    $refusalAudit = Get-CaptureOperatorPublicAudit -StdOut $refusalJson -StdErr '' -ExpectedStatus 'INCOMPLETE'
+    Assert-PreflightTest ($refusalAudit.singleJsonRecord -and $refusalAudit.schemaMatch) 'Minimal refusal schema fixture was rejected.'
+
+    $pidLeak = [ordered]@{}
+    foreach ($entry in $safeComplete.GetEnumerator()) { $pidLeak[$entry.Key] = $entry.Value }
+    $pidLeak['processId'] = 8101
+    $pidAudit = Get-CaptureOperatorPublicAudit -StdOut (ConvertTo-Json -InputObject $pidLeak -Depth 4 -Compress) -StdErr '' -ExpectedStatus 'COMPLETE'
+    Assert-PreflightTest ($pidAudit.singleJsonRecord -and -not $pidAudit.schemaMatch -and $pidAudit.pidFieldPresent) 'Numeric PID field was not rejected.'
+
+    $badDigest = [ordered]@{}
+    foreach ($entry in $safeComplete.GetEnumerator()) { $badDigest[$entry.Key] = $entry.Value }
+    $badDigest['planSha256'] = '8101'
+    $digestAudit = Get-CaptureOperatorPublicAudit -StdOut (ConvertTo-Json -InputObject $badDigest -Depth 4 -Compress) -StdErr '' -ExpectedStatus 'COMPLETE'
+    Assert-PreflightTest (-not $digestAudit.schemaMatch) 'Invalid digest schema was not rejected.'
+
+    $rawAudit = Get-CaptureOperatorPublicAudit -StdOut ($safeJson + ' raw') -StdErr '' -ExpectedStatus 'COMPLETE'
+    $twoRecordAudit = Get-CaptureOperatorPublicAudit -StdOut ($safeJson + [Environment]::NewLine + $refusalJson) -StdErr '' -ExpectedStatus 'COMPLETE'
+    Assert-PreflightTest (-not $rawAudit.singleJsonRecord -and -not $rawAudit.schemaMatch) 'Raw stdout suffix was not rejected.'
+    Assert-PreflightTest (-not $twoRecordAudit.singleJsonRecord -and -not $twoRecordAudit.schemaMatch) 'Multiple JSON records were not rejected.'
+
+    $protectedPath = 'C:\stcvrc-ci\synthetic\protected-stage'
+    $pathLeak = [ordered]@{}
+    foreach ($entry in $safeComplete.GetEnumerator()) { $pathLeak[$entry.Key] = $entry.Value }
+    $pathLeak['stageRoot'] = $protectedPath
+    $pathJson = ConvertTo-Json -InputObject $pathLeak -Depth 4 -Compress
+    $encodedPath = (ConvertTo-Json -InputObject $protectedPath -Compress).Trim('"')
+    $pathAudit = Get-CaptureOperatorPublicAudit -StdOut $pathJson -StdErr '' -ExpectedStatus 'COMPLETE' -ProtectedValues @($protectedPath)
+    $stderrAudit = Get-CaptureOperatorPublicAudit -StdOut $safeJson -StdErr $protectedPath -ExpectedStatus 'COMPLETE' -ProtectedValues @($protectedPath)
+    Assert-PreflightTest (
+        -not $pathJson.Contains($protectedPath) -and $pathJson.Contains($encodedPath) -and
+        $pathAudit.protectedValueFound -and -not $pathAudit.schemaMatch -and $stderrAudit.protectedValueFound
+    ) 'Escaped path or protected stderr fixture was not rejected.'
+}
+
 function Assert-CaptureOperatorResponse(
     [object]$Invocation,
     [string]$ExpectedStatus,
@@ -213,28 +360,20 @@ function Assert-CaptureOperatorResponse(
     ) ('Capture operator did not return the expected ' + $ExpectedStatus + '/' + $ExpectedReason +
         ' status. Observed status=' + $observedStatus + ' reason=' + $observedReason +
         ' resultExit=' + $reportedExit + ' processExit=' + $processExit + '.')
+    $privacyAudit = Get-CaptureOperatorPublicAudit -StdOut $Invocation.StdOut -StdErr $Invocation.StdErr -ExpectedStatus $ExpectedStatus -ProtectedValues @($StageRoot,$RequestPath,$TargetIdentity,$ServiceImagePath,$OwnerSid)
     Assert-PreflightTest (
-        -not $Invocation.StdOut.Contains($StageRoot) -and
-        -not $Invocation.StdErr.Contains($StageRoot) -and
-        -not $Invocation.StdOut.Contains($RequestPath) -and
-        -not $Invocation.StdErr.Contains($RequestPath) -and
-        -not $Invocation.StdOut.Contains($TargetIdentity) -and
-        -not $Invocation.StdErr.Contains($TargetIdentity) -and
-        -not $Invocation.StdOut.Contains($ServiceImagePath) -and
-        -not $Invocation.StdErr.Contains($ServiceImagePath) -and
-        -not $Invocation.StdOut.Contains($OwnerSid) -and
-        -not $Invocation.StdErr.Contains($OwnerSid) -and
-        -not $Invocation.StdOut.Contains('8101') -and
-        -not $Invocation.StdOut.Contains('8102') -and
-        -not $Invocation.StdOut.Contains('8103') -and
-        -not $Invocation.StdOut.Contains('8111') -and
-        -not $Invocation.StdOut.Contains('8121') -and
+        $privacyAudit.singleJsonRecord -and $privacyAudit.schemaMatch -and
+        -not $privacyAudit.protectedValueFound -and -not $privacyAudit.pidFieldPresent
+    ) ('Capture operator response audit failed. json=' + $privacyAudit.singleJsonRecord +
+        ' schema=' + $privacyAudit.schemaMatch + ' protected=' + $privacyAudit.protectedValueFound +
+        ' pidField=' + $privacyAudit.pidFieldPresent + '.')
+    Assert-PreflightTest (
         -not $Invocation.StdErr.Contains('8101') -and
         -not $Invocation.StdErr.Contains('8102') -and
         -not $Invocation.StdErr.Contains('8103') -and
         -not $Invocation.StdErr.Contains('8111') -and
         -not $Invocation.StdErr.Contains('8121')
-    ) 'Capture operator disclosed protected target data.'
+    ) 'Capture operator disclosed a protected process id to stderr.'
 }
 
 function Assert-PreflightReceipt(
@@ -275,6 +414,8 @@ function Assert-PreflightReceipt(
     Assert-PreflightTest (-not $Invocation.StdOut.Contains($StageRoot) -and -not $Invocation.StdErr.Contains($StageRoot)) 'Preflight output disclosed a local path.'
     Assert-PreflightTest (-not $Invocation.StdOut.Contains('stcvrc-ci-synthetic-preflight') -and -not $Invocation.StdErr.Contains('stcvrc-ci-synthetic-preflight')) 'Preflight output disclosed target identity.'
 }
+
+Assert-CaptureOperatorSchemaFixtures
 
 $fixtureRoot = Join-Path ([IO.Path]::GetTempPath()) ('stcvrc-preflight-' + [Guid]::NewGuid().ToString('N'))
 $packageRoot = Join-Path $fixtureRoot 'stage'
@@ -649,16 +790,13 @@ exit ([int]$operatorExitCode)
         [string]$validOperatorResult.receiptId -match '^[0-9a-f]{32}$' -and
         [string]::IsNullOrEmpty($validOperator.StdErr)
     ) 'The public Capture operator did not complete Capture/Plan/Preflight with distinct PASS evidence.'
+    $validOperatorPrivacyAudit = Get-CaptureOperatorPublicAudit -StdOut $validOperator.StdOut -StdErr $validOperator.StdErr -ExpectedStatus 'COMPLETE' -ProtectedValues @($stageRoot,$seedPath,$targetIdentity,$pinPaths.serviceExe258,$programFilesPath,[string]$seedRequest.Observer.ExpectedOwnerSid)
     Assert-PreflightTest (
-        -not $validOperator.StdOut.Contains($stageRoot) -and
-        -not $validOperator.StdOut.Contains($seedPath) -and
-        -not $validOperator.StdOut.Contains($targetIdentity) -and
-        -not $validOperator.StdOut.Contains($pinPaths.serviceExe258) -and
-        -not $validOperator.StdOut.Contains($programFilesPath) -and
-        -not $validOperator.StdOut.Contains([string]$seedRequest.Observer.ExpectedOwnerSid) -and
-        -not $validOperator.StdOut.Contains('8101') -and
-        -not $validOperator.StdOut.Contains('8102')
-    ) 'The public Capture operator disclosed protected target data.'
+        $validOperatorPrivacyAudit.singleJsonRecord -and $validOperatorPrivacyAudit.schemaMatch -and
+        -not $validOperatorPrivacyAudit.protectedValueFound -and -not $validOperatorPrivacyAudit.pidFieldPresent
+    ) ('The public Capture operator response audit failed. json=' + $validOperatorPrivacyAudit.singleJsonRecord +
+        ' schema=' + $validOperatorPrivacyAudit.schemaMatch + ' protected=' + $validOperatorPrivacyAudit.protectedValueFound +
+        ' pidField=' + $validOperatorPrivacyAudit.pidFieldPresent + '.')
 
     $operatorOutputsAfter = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
     Assert-PreflightTest (

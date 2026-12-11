@@ -24,11 +24,14 @@ function Invoke-CvrIdleTransaction {
 
     $actionResult = $null
     $actionFailure = $null
+    $actionException = $null
     try { $actionResult = & $ActionScript $capturedBaseline }
     catch {
         $actionFailure = $_.Exception.Message
+        $actionException = $_.Exception
         if (-not $actionFailure) { $actionFailure = 'Action callback failed without a message.' }
     }
+    $restoreSuppressed = ($actionException -and (Test-CvrNativeJobStopUnconfirmed -ErrorValue $actionException))
 
     $intentAfterAction = $capturedBaseline.PSObject.Properties['coreShouldBeRunning']
     $observationAfterAction = $capturedBaseline.PSObject.Properties['idleObservation']
@@ -53,10 +56,15 @@ function Invoke-CvrIdleTransaction {
 
     $restoreResult = $null
     $restoreFailure = $null
-    try { $restoreResult = & $RestoreScript $capturedBaseline }
-    catch {
-        $restoreFailure = $_.Exception.Message
-        if (-not $restoreFailure) { $restoreFailure = 'Restore callback failed without a message.' }
+    if ($restoreSuppressed) {
+        $restoreFailure = 'Restore suppressed because native process-tree closure is unconfirmed.'
+        Write-Host 'STCVRC_IDLE_RESTORE outcome=suppressed reason=process-tree-unconfirmed.'
+    } else {
+        try { $restoreResult = & $RestoreScript $capturedBaseline }
+        catch {
+            $restoreFailure = $_.Exception.Message
+            if (-not $restoreFailure) { $restoreFailure = 'Restore callback failed without a message.' }
+        }
     }
 
     if ($null -eq $restoreFailure) {

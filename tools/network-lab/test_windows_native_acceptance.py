@@ -6,6 +6,7 @@ wired into that native job.
 """
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -102,7 +103,9 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         self.assertIn("if ($originalCorePair.programFiles.sha256 -ceq $coreSha)", source)
         self.assertIn("if ($originalCorePair.service.sha256 -cne $coreSha)", source)
         self.assertIn("GetFileName([string]$env:CUSTOM_CORE) -cne 'verge-mihomo.exe'", source)
-        self.assertIn("$stockHelper.path --install-core $env:CUSTOM_CORE --sha256 $coreSha", source)
+        self.assertIn("Invoke-CvrPinnedNativeHelper -Version $HelperVersion -FilePath $helpers[0].FullName -ExpectedSha256 $helperPin.sha256", source)
+        self.assertIn("-ArgumentList @('--install-core',$installedCore,'--sha256',$coreSha)", source)
+        self.assertIn("-OperationTimeoutMilliseconds 60000 -CleanupTimeoutMilliseconds 10000", source)
         native = NATIVE_SMOKE.read_text(encoding="utf-8")
         self.assertIn("$script:expectedProgramFilesCoreSha -cne $coreSha", native)
         self.assertIn("$script:expectedServiceCoreSha -cne $coreSha", native)
@@ -125,7 +128,9 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         for assertion in (
             "CVR_258_SERVICE_INSTALL_HELPER_PATH",
             "CVR_258_SERVICE_INSTALL_HELPER_SHA256",
-            "--install-service --install-core $preimagePath --sha256 $script:expectedServiceCoreSha",
+            "Invoke-CvrPinnedNativeHelper -Version '2.5.8' -FilePath $helperPath -ExpectedSha256 $helperPin",
+            "-ArgumentList @('--install-service','--install-core',$preimagePath,'--sha256',$script:expectedServiceCoreSha)",
+            "-OperationTimeoutMilliseconds 60000 -CleanupTimeoutMilliseconds 10000",
             "GetFileName($preimagePath) -cne 'verge-mihomo.exe'",
             "Set-Acl -LiteralPath $serviceCore -AclObject $preimageAcl",
             "Assert-LiveServiceIdentity",
@@ -143,7 +148,7 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         ):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, recovery_install)
-        helper = recovery_install.index("--install-service --install-core $preimagePath")
+        helper = recovery_install.index("Invoke-CvrPinnedNativeHelper")
         running_identity = recovery_install.index("Assert-LiveServiceIdentity", helper)
         self.assertLess(helper, running_identity)
 
@@ -209,7 +214,7 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         self.assertLess(ready, traffic)
         self.assertLess(
             source.index("Install-CvrRecoveryService -CorePreimagePath $RecoveryServiceCorePreimagePath"),
-            source.index("$gui=Start-Process -FilePath $guiPath"),
+            source.index("Start-CvrNativeJobProcess -Role $guiRole"),
         )
 
     def test_synthetic_rollback_self_check_precedes_the_long_windows_build(self):
@@ -539,64 +544,74 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
             "\nfunction ", 1
         )[0]
         for assertion in (
-            "Start-Process -FilePath $guiPath -PassThru",
+            "Start-CvrNativeJobProcess -Role 'gui-2.5.10'",
+            "-ExpectedSha256 $expectedGuiSha",
+            "-VisibleWindow",
+            "$guiNative.Job.RootProcessId",
+            "Get-CimInstance Win32_Process -Filter \"ProcessId = $($gui.Id)\" -OperationTimeoutSec 5",
             "Get-Process -Id $gui.Id",
             "$installerPaths['2.5.10']",
-            "'/UPDATE'",
-            "Expected the pinned CVR GUI process to exit during overlay",
-            "if ($gui.HasExited -and $installerProcess.HasExited -and",
-            "$gui.ExitTime.ToUniversalTime() -lt $installerProcess.ExitTime.ToUniversalTime()",
+            "Start-CvrNativeJobProcess -Role 'installer-2.5.10'",
+            "-ArgumentList @('/S','/P','/UPDATE','/NS')",
+            "-ExpectedSha256 ([string]$release[0].assets.installer.sha256)",
+            "-DeadlineMilliseconds 120000",
+            "while ($installerWatch.ElapsedMilliseconds -lt 120000)",
+            "Get-CvrNativeJobProcessSnapshot -NativeProcess $installerNative",
+            "if ($nativeSnapshot.TreeStopped) { break }",
+            "$guiNative.Job.RootHasExited -and $nativeSnapshot.RootExited",
+            "$guiNative.Job.RootExitUtc -ne [DateTime]::MinValue",
+            "$installerResult.RootExited",
+            "if ($guiNative.Job.RootHasExited -and $installerResult.RootExited -and",
+            "$installerResult.RootExitUtc -ne [DateTime]::MinValue",
+            "$guiExitTime -ge $installerNative.Job.StartedUtc.ToUniversalTime()",
+            "$guiExitTime -lt $nativeSnapshot.RootExitUtc.ToUniversalTime()",
+            "Complete-CvrNativeJobProcess -NativeProcess $installerNative -OperationTimeoutMilliseconds 120000",
+            "$guiExitTime -lt $installerResult.RootExitUtc.ToUniversalTime()",
+            "Expected the pinned CVR GUI process to exit during overlay.",
+            "Stop-CvrNativeProcessTree -NativeProcess $guiNative -GraceWaitMilliseconds 5000",
+            "if (-not $guiClosure.confirmed)",
+            "if ($guiNative) {",
+            "if (-not $guiNative.Closed) {",
+            "Close-CvrNativeJobProcess -NativeProcess $guiNative",
             "Get-InstalledCvrDirectory -ExpectedVersion '2.5.10'",
+            "Stop-CvrNativeJobProcess -NativeProcess $installerNative",
+            "if (-not $cleanup.TreeStopped)",
+            "if ($treeCleanupFailure) {",
+            "if ($script:nativeProcessTreeClosureUnconfirmed) {",
+            "throw $script:nativeProcessTreeClosureFailure",
+            "if ($otherCleanupFailure) { throw $otherCleanupFailure }",
         ):
             with self.subTest(assertion=assertion):
                 self.assertIn(assertion, overlay)
-        exit_time_fallback = overlay.split(
-            "if ($gui.HasExited -and $installerProcess.HasExited -and", 1
+        self.assertEqual(overlay.count("$guiExitedDuringOverlay = $true"), 2)
+        self.assertNotIn("Start-Process -FilePath $guiPath", overlay)
+        self.assertLess(
+            overlay.index("Stop-CvrNativeProcessTree -NativeProcess $guiNative"),
+            overlay.index("Get-InstalledCvrDirectory -ExpectedVersion '2.5.10'"),
         )
-        self.assertEqual(len(exit_time_fallback), 2)
-        exit_time_fallback = exit_time_fallback[1].split(
-            "if (-not $installerProcess.HasExited)", 1
-        )[0]
-        for assertion in (
-            "$gui.ExitTime.ToUniversalTime() -ge $installerProcess.StartTime.ToUniversalTime()",
-            "$gui.ExitTime.ToUniversalTime() -lt $installerProcess.ExitTime.ToUniversalTime()",
-            "$guiExitedDuringOverlay = $true",
-        ):
-            with self.subTest(fallback_assertion=assertion):
-                self.assertIn(assertion, exit_time_fallback)
-        polling = overlay.split("while ([DateTime]::UtcNow -lt $deadline)", 1)[1].split(
-            "if ($installerProcess.HasExited) { break }", 1
-        )[0]
-        self.assertIn("$gui.HasExited", polling)
-        gui_exit_observation = polling.split("$gui.HasExited", 1)[1]
-        for assertion in (
-            "$guiExitTime = $gui.ExitTime.ToUniversalTime()",
-            "$installerProcess.Refresh()",
-            "$guiExitTime -ge $installerProcess.StartTime.ToUniversalTime() -and",
-            "(-not $installerProcess.HasExited -or",
-            "$guiExitTime -lt $installerProcess.ExitTime.ToUniversalTime())",
-            "$guiExitedDuringOverlay = $true",
-        ):
-            with self.subTest(polling_assertion=assertion):
-                self.assertIn(assertion, gui_exit_observation)
-        if "$guiExitTime =" in gui_exit_observation and "$installerProcess.Refresh()" in gui_exit_observation:
-            self.assertLess(
-                gui_exit_observation.index("$guiExitTime ="),
-                gui_exit_observation.index("$installerProcess.Refresh()"),
-            )
-        if "$installerProcess.Refresh()" in gui_exit_observation and "$guiExitTime -ge $installerProcess.StartTime.ToUniversalTime()" in gui_exit_observation:
-            self.assertLess(
-                gui_exit_observation.index("$installerProcess.Refresh()"),
-                gui_exit_observation.index("$guiExitTime -ge $installerProcess.StartTime.ToUniversalTime()"),
-            )
-        self.assertIn(
-            "if ($guiExitTime -ge $installerProcess.StartTime.ToUniversalTime() -and\n"
-            "                    (-not $installerProcess.HasExited -or\n"
-            "                    $guiExitTime -lt $installerProcess.ExitTime.ToUniversalTime())) {\n"
-            "                    $guiExitedDuringOverlay = $true\n"
-            "                }",
-            gui_exit_observation,
+        self.assertLess(
+            overlay.index("Start-CvrNativeJobProcess -Role 'gui-2.5.10'"),
+            overlay.index("Start-CvrNativeJobProcess -Role 'installer-2.5.10'"),
         )
+        self.assertLess(
+            overlay.index("if ($treeCleanupFailure) {"),
+            overlay.index("if ($script:nativeProcessTreeClosureUnconfirmed) {"),
+        )
+        self.assertLess(
+            overlay.index("if ($script:nativeProcessTreeClosureUnconfirmed) {"),
+            overlay.index("if ($otherCleanupFailure) { throw $otherCleanupFailure }"),
+        )
+        polling = overlay.split(
+            "while ($installerWatch.ElapsedMilliseconds -lt 120000)", 1
+        )[1].split(
+            "Complete-CvrNativeJobProcess -NativeProcess $installerNative", 1
+        )[0]
+        self.assertLess(
+            polling.index("Get-CvrNativeJobProcessSnapshot"),
+            polling.index("$guiNative.Job.RootHasExited -and $nativeSnapshot.RootExited"),
+        )
+        self.assertIn("120000 - [int]$installerWatch.ElapsedMilliseconds", polling)
+        self.assertIn("[Math]::Min(50,$remainingMilliseconds)", polling)
         overlay_call = "Invoke-CvrOverlayReinstall -InstallDirectory $install2510"
         self.assertIn(overlay_call, source)
         update_stage = source.index("Install-CandidateCore -InstallDirectory $install2510")
@@ -700,12 +715,23 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         self.assertNotIn("Get-ChildItem -LiteralPath $serviceUsers -Filter $assetAlias -File -Recurse", scenario)
         self.assertIn("Join-Path $runtimeDirectory $assetAlias", scenario)
 
-        cleanup_start = source.rindex("} finally {\n    if ($script:cdp)")
-        cleanup = source[cleanup_start:]
-        process_stop = cleanup.index("foreach ($name in @('clash-verge'")
+        cleanup = source.split("function Invoke-CvrNativeTargetCleanup", 1)[1].split(
+            "\nfunction ", 1
+        )[0]
+        final_cleanup = source[source.rindex("} finally {"):]
+        self.assertIn("Invoke-CvrNativeTargetCleanup", final_cleanup)
+        server_close = cleanup.index("Stop-CvrNativeProcessTree -NativeProcess $script:serverNativeJob")
+        gui_close = cleanup.index("Stop-CvrNativeProcessTree -NativeProcess $script:guiNativeJob")
+        close_gate = cleanup.index("if (-not $serverClosed -or -not $guiClosed -or $script:nativeProcessTreeClosureUnconfirmed)")
+        self.assertIn("Set-CvrNativeProcessTreeClosureFailure", cleanup)
+        stop_runtime = cleanup.index("Stop-CvrRunnerRuntime")
         staged_key_cleanup = cleanup.index("if ($script:fixtureSshKeyHash -and $script:fixtureSshKeyAlias)")
-        self.assertLess(process_stop, staged_key_cleanup)
+        self.assertLess(server_close, close_gate)
+        self.assertLess(gui_close, close_gate)
+        self.assertLess(close_gate, stop_runtime)
+        self.assertLess(stop_runtime, staged_key_cleanup)
         self.assertIn("Get-ServiceRuntimeDirectories -ServiceUsersPath $serviceUsers", cleanup[staged_key_cleanup:])
+        self.assertNotIn("Get-ChildItem -LiteralPath $serviceUsers -File -Recurse", cleanup)
         self.assertIn("Join-Path $runtimeDirectory $script:fixtureSshKeyAlias", cleanup[staged_key_cleanup:])
         self.assertIn("Hash.ToLowerInvariant() -ceq $script:fixtureSshKeyHash", cleanup[staged_key_cleanup:])
 
@@ -869,7 +895,9 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         self.assertLess(candidate_service_core_guard, candidate_pair)
         self.assertIn("Candidate service core SHA256 mismatch before idle preimage capture.", source)
         self.assertIn("Candidate Program Files core changed after the 2.5.10 native exercise.", source)
-        self.assertIn("$candidateServiceHelper.path --install-core $env:CUSTOM_CORE --sha256 $coreSha", source)
+        self.assertIn("Invoke-CvrPinnedNativeHelper -Version $HelperVersion -FilePath $helpers[0].FullName -ExpectedSha256 $helperPin.sha256", source)
+        self.assertIn("-ArgumentList @('--install-core',$installedCore,'--sha256',$coreSha)", source)
+        self.assertIn("-OperationTimeoutMilliseconds 60000 -CleanupTimeoutMilliseconds 10000", source)
 
         capture = source.split("function New-CvrIdleTransactionCapture", 1)[1].split(
             "function Restore-CvrIdleTransaction", 1
@@ -948,6 +976,158 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
             "CaptureScript = { New-CvrIdleTransactionCapture"
         )
         self.assertLess(guard_import, capture_call)
+
+
+
+    def test_native_gui_and_server_are_contained_and_transaction_latch_blocks_restore(self):
+        source = NATIVE_SMOKE.read_text(encoding="utf-8")
+        waits = (NATIVE_SMOKE.parent / "windows_native_waits.ps1").read_text(encoding="utf-8")
+        runner = INSTALLER_SMOKE.read_text(encoding="utf-8")
+        server_code_match = re.search(
+            r"(?ms)^\$serverCode[ \t]*=[ \t]*@'\r?\n(.*?)^'@\r?$",
+            source,
+        )
+        self.assertIsNotNone(server_code_match)
+        self.assertNotIn("$gui.ExitTime", source)
+        server_code = server_code_match.group(1)
+        server_conhost = source.split("function Test-CvrNativeServerConhostRow", 1)[1].split(
+            "\nfunction Assert-CvrNativeServerJobIdentity", 1
+        )[0]
+        server_identity = source.split("function Assert-CvrNativeServerJobIdentity", 1)[1].split(
+            "foreach ($path in @($script:serverStdoutPath", 1
+        )[0]
+        self.assertEqual(source.count("Start-CvrNativeJobProcess -Role 'fixture-server'"), 1)
+        self.assertEqual(source.count("Start-CvrNativeJobProcess -Role $guiRole"), 1)
+        self.assertIn("Wait-StcvrcNativePortPlanReady -PlanPath $env:STCVRC_NATIVE_PORT_PLAN -ReceiptPath $script:nativeReadyReceiptPath -Process $server -TimeoutSeconds 10", source)
+        server_launch = source.split(
+            "$script:serverNativeJob = Start-CvrNativeJobProcess -Role 'fixture-server'", 1
+        )[1].split("$dnsPort = [int]$nativePortPlan.coreDnsPort", 1)[0]
+        self.assertLess(
+            server_launch.index("Wait-StcvrcNativePortPlanReady -PlanPath $env:STCVRC_NATIVE_PORT_PLAN"),
+            server_launch.index("$serverReceipt = Get-Content"),
+        )
+        self.assertLess(
+            server_launch.index("$serverReceipt = Get-Content"),
+            server_launch.index("Assert-CvrNativeServerJobIdentity -NativeProcess"),
+        )
+        self.assertNotIn("Start-Process -FilePath $guiPath", source)
+        self.assertNotIn("Start-Process -FilePath $python", source)
+        for assertion in (
+            'receipt={"schemaVersion":1,"serverPid":os.getpid()}',
+            'json.dump(receipt,output,separators=(",",":"))',
+        ):
+            with self.subTest(assertion=assertion):
+                self.assertIn(assertion, server_code)
+        for assertion in (
+            "$Receipt.serverPid -ne $rootPid",
+            "Test-CvrNativeServerConhostRow -Process $diagChild",
+            "Get-CimInstance -ClassName Win32_Process -Filter \"ProcessId=$rootPid\"",
+            "$rows[0].CreationDate -isnot [DateTime]",
+            "ConvertTo-CvrNativeProcessCreationFileTimeUtc -CreationDate $rows[0].CreationDate",
+            "$actualSha -cne $ExpectedPythonSha256.ToLowerInvariant()",
+        ):
+            with self.subTest(assertion=assertion):
+                self.assertIn(assertion, server_identity)
+        for assertion in (
+            "ParentProcessId -ne [uint32]$RootProcessId",
+            "GetFullPath($ExpectedConhostPath)",
+            "OrdinalIgnoreCase.Equals($actual,$expected)",
+            "ReparsePoint",
+            "$Process.CreationDate -isnot [DateTime]",
+            "ConvertTo-CvrNativeProcessCreationFileTimeUtc -CreationDate $Process.CreationDate",
+            "([long]$created -ge ([long]$RootStartedFileTimeUtc-10))",
+        ):
+            with self.subTest(assertion=assertion):
+                self.assertIn(assertion, server_conhost)
+        for assertion in (
+            "ConvertTo-CvrNativeProcessCreationFileTimeUtc",
+            "if ($CreationDate -is [DateTime])",
+            "[Management.ManagementDateTimeConverter]::ToDateTime",
+            "STARTF_USESHOWWINDOW",
+            "startup.wShowWindow = SW_SHOWNORMAL",
+            "if (visibleWindow)",
+        ):
+            with self.subTest(assertion=assertion):
+                self.assertIn(assertion, waits)
+
+        runner_phase = runner.split("function Invoke-NativePhase", 1)[1].split(
+            "function Get-CoreStartDecision", 1
+        )[0]
+        self.assertIn("$script:nativeProcessTreeClosureUnconfirmed = $true", runner_phase)
+        self.assertIn("$script:nativeProcessTreeClosureFailure = $_.Exception", runner_phase)
+        self.assertIn("throw $_.Exception", runner_phase)
+        state_transaction = (
+            NATIVE_SMOKE.parent / "windows_legacy_state_transaction.ps1"
+        ).read_text(encoding="utf-8")
+        state_action_gate = state_transaction.index(
+            "if ($actionException -and (Test-CvrLegacyTransactionStopUnconfirmed"
+        )
+        state_first_restore = state_transaction.index(
+            "Restore-CvrLegacyState -State $legacyPreimage"
+        )
+        self.assertLess(state_action_gate, state_first_restore)
+        overlay = runner.split("function Invoke-CvrOverlayReinstallAction", 1)[1].split(
+            "\nfunction ", 1
+        )[0]
+        self.assertIn("$script:nativeProcessTreeClosureUnconfirmed = $true", overlay)
+        self.assertIn("throw $_.Exception", overlay)
+        self.assertIn("if ($treeCleanupFailure) {", overlay)
+        self.assertLess(
+            overlay.index("$script:nativeProcessTreeClosureUnconfirmed = $true"),
+            overlay.index("throw $_.Exception"),
+        )
+        overlay_finalizer = overlay.split("if ($treeCleanupFailure) {", 1)[1]
+        self.assertIn("if ($script:nativeProcessTreeClosureUnconfirmed)", overlay_finalizer)
+        latched_throw = overlay_finalizer.index("throw $script:nativeProcessTreeClosureFailure")
+        generic_throw = overlay_finalizer.index("if ($otherCleanupFailure) { throw $otherCleanupFailure }")
+        self.assertLess(latched_throw, generic_throw)
+        restore = runner.split("function Restore-CvrIdleTransaction", 1)[1].split(
+            "function Invoke-NativePhase", 1
+        )[0]
+        close_latch = restore.index("if ($script:nativeProcessTreeClosureUnconfirmed)")
+        first_runtime_write = restore.index("Stop-CvrRunnerRuntime")
+        self.assertLess(close_latch, first_runtime_write)
+        cleanup = runner.rsplit("if ($script:nativeProcessTreeClosureUnconfirmed) {", 1)[1].split(
+            "if ($transactionFailure)", 1
+        )[0]
+        suppressed, separator, legacy_cleanup = cleanup.partition(
+            "} elseif ($script:legacyStateFixture) {"
+        )
+        self.assertTrue(separator)
+        self.assertIn("STCVRC_NATIVE_TRANSACTION_CLEANUP outcome=suppressed", suppressed)
+        self.assertNotIn("Remove-CvrSyntheticLegacyPreimage -Fixture", suppressed)
+        self.assertIn("Remove-CvrSyntheticLegacyPreimage -Fixture", legacy_cleanup)
+        final = source[source.rindex("} finally {"):]
+        self.assertIn("Invoke-CvrNativeTargetCleanup", final)
+        self.assertIn("if ($script:nativeProcessTreeClosureFailure -is [Stcvrc.CvrNativeProcessException]", source)
+
+    def test_gui_window_timeout_diagnostic_emits_only_allowlisted_state(self):
+        source = NATIVE_SMOKE.read_text(encoding="utf-8")
+        diagnostic_match = re.search(
+            r"(?ms)^function Get-CvrNativeGuiWindowTimeoutDiagnostic \{\n.*?^\}",
+            source,
+        )
+        self.assertIsNotNone(diagnostic_match)
+        timeout = source.split("if (-not $windowReady) {", 1)[1].split("\n    }", 1)[0]
+        self.assertIn("Write-Host (Get-CvrNativeGuiWindowTimeoutDiagnostic", timeout)
+        command = diagnostic_match.group(0) + """
+$line = Get-CvrNativeGuiWindowTimeoutDiagnostic -ProcessAlive 'true' -SessionMatch 'different' -HandlePresent 'false' -TitlePresent 'true' -ElapsedMilliseconds 40000
+Write-Output $line
+"""
+        result = subprocess.run(
+            ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            result.stdout.strip(),
+            "STCVRC_GUI_WINDOW_READY outcome=timeout processAlive=true sessionMatch=different handlePresent=false titlePresent=true elapsedMs=40000",
+        )
+        self.assertEqual(result.stderr, "")
+
 
 if __name__ == "__main__":
     unittest.main()

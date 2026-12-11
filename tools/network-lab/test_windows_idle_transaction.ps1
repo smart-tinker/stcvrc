@@ -10,6 +10,7 @@ if (-not (Test-Path -LiteralPath $corePreimagePathScript -PathType Leaf)) {
 }
 . $corePreimagePathScript
 . (Join-Path $PSScriptRoot 'windows_idle_baseline_guard.ps1')
+. (Join-Path $PSScriptRoot 'windows_native_waits.ps1')
 
 $script:nativeCalls = 0
 function Start-Service { $script:nativeCalls++; throw 'unexpected-native-service-call' }
@@ -1854,6 +1855,152 @@ if ($stageBindingFailures.Count) {
 
 $targetCapture.PSObject.Properties.Remove('profileMarker')
 
+
+# Issue 106: unconfirmed native process closure must suppress idle and legacy rollback writes.
+$script:nativeWaitTimedOut=$false
+$script:idleTransactionEvents.Clear()
+$idleUnconfirmedReceipt106=$null
+$idleUnconfirmedError106=$null
+try {
+    $idleUnconfirmedReceipt106=Invoke-CvrIdleTransaction -CaptureScript {
+        $script:idleTransactionEvents.Add('capture')
+        New-IdleTransactionCapture $false
+    } -ActionScript {
+        param($capture)
+        $script:idleTransactionEvents.Add('action')
+        throw (New-CvrNativeProcessException -Role 'sc-stop' -Reason 'runner-stop-unconfirmed' -TreeStopped $false -TimedOut $true)
+    } -RestoreScript {
+        param($capture)
+        $script:idleTransactionEvents.Add('restore')
+        'unexpected restore'
+    } -VerifyScript {
+        param($capture,$restored)
+        $script:idleTransactionEvents.Add('verify')
+        $true
+    }
+} catch { $idleUnconfirmedError106=$_.Exception }
+$idleUnconfirmedPass106=($idleUnconfirmedReceipt106 -and
+    $idleUnconfirmedReceipt106.ActionFailure -and
+    $idleUnconfirmedReceipt106.RestoreFailure -ceq 'Restore suppressed because native process-tree closure is unconfirmed.' -and
+    $script:idleTransactionEvents -join ',' -ceq 'capture,action' -and
+    $idleUnconfirmedError106 -eq $null)
+Write-Host ("STCVRC_CASE issue=106 case=idle-restore-latch restore=$($script:idleTransactionEvents -contains 'restore') verify=$($script:idleTransactionEvents -contains 'verify') result=$(if($idleUnconfirmedPass106){'PASS'}else{'RED'})")
+
+$legacyStatePath106=Join-Path $PSScriptRoot 'windows_legacy_state_transaction.ps1'
+$legacyStateSource106=[IO.File]::ReadAllText($legacyStatePath106,[Text.UTF8Encoding]::new($false,$true))
+$legacyStateTokens106=$null;$legacyStateErrors106=$null
+$legacyStateAst106=[System.Management.Automation.Language.Parser]::ParseInput($legacyStateSource106,[ref]$legacyStateTokens106,[ref]$legacyStateErrors106)
+if($legacyStateErrors106.Count){throw 'Legacy transaction source parse failed in issue 106 fixture.'}
+$legacyTestStopText106=$legacyStateAst106.Find({param($n)$n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Test-CvrLegacyTransactionStopUnconfirmed'},$true).Extent.Text
+$legacyTestTransactionText106=$legacyStateAst106.Find({param($n)$n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-CvrStateTransaction'},$true).Extent.Text
+if(-not $legacyTestStopText106 -or -not $legacyTestTransactionText106){throw 'Legacy transaction refusal functions are missing.'}
+Invoke-Expression $legacyTestStopText106
+Invoke-Expression $legacyTestTransactionText106
+$script:legacyStateFixture=$null
+$script:legacyStateReads106=0;$script:legacyStateWrites106=0;$script:legacyStopCalls106=0
+function Get-CvrLegacyState {
+    $script:legacyStateReads106++
+    return [PSCustomObject]@{files=@();values=@()}
+}
+function Restore-CvrLegacyState {
+    param([object]$State)
+    $script:legacyStateWrites106++
+    throw 'legacy restore reached after unconfirmed process stop'
+}
+function Stop-CvrRunnerRuntime {
+    $script:legacyStopCalls106++
+    throw 'runner stop reached after unconfirmed action'
+}
+$legacyUnconfirmedError106=$null
+try {
+    Invoke-CvrStateTransaction -Phase 'synthetic unconfirmed stop' -HelperVersion '2.5.8' -InstallDirectory 'C:\synthetic' -Action {
+        throw (New-CvrNativeProcessException -Role 'helper-2.5.8' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $true)
+    }
+} catch { $legacyUnconfirmedError106=$_.Exception }
+$legacyUnconfirmedPass106=($legacyUnconfirmedError106 -is [Stcvrc.CvrNativeProcessException] -and
+    -not $legacyUnconfirmedError106.TreeStopped -and $script:legacyStateReads106 -eq 1 -and
+    $script:legacyStateWrites106 -eq 0 -and $script:legacyStopCalls106 -eq 0)
+Write-Host ("STCVRC_CASE issue=106 case=legacy-restore-latch writes=$($script:legacyStateWrites106) stopCalls=$($script:legacyStopCalls106) typedUnconfirmed=$($legacyUnconfirmedError106 -is [Stcvrc.CvrNativeProcessException]) result=$(if($legacyUnconfirmedPass106){'PASS'}else{'RED'})")
+Microsoft.PowerShell.Management\Remove-Item -Path Function:\Get-CvrLegacyState,Function:\Restore-CvrLegacyState,Function:\Stop-CvrRunnerRuntime,Function:\Invoke-CvrStateTransaction,Function:\Test-CvrLegacyTransactionStopUnconfirmed -ErrorAction SilentlyContinue
+
+# The actual acceptance helper catch must preserve the typed stop-unconfirmed signal and its finally gate must short-circuit.
+$acceptanceScript106=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'windows_native_acceptance.ps1'),[Text.UTF8Encoding]::new($false,$true))
+$cleanupCallIndex106=$acceptanceScript106.LastIndexOf('Invoke-CvrNativeTargetCleanup')
+$cleanupCallLine106=if($cleanupCallIndex106 -ge 0){($acceptanceScript106.Substring($cleanupCallIndex106).Split([char]10)[0]).Trim()}else{''}
+$acceptanceSourceContract106=($acceptanceScript106.Contains('if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) { throw $_.Exception }') -and
+    $acceptanceScript106.Contains('if ($script:nativeProcessTreeClosureUnconfirmed) {') -and
+    $cleanupCallLine106 -ceq 'Invoke-CvrNativeTargetCleanup')
+$cleanupNode106=$closureFailureNode106=$acceptanceAst106=$null
+$acceptanceTokens106=$null;$acceptanceErrors106=$null
+$acceptanceAst106=[System.Management.Automation.Language.Parser]::ParseInput($acceptanceScript106,[ref]$acceptanceTokens106,[ref]$acceptanceErrors106)
+if($acceptanceErrors106.Count){throw 'Native acceptance source parse failed in issue 106 cleanup fixture.'}
+$closureFailureNode106=$acceptanceAst106.Find({param($n)$n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Set-CvrNativeProcessTreeClosureFailure'},$true)
+$cleanupNode106=$acceptanceAst106.Find({param($n)$n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-CvrNativeTargetCleanup'},$true)
+if(-not $closureFailureNode106 -or -not $cleanupNode106){throw 'Native target cleanup gate or typed closure latch is missing.'}
+Invoke-Expression $closureFailureNode106.Extent.Text
+Invoke-Expression $cleanupNode106.Extent.Text
+$priorTargetTestPath106=Get-Command Test-Path -CommandType Function -ErrorAction SilentlyContinue
+$priorTargetRemoveItem106=Get-Command Remove-Item -CommandType Function -ErrorAction SilentlyContinue
+$priorTargetGetRoute106=Get-Command Get-NetRoute -CommandType Function -ErrorAction SilentlyContinue
+$priorTargetRemoveRoute106=Get-Command Remove-NetRoute -CommandType Function -ErrorAction SilentlyContinue
+$priorClosureFlag106=$script:nativeProcessTreeClosureUnconfirmed
+$priorClosureFailure106=$script:nativeProcessTreeClosureFailure
+$script:nativeProcessTreeClosureUnconfirmed=$true
+$script:nativeProcessTreeClosureFailure=$null
+$script:targetCleanupWrites106=0;$script:targetCleanupStop106=0;$script:targetCleanupFailures106=0
+$script:subscriptionDnsStatePath=Join-Path $env:RUNNER_TEMP 'stcvrc-106-nonexistent-state.json'
+$script:fixtureSshKeyHash=('c'*64);$script:fixtureSshKeyAlias='synthetic-key'
+function Add-Failure { param([string]$Message); $script:targetCleanupFailures106++ }
+function Stop-CvrRunnerRuntime {
+    $script:targetCleanupStop106++
+    throw (New-CvrNativeProcessException -Role 'sc-stop' -Reason 'runner-stop-unconfirmed' -TreeStopped $false -TimedOut $true)
+}
+function Test-Path {
+    [CmdletBinding()]
+    param([string]$LiteralPath,[string]$PathType)
+    if($LiteralPath -ceq $script:subscriptionDnsStatePath){return $true}
+    return $false
+}
+function Remove-Item {
+    [CmdletBinding()]
+    param([string]$LiteralPath,[switch]$Recurse,[switch]$Force)
+    $script:targetCleanupWrites106++
+    throw 'target cleanup write tripwire'
+}
+function Get-NetRoute {
+    [CmdletBinding()]
+    param([string]$AddressFamily,[string]$DestinationPrefix)
+    return [PSCustomObject]@{DestinationPrefix='198.18.0.0/16'}
+}
+function Remove-NetRoute {
+    [CmdletBinding()]
+    param([Parameter(ValueFromPipeline=$true)][object]$InputObject,[switch]$Confirm)
+    process {$script:targetCleanupWrites106++;throw 'target route write tripwire'}
+}
+$cleanupLatchPass106=$false
+try {
+    Invoke-CvrNativeTargetCleanup
+    $existingUnknownGuard106=($script:targetCleanupStop106 -eq 0 -and $script:targetCleanupWrites106 -eq 0)
+    $script:nativeProcessTreeClosureUnconfirmed=$false
+    $script:nativeProcessTreeClosureFailure=$null
+    Invoke-CvrNativeTargetCleanup
+    $typedUnknownStop106=($script:nativeProcessTreeClosureFailure -is [Stcvrc.CvrNativeProcessException] -and -not [bool]$script:nativeProcessTreeClosureFailure.TreeStopped)
+    $newUnknownGuard106=($script:targetCleanupStop106 -eq 1 -and $script:nativeProcessTreeClosureUnconfirmed -and $typedUnknownStop106 -and $script:targetCleanupWrites106 -eq 0)
+    $cleanupLatchPass106=($acceptanceSourceContract106 -and $existingUnknownGuard106 -and $newUnknownGuard106 -and $script:targetCleanupFailures106 -eq 2)
+    Write-Host ("STCVRC_CASE issue=106 case=acceptance-cleanup-latch sourceGate=$acceptanceSourceContract106 existingUnknown=$existingUnknownGuard106 stopUnconfirmed=$newUnknownGuard106 typedUnconfirmed=$typedUnknownStop106 writes=$($script:targetCleanupWrites106) result=$(if($cleanupLatchPass106){'PASS'}else{'RED'})")
+} finally {
+    Microsoft.PowerShell.Management\Remove-Item -Path Function:\Test-Path,Function:\Remove-Item,Function:\Get-NetRoute,Function:\Remove-NetRoute,Function:\Add-Failure,Function:\Stop-CvrRunnerRuntime,Function:\Invoke-CvrNativeTargetCleanup,Function:\Set-CvrNativeProcessTreeClosureFailure -ErrorAction SilentlyContinue
+    if($priorTargetTestPath106){Set-Item Function:\Test-Path -Value $priorTargetTestPath106.ScriptBlock}
+    if($priorTargetRemoveItem106){Set-Item Function:\Remove-Item -Value $priorTargetRemoveItem106.ScriptBlock}
+    if($priorTargetGetRoute106){Set-Item Function:\Get-NetRoute -Value $priorTargetGetRoute106.ScriptBlock}
+    if($priorTargetRemoveRoute106){Set-Item Function:\Remove-NetRoute -Value $priorTargetRemoveRoute106.ScriptBlock}
+    $script:nativeProcessTreeClosureUnconfirmed=$priorClosureFlag106
+    $script:nativeProcessTreeClosureFailure=$priorClosureFailure106
+}
+if(-not $idleUnconfirmedPass106 -or -not $legacyUnconfirmedPass106 -or -not $cleanupLatchPass106) {
+    throw 'Expected behavior RED: transaction rollback must be suppressed when process-tree closure is unconfirmed.'
+}
+
 if ($script:nativeCalls -ne 0) { throw 'Idle capture fixture reached a native action tripwire.' }
 $fixtureSha256 = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
 [pscustomobject]@{
@@ -1865,7 +2012,7 @@ $fixtureSha256 = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Ha
 } | ConvertTo-Json -Depth 5 -Compress | Write-Host
 
 } finally {
-    if ($ownsServiceFixtureRoot) { Remove-Item -LiteralPath $serviceFixtureRoot -Recurse -Force -ErrorAction Stop }
-    if ($ownsProgramFilesFixtureRoot) { Remove-Item -LiteralPath $programFilesFixtureRoot -Recurse -Force -ErrorAction Stop }
-    Remove-Item -LiteralPath $targetCaptureRoot -Recurse -Force -ErrorAction Stop
+    if ($ownsServiceFixtureRoot) { Microsoft.PowerShell.Management\Remove-Item -LiteralPath $serviceFixtureRoot -Recurse -Force -ErrorAction Stop }
+    if ($ownsProgramFilesFixtureRoot) { Microsoft.PowerShell.Management\Remove-Item -LiteralPath $programFilesFixtureRoot -Recurse -Force -ErrorAction Stop }
+    Microsoft.PowerShell.Management\Remove-Item -LiteralPath $targetCaptureRoot -Recurse -Force -ErrorAction Stop
 }

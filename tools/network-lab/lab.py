@@ -27,20 +27,41 @@ def select_ports():
         for name in PORTS:
             if name == "core":
                 last_error = None
-                last_error_stage = "tcp-ephemeral"
+                last_error_stage = "udp-ephemeral"
+                next_order = "udp-first"
                 for _ in range(32):
                     candidate = contextlib.ExitStack()
+                    attempt_order = next_order
                     try:
-                        last_error_stage = "udp-ephemeral"
-                        udp = candidate.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
-                        udp.bind((HOST, 0))
-                        port = udp.getsockname()[1]
-                        last_error_stage = "tcp-mixed"
-                        tcp = candidate.enter_context(socket.socket())
-                        tcp.bind((HOST, port))
+                        if attempt_order == "udp-first":
+                            last_error_stage = "udp-ephemeral"
+                            udp = candidate.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                            udp.bind((HOST, 0))
+                            port = udp.getsockname()[1]
+                            last_error_stage = "tcp-mixed"
+                            tcp = candidate.enter_context(socket.socket())
+                            tcp.bind((HOST, port))
+                        else:
+                            last_error_stage = "tcp-ephemeral"
+                            tcp = candidate.enter_context(socket.socket())
+                            tcp.bind((HOST, 0))
+                            port = tcp.getsockname()[1]
+                            last_error_stage = "udp-mixed"
+                            udp = candidate.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                            udp.bind((HOST, port))
                     except OSError as error:
                         last_error = error
                         candidate.close()
+                        order_denied = (
+                            isinstance(error, PermissionError)
+                            and error.errno == 13
+                            and getattr(error, "winerror", None) == 10013
+                            and last_error_stage in ("tcp-mixed", "udp-mixed")
+                        )
+                        if order_denied:
+                            next_order = "tcp-first" if attempt_order == "udp-first" else "udp-first"
+                        else:
+                            next_order = "udp-first"
                         continue
                     stack.enter_context(candidate)
                     PORTS[name] = port

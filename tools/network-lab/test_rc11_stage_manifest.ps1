@@ -97,7 +97,8 @@ try {
         'tools/network-lab/windows_idle_baseline_guard.ps1',
         'tools/network-lab/windows_idle_transaction.ps1',
         'tools/network-lab/windows_idle_preflight_package_writer.ps1',
-        'tools/network-lab/windows_idle_preflight.ps1'
+        'tools/network-lab/windows_idle_preflight.ps1',
+        'tools/network-lab/windows_native_waits.ps1'
     )
     foreach ($name in $sourceNames) {
         $path = Join-Path $syntheticSource ($name -replace '/', '\')
@@ -216,7 +217,7 @@ try {
         $manifestSha = Get-StageBytesSha256 $manifestBytes
         Assert-StageTest ($manifestSha -ceq $record.sourceManifest.sha256) 'External manifest digest does not pin archive bytes.'
         $manifest = ConvertFrom-Json -InputObject ([Text.UTF8Encoding]::new($false, $true).GetString($manifestBytes)) -ErrorAction Stop
-        Assert-StageTest ($manifest.schemaVersion -eq 1 -and @($manifest.files).Count -eq 9) 'Source manifest schema or file count is wrong.'
+        Assert-StageTest ($manifest.schemaVersion -eq 1 -and @($manifest.files).Count -eq 10) 'Source manifest schema or file count is wrong.'
         $expectedFiles = @($sourceNames)
         $expectedFiles += @(
             'payload/verge-mihomo.exe',
@@ -274,9 +275,17 @@ try {
             $null = Get-CvrIdlePackageStageBinding -StageRoot $expectedRoot -ExpectedStageRoot $expectedRoot -ExpectedPackageManifestSha256 $wrongPin
         } catch { $wrongDigestRejected = $true }
         Assert-StageTest $wrongDigestRejected 'Wrong external source-manifest SHA256 reached stage handoff.'
-        $binding = Get-CvrIdlePackageStageBinding -StageRoot $expectedRoot -ExpectedStageRoot $expectedRoot -ExpectedPackageManifestSha256 $manifestSha
-        Assert-StageTest ($binding.SourceManifestSha256 -ceq $manifestSha -and $binding.OpenFiles.Count -eq 10) 'Verified package did not bind all listed files.'
-        foreach ($handle in $binding.OpenFiles) { $handle.Dispose() }
+        $binding = $null
+        try {
+            $binding = Get-CvrIdlePackageStageBinding -StageRoot $expectedRoot -ExpectedStageRoot $expectedRoot -ExpectedPackageManifestSha256 $manifestSha
+            Assert-StageTest ($binding.SourceManifestSha256 -ceq $manifestSha -and $binding.OpenFiles.Count -eq 11) 'Verified package did not bind the manifest and every listed file.'
+        } finally {
+            if ($binding) {
+                foreach ($handle in $binding.OpenFiles) {
+                    try { $handle.Dispose() } catch { }
+                }
+            }
+        }
 
         $tamperPath = Join-Path $stageRoot 'payload\verge-mihomo.exe'
         $tampered = [IO.File]::Open($tamperPath, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::Read)

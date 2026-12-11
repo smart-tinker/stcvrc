@@ -7,9 +7,18 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-if ($env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_REPOSITORY -ne 'smart-tinker/stcvrc') { throw 'Native acceptance is restricted to the disposable public STCVRC GitHub runner.' }
+function Assert-CvrNativeAcceptanceRunnerScope {
+    if ($env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_REPOSITORY -ne 'smart-tinker/stcvrc') {
+        throw 'Native acceptance is restricted to the disposable public STCVRC GitHub runner.'
+    }
+}
+Assert-CvrNativeAcceptanceRunnerScope
 if (-not $env:PR_SOURCE -or -not $env:CUSTOM_CORE -or -not $env:CVR_258_GUI_SHA256 -or -not $env:CVR_2510_GUI_SHA256) { throw 'The exact PR source, fresh custom core, or pinned CVR GUI SHA is missing.' }
 if (-not $env:STCVRC_NATIVE_PORT_PLAN) { throw 'The shared native DNS port plan is missing.' }
+$nativeWaitScript = Join-Path $env:PR_SOURCE 'tools\network-lab\windows_native_waits.ps1'
+if (-not (Test-Path -LiteralPath $nativeWaitScript -PathType Leaf)) { throw 'Bounded native wait helper is missing.' }
+. $nativeWaitScript
+
 $portPlanScript = Join-Path $env:PR_SOURCE 'tools\network-lab\windows_native_port_plan.ps1'
 if (-not (Test-Path -LiteralPath $portPlanScript -PathType Leaf)) { throw 'The native DNS port-plan helper is missing.' }
 . $portPlanScript
@@ -25,6 +34,13 @@ if (-not (Test-Path -LiteralPath $sshCleanupScript -PathType Leaf)) { throw 'The
 $nativePortPlan = Get-StcvrcNativePortPlan -Path $env:STCVRC_NATIVE_PORT_PLAN
 $expectedVersion = if ($Phase -in @('seed','recovery')) { '2.5.8' } else { '2.5.10' }
 $script:nativePhase = $Phase
+$script:nativeWaitTimedOut = $false
+$script:nativeProcessTreeClosureUnconfirmed = $false
+$script:nativeProcessTreeClosureFailure = $null
+$script:guiNativeJob = $null
+$script:serverNativeJob = $null
+$script:nativePhaseWatch = [Diagnostics.Stopwatch]::StartNew()
+Write-Host (New-CvrNativeDiagnosticLine -Phase $Phase -Event 'start' -Stage 'phase' -Outcome 'running')
 $expectedGuiSha = if ($expectedVersion -eq '2.5.8') { [string]$env:CVR_258_GUI_SHA256 } else { [string]$env:CVR_2510_GUI_SHA256 }
 $script:expectedServiceSha = if ($expectedVersion -eq '2.5.8') { [string]$env:CVR_258_SERVICE_SHA256 } else { [string]$env:CVR_2510_SERVICE_SHA256 }
 if ($script:expectedServiceSha -notmatch '^[0-9a-f]{64}$') { throw "The pinned CVR $expectedVersion service SHA is missing or malformed." }
@@ -97,6 +113,31 @@ $script:usedPorts = [Collections.Generic.HashSet[int]]::new()
 $script:fixtureSshKeyHash = $null
 $script:fixtureSshKeyAlias = $null
 function Add-Failure { param([string]$Message) $failures.Add($Message); Write-Host "ASSERTION FAILED: $Message" -ForegroundColor Red }
+
+function Get-CvrNativeGuiWindowTimeoutDiagnostic {
+    param(
+        [Parameter(Mandatory)][ValidateSet('true','false','unknown')][string]$ProcessAlive,
+        [Parameter(Mandatory)][ValidateSet('same','different','unknown')][string]$SessionMatch,
+        [Parameter(Mandatory)][ValidateSet('true','false','unknown')][string]$HandlePresent,
+        [Parameter(Mandatory)][ValidateSet('true','false','unknown')][string]$TitlePresent,
+        [Parameter(Mandatory)][long]$ElapsedMilliseconds
+    )
+    if ($ElapsedMilliseconds -lt 0) {
+        throw 'GUI window readiness diagnostic elapsed time is invalid.'
+    }
+    return ("STCVRC_GUI_WINDOW_READY outcome=timeout processAlive={0} sessionMatch={1} handlePresent={2} titlePresent={3} elapsedMs={4}" -f $ProcessAlive, $SessionMatch, $HandlePresent, $TitlePresent, $ElapsedMilliseconds)
+}
+
+function Set-CvrNativeProcessTreeClosureFailure {
+    param([object]$ErrorValue, [Parameter(Mandatory)][ValidateSet('fixture-server','gui-2.5.8','gui-2.5.10','sc-stop')][string]$Role)
+    $exception = if ($ErrorValue -is [System.Management.Automation.ErrorRecord]) { $ErrorValue.Exception } else { $ErrorValue }
+    if ($exception -isnot [Stcvrc.CvrNativeProcessException] -or [bool]$exception.TreeStopped) {
+        $exception = New-CvrNativeProcessException -Role $Role -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false
+    }
+    $script:nativeProcessTreeClosureUnconfirmed = $true
+    if (-not $script:nativeProcessTreeClosureFailure) { $script:nativeProcessTreeClosureFailure = $exception }
+    return $script:nativeProcessTreeClosureFailure
+}
 function Get-FreeTcpPort {
     do {
         $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
@@ -137,16 +178,6 @@ function Assert-FixtureRoute {
     if (-not $routes.Count) { throw 'The core did not install the explicit synthetic 198.18.0.0/16 route.' }
     $physical = @(Get-NetAdapter -Physical -ErrorAction Stop | ForEach-Object { [int]$_.ifIndex })
     if (-not @($routes | Where-Object { $physical -notcontains [int]$_.InterfaceIndex }).Count) { throw 'Synthetic route is not bound to a non-physical tunnel interface.' }
-}
-function Receive-CdpMessage {
-    $bytes = New-Object byte[] 16384
-    $builder = [Text.StringBuilder]::new()
-    do {
-        $result = $script:cdp.ReceiveAsync([ArraySegment[byte]]::new($bytes), [Threading.CancellationToken]::None).GetAwaiter().GetResult()
-        if ($result.MessageType -eq [Net.WebSockets.WebSocketMessageType]::Close) { throw 'WebView2 DevTools websocket closed unexpectedly.' }
-        [void]$builder.Append([Text.Encoding]::UTF8.GetString($bytes, 0, $result.Count))
-    } while (-not $result.EndOfMessage)
-    return ($builder.ToString() | ConvertFrom-Json)
 }
 function Get-CdpEvaluationError {
     param($Result)
@@ -264,7 +295,8 @@ function Request-CvrGuiExit {
     $packet = @{ id=$script:cdpId; method='Runtime.evaluate'; params=@{ expression=$expression; awaitPromise=$false; returnByValue=$true; userGesture=$true } } | ConvertTo-Json -Compress -Depth 8
     $bytes = [Text.Encoding]::UTF8.GetBytes($packet)
     try {
-        $null = $script:cdp.SendAsync([ArraySegment[byte]]::new($bytes), [Net.WebSockets.WebSocketMessageType]::Text, $true, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        Send-CvrWebSocketMessage -Socket $script:cdp -Bytes $bytes -MessageType ([Net.WebSockets.WebSocketMessageType]::Text) -DeadlineUtc $deadline
     } catch {
         $snapshot = Get-CdpFailureSnapshot -Command 'exit_app'
         throw "Could not send CVR exit_app request: $($_.Exception.Message); snapshot=$snapshot"
@@ -288,7 +320,11 @@ function Request-CvrGuiExit {
 }
 
 function Invoke-CvrCommand {
-    param([string]$Command, [hashtable]$Payload = @{})
+    param(
+        [string]$Command,
+        [hashtable]$Payload = @{},
+        [DateTime]$DeadlineUtc = [DateTime]::MinValue
+    )
     if (-not $script:cdp -or $script:cdp.State -ne [Net.WebSockets.WebSocketState]::Open) { throw 'The visible CVR WebView2 command channel is not connected.' }
     Write-Host "Tauri command dispatched: $Command."
     $script:cdpId++
@@ -296,16 +332,23 @@ function Invoke-CvrCommand {
     $expression = "(async()=>await window.__TAURI_INTERNALS__.invoke('$Command',$jsonArgs))()"
     $packet = @{ id=$script:cdpId; method='Runtime.evaluate'; params=@{ expression=$expression; awaitPromise=$true; returnByValue=$true; userGesture=$true } } | ConvertTo-Json -Compress -Depth 20
     $bytes = [Text.Encoding]::UTF8.GetBytes($packet)
-    $null = $script:cdp.SendAsync([ArraySegment[byte]]::new($bytes), [Net.WebSockets.WebSocketMessageType]::Text, $true, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
-    while ($true) {
+    $boundedCallerDeadline = $DeadlineUtc -ne [DateTime]::MinValue
+    $deadline = if ($boundedCallerDeadline) { $DeadlineUtc } else { [DateTime]::UtcNow.AddSeconds(120) }
+    $commandWatch = [Diagnostics.Stopwatch]::StartNew()
+    try {
         try {
-            $reply = Receive-CdpMessage
+            $reply = Invoke-CvrCdpRequest -Socket $script:cdp -PacketBytes $bytes -ExpectedId $script:cdpId -DeadlineUtc $deadline
         } catch {
+            if ($boundedCallerDeadline) {
+                if ($_.Exception -is [TimeoutException]) {
+                    throw [TimeoutException]::new('CDP readiness request timed out (stage=webview-ipc reason=timeout).', $_.Exception)
+                }
+                throw [InvalidOperationException]::new('CDP readiness request failed (stage=webview-ipc reason=command-error).', $_.Exception)
+            }
             $exceptionType = $_.Exception.GetType().FullName
             $snapshot = Get-CdpFailureSnapshot -Command $Command
-            throw "CDP receive failed while awaiting Tauri command '$Command' ($exceptionType): $($_.Exception.Message); snapshot=$snapshot"
+            throw "CDP request failed while awaiting Tauri command '$Command' ($exceptionType): $($_.Exception.Message); snapshot=$snapshot"
         }
-        if ($reply.id -ne $script:cdpId) { continue }
         $evaluationError = Get-CdpEvaluationError -Result $reply.result
         if ($null -ne $evaluationError) {
             $detailsJson = ConvertTo-Json -InputObject $reply.result.exceptionDetails -Compress -Depth 12
@@ -313,6 +356,8 @@ function Invoke-CvrCommand {
         }
         if ($reply.result.result.PSObject.Properties.Name -contains 'value') { return $reply.result.result.value }
         return $null
+    } finally {
+        $commandWatch.Stop()
     }
 }
 function Assert-GlobalUiModesOff {
@@ -410,21 +455,28 @@ function Wait-ServiceReady {
     $deadline = [DateTime]::UtcNow.AddSeconds(45)
     $lastState = $null
     $lastError = $null
+    $deadlineExhausted = $false
     while ([DateTime]::UtcNow -lt $deadline) {
         try {
-            $lastState = Invoke-CvrCommand -Command 'get_runtime_state'
+            $lastState = Invoke-CvrCommand -Command 'get_runtime_state' -DeadlineUtc $deadline
             $lastError = $null
             if (([string]$lastState.mode).ToLowerInvariant() -eq 'service' -and
                 ([string]$lastState.service).ToLowerInvariant() -eq 'ready' -and
                 [bool]$lastState.serviceUsable) { return $lastState }
         } catch { $lastError = $_.Exception.Message }
-        Start-Sleep -Milliseconds 700
+        $remainingMilliseconds = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+        if ($remainingMilliseconds -le 0) { $deadlineExhausted = $true; break }
+        $sleepMilliseconds = [Math]::Min(700, $remainingMilliseconds)
+        Start-Sleep -Milliseconds $sleepMilliseconds
     }
     $startupError = $null
-    try { $startupError = Invoke-CvrCommand -Command 'get_core_startup_error' } catch { $startupError = $_.Exception.Message }
+    if (-not $deadlineExhausted -and [DateTime]::UtcNow -lt $deadline) {
+        try { $startupError = Invoke-CvrCommand -Command 'get_core_startup_error' -DeadlineUtc $deadline } catch { $startupError = $_.Exception.Message }
+    }
     $stateText = ConvertTo-Json -InputObject $lastState -Compress -Depth 10
     $startupText = ConvertTo-Json -InputObject $startupError -Compress -Depth 10
-    throw "get_runtime_state never reached service ready; lastState=$stateText; lastReadError=$lastError; coreStartupError=$startupText"
+    $script:nativeWaitTimedOut = $true
+    throw [TimeoutException]::new("get_runtime_state never reached service ready before deadline; lastState=$stateText; lastReadError=$lastError; coreStartupError=$startupText")
 }
 function Assert-LiveServiceIdentity {
     param([switch]$AllowStopped)
@@ -529,9 +581,7 @@ function Install-CvrRecoveryService {
         $expectedAclSha = Get-CvrStringSha256 -Value $preimageAclSddl
 
         $stage = 'invoke pinned helper with explicit service-core preimage'
-        $helperOutput = & $helperPath --install-service --install-core $preimagePath --sha256 $script:expectedServiceCoreSha 2>&1
-        $helperExit = $LASTEXITCODE
-        if ($helperExit -ne 0) { throw "Pinned CVR 2.5.8 service helper exited $helperExit." }
+        $null = Invoke-CvrPinnedNativeHelper -Version '2.5.8' -FilePath $helperPath -ExpectedSha256 $helperPin -ArgumentList @('--install-service','--install-core',$preimagePath,'--sha256',$script:expectedServiceCoreSha) -OperationTimeoutMilliseconds 60000 -CleanupTimeoutMilliseconds 10000
 
         $stage = 'verify helper-published Program Files and service-core hashes'
         $actualProgramFilesSha = (Get-FileHash -LiteralPath $installedCore -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -570,10 +620,72 @@ function Install-CvrRecoveryService {
         Assert-LiveServiceIdentity
         Write-Host "Recovery helper lifecycle verified: helper_sha256=$helperSha; Program Files core SHA256 expected=$($script:expectedProgramFilesCoreSha) actual=$actualProgramFilesSha; service core SHA256 expected=$($script:expectedServiceCoreSha) actual=$actualServiceCoreSha; service-core ACL SDDL SHA256 expected=$expectedAclSha actual=$actualAclSha."
     } catch {
+        if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) { throw $_.Exception }
         throw "Recovery service install failed at stage [$stage]; helper_sha256=$helperSha; Program Files core SHA256 expected=$($script:expectedProgramFilesCoreSha) actual=$actualProgramFilesSha; service core SHA256 expected=$($script:expectedServiceCoreSha) actual=$actualServiceCoreSha; service-core ACL SDDL SHA256 expected=$expectedAclSha actual=$actualAclSha; $($_.Exception.Message)"
     }
 }
 
+function Invoke-CvrNativeTargetCleanup {
+    $serverClosed = $true
+    $guiClosed = $true
+    if ($script:serverNativeJob) {
+        $serverCleanup = Stop-CvrNativeProcessTree -NativeProcess $script:serverNativeJob -GraceWaitMilliseconds 500
+        $serverClosed = [bool]$serverCleanup.confirmed
+        if (-not $serverClosed) {
+            $null = Set-CvrNativeProcessTreeClosureFailure -ErrorValue $serverCleanup.exception -Role 'fixture-server'
+            Add-Failure 'Synthetic server process-tree closure is unconfirmed.'
+        }
+    }
+    if ($script:guiNativeJob) {
+        $guiCleanup = Stop-CvrNativeProcessTree -NativeProcess $script:guiNativeJob -GraceWaitMilliseconds 5000
+        $guiClosed = [bool]$guiCleanup.confirmed
+        if (-not $guiClosed) {
+            $null = Set-CvrNativeProcessTreeClosureFailure -ErrorValue $guiCleanup.exception -Role $script:guiNativeJob.Role
+            Add-Failure 'GUI process-tree closure is unconfirmed.'
+        }
+    }
+    if (-not $serverClosed -or -not $guiClosed -or $script:nativeProcessTreeClosureUnconfirmed) {
+        Add-Failure 'Target cleanup writes suppressed because native process-tree closure is unconfirmed.'
+        Write-Host 'STCVRC_NATIVE_TARGET_CLEANUP outcome=suppressed reason=process-tree-unconfirmed'
+        return
+    }
+
+    try {
+        if (-not (Get-Command -Name Stop-CvrRunnerRuntime -CommandType Function -ErrorAction SilentlyContinue)) {
+            throw 'Bounded CVR runtime stop is unavailable.'
+        }
+        Stop-CvrRunnerRuntime
+    } catch {
+        $null = Set-CvrNativeProcessTreeClosureFailure -ErrorValue $_.Exception -Role 'sc-stop'
+        Add-Failure 'Bounded CVR runtime stop could not prove a safe stopped state.'
+        Write-Host 'STCVRC_NATIVE_TARGET_CLEANUP outcome=suppressed reason=runtime-stop-unconfirmed'
+        return
+    }
+
+    if (Test-Path -LiteralPath $script:subscriptionDnsStatePath) {
+        Remove-Item -LiteralPath $script:subscriptionDnsStatePath -Force
+    }
+    Start-Sleep -Seconds 2
+    if ($script:fixtureSshKeyHash -and $script:fixtureSshKeyAlias) {
+        try {
+            $serviceUsers = Join-Path $serviceData 'users'
+            foreach ($runtimeDirectory in @(Get-ServiceRuntimeDirectories -ServiceUsersPath $serviceUsers | ForEach-Object { $_.FullName })) {
+                $stagedKeyPath = Join-Path $runtimeDirectory $script:fixtureSshKeyAlias
+                if (-not (Test-Path -LiteralPath $stagedKeyPath -PathType Leaf)) { continue }
+                if ((Get-FileHash -LiteralPath $stagedKeyPath -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $script:fixtureSshKeyHash) {
+                    Remove-Item -LiteralPath $stagedKeyPath -Force -ErrorAction Stop
+                } else {
+                    Add-Failure "SSH staged-key cleanup preserved unexpected content for alias $($script:fixtureSshKeyAlias)."
+                }
+            }
+        } catch { Add-Failure "SSH staged-key cleanup: $($_.Exception.Message)" }
+    }
+    foreach ($route in @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '198.18.0.0/16' -ErrorAction SilentlyContinue)) {
+        try { $route | Remove-NetRoute -Confirm:$false -ErrorAction Stop }
+        catch { Add-Failure "Could not remove exact synthetic route: $($_.Exception.Message)" }
+    }
+    Write-Host 'STCVRC_NATIVE_TARGET_CLEANUP outcome=complete'
+}
 function Assert-LiveSidecarCoreIdentity {
     $state = Invoke-CvrCommand -Command 'get_runtime_state'
     if (([string]$state.mode).ToLowerInvariant() -ne 'sidecar') { throw "Expected the explicitly isolated sidecar mode, got $($state.mode); snapshot=$(Get-NativeStateSnapshot -Phase 'core identity')." }
@@ -1587,7 +1699,7 @@ function Test-RejectedFixture {
 $baselineDefaults = @(Get-DefaultRouteSnapshot)
 $baselineDns = @(Get-PhysicalDnsSnapshot)
 if (@(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '198.18.0.0/16' -ErrorAction SilentlyContinue).Count) { throw 'Clean-runner precondition failed: synthetic route already exists.' }
-$script:cdp=$null; $script:cdpId=0; $script:guiProcess=$null; $script:guiProcessId=0; $script:devtoolsPort=0; $gui=$null; $server=$null
+$script:cdp=$null; $script:cdpId=0; $script:guiProcess=$null; $script:guiProcessId=0; $script:devtoolsPort=0; $gui=$null; $server=$null; $script:guiNativeJob=$null; $script:serverNativeJob=$null
 $devtoolsPort=Get-FreeTcpPort; $script:devtoolsPort=$devtoolsPort; $httpPort=Get-FreeTcpPort
 $dnsPort=[int]$nativePortPlan.coreDnsPort; $profileDnsPort=[int]$nativePortPlan.profileDnsPort; $appDnsPort=[int]$nativePortPlan.appDnsPort
 $script:dnsPort=$dnsPort; $script:profileDnsPort=$profileDnsPort; $script:appDnsPort=$appDnsPort
@@ -1602,14 +1714,145 @@ if (Test-Path -LiteralPath $script:dnsLogPath) { Remove-Item -LiteralPath $scrip
 $serverPath=Join-Path $env:RUNNER_TEMP 'stcvrc-native-fixture-server.py'
 $script:serverStdoutPath=Join-Path $env:RUNNER_TEMP "stcvrc-native-server-$Phase.stdout.log"
 $script:serverStderrPath=Join-Path $env:RUNNER_TEMP "stcvrc-native-server-$Phase.stderr.log"
+$env:STCVRC_NATIVE_SERVER_STDOUT=$script:serverStdoutPath
+$env:STCVRC_NATIVE_SERVER_STDERR=$script:serverStderrPath
 $script:nativeReadyReceiptPath=Join-Path $env:RUNNER_TEMP ("stcvrc-native-ready-" + $Phase + "-" + [Guid]::NewGuid().ToString('N') + ".json")
 if (Test-Path -LiteralPath $script:nativeReadyReceiptPath) { throw 'Refusing a preexisting native UDP readiness receipt.' }
 $env:STCVRC_NATIVE_READY_RECEIPT=$script:nativeReadyReceiptPath
+function Test-CvrNativeServerConhostRow {
+    param([Parameter(Mandatory)][object]$Process,[Parameter(Mandatory)][int]$RootProcessId,[Parameter(Mandatory)][long]$RootStartedFileTimeUtc,[Parameter(Mandatory)][string]$ExpectedConhostPath)
+    try {
+        if([string]$Process.Name -ine 'conhost.exe' -or [uint32]$Process.ParentProcessId -ne [uint32]$RootProcessId -or $Process.CreationDate -isnot [DateTime]){return $false}
+        $actual=[IO.Path]::GetFullPath([string]$Process.ExecutablePath);$expected=[IO.Path]::GetFullPath($ExpectedConhostPath)
+        if(-not [StringComparer]::OrdinalIgnoreCase.Equals($actual,$expected)){return $false}
+        $item=Get-Item -LiteralPath $actual -Force -ErrorAction Stop
+        if(($item.Attributes -band [IO.FileAttributes]::ReparsePoint)-ne 0){return $false}
+        $created=ConvertTo-CvrNativeProcessCreationFileTimeUtc -CreationDate $Process.CreationDate
+        return ([long]$created -ge ([long]$RootStartedFileTimeUtc-10))
+    }catch{return $false}
+}
+
+function Assert-CvrNativeServerJobIdentity {
+    param(
+        [Parameter(Mandatory)][object]$NativeProcess,
+        [Parameter(Mandatory)][object]$Receipt,
+        [Parameter(Mandatory)][string]$ExpectedPythonPath,
+        [Parameter(Mandatory)][string]$ExpectedPythonSha256
+    )
+    $rootPid = [int]$NativeProcess.Job.RootProcessId
+    if ($rootPid -le 0 -or [int]$Receipt.serverPid -ne $rootPid) {
+        throw 'Native fixture readiness receipt is not bound to the contained server process.'
+    }
+    $jobSnapshot = Get-CvrNativeJobProcessSnapshot -NativeProcess $NativeProcess
+    $rootExited = [bool]$jobSnapshot.RootExited
+    $active = [uint64]$jobSnapshot.ActiveProcesses
+    if ($rootExited -or $active -ne 1 -or $active -eq [uint32]::MaxValue) {
+        $failureReason = 'unknown'
+        $jobQuery = 'unknown'
+        switch -CaseSensitive ([string]$jobSnapshot.FailureReason) {
+            'none' { $failureReason = 'none'; $jobQuery = 'ok' }
+            'job-query' { $failureReason = 'job-query'; $jobQuery = 'failed' }
+        }
+        $receiptRootPidMatch = ([int]$Receipt.serverPid -eq $rootPid)
+        $pidListStatus='unknown';$pidListStable=$false;$pidListCount=0;$pidListAssigned=0;$pidListRootOccurrences=0
+        $rootIdentity=$false;$rootCreationTime=$false;$extraParentInList=$false;$extraCreationTime=$false;$extraIdentityReverified=$false
+        $pinnedPythonExtras=0;$systemConhostExtras=0;$otherExtras=0;$unknownExtras=0
+        try {
+            $pidListBefore=Get-CvrNativeJobProcessIdSnapshot -NativeProcess $NativeProcess
+            switch -CaseSensitive ([string]$pidListBefore.FailureReason) {
+                'none' {$pidListStatus='complete'} 'job-query' {$pidListStatus='job-query'} 'incomplete' {$pidListStatus='incomplete'}
+                'invalid' {$pidListStatus='invalid'} 'race' {$pidListStatus='race'} 'root-exited' {$pidListStatus='root-exited'} 'root-missing' {$pidListStatus='root-missing'} default {$pidListStatus='unknown'}
+            }
+            if ([bool]$pidListBefore.Complete -and [bool]$pidListBefore.Stable) {
+                $diagIds=@($pidListBefore.ProcessIds | ForEach-Object {[uint32]$_});$pidListCount=$diagIds.Count;$pidListAssigned=[int]$pidListBefore.AssignedCount;$pidListRootOccurrences=[int]$pidListBefore.RootOccurrences
+                if ($diagIds.Count -gt 0 -and $diagIds.Count -eq [int]$pidListBefore.ListCount -and $diagIds.Count -eq [int]$pidListBefore.AssignedCount -and [uint64]$diagIds.Count -eq $active -and ($diagIds -contains [uint32]$rootPid) -and $pidListRootOccurrences -eq 1) {
+                    $diagFilter=[String]::Join(' OR ',@($diagIds | ForEach-Object { 'ProcessId='+[string][uint32]$_ }))
+                    $diagRows=@(Get-CimInstance -ClassName Win32_Process -Filter $diagFilter -OperationTimeoutSec 5 -ErrorAction Stop);$diagRowsByPid=@{};$diagDuplicateRows=$false
+                    foreach($diagRow in $diagRows){$diagRowPid=[uint32]$diagRow.ProcessId;if($diagRowsByPid.ContainsKey($diagRowPid)){$diagDuplicateRows=$true}else{$diagRowsByPid[$diagRowPid]=$diagRow}}
+                    if(-not $diagDuplicateRows -and $diagRows.Count -eq $diagIds.Count -and $diagRowsByPid.ContainsKey([uint32]$rootPid)){
+                        $diagRootRow=$diagRowsByPid[[uint32]$rootPid];$candidateRootIdentity=$false;$candidateRootTime=$false;$diagRootCreated=[long]0
+                        try{$diagRootPath=[IO.Path]::GetFullPath([string]$diagRootRow.ExecutablePath);$diagExpectedPython=[IO.Path]::GetFullPath($ExpectedPythonPath);$diagRootItem=Get-Item -LiteralPath $diagRootPath -Force -ErrorAction Stop
+                            $candidateRootIdentity=([string]$diagRootRow.Name -ieq 'python.exe' -and (($diagRootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) -and [StringComparer]::OrdinalIgnoreCase.Equals($diagRootPath,$diagExpectedPython) -and (Get-FileHash -LiteralPath $diagRootPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -ceq $ExpectedPythonSha256.ToLowerInvariant())
+                            if($diagRootRow.CreationDate -is [DateTime]){$diagRootCreated=ConvertTo-CvrNativeProcessCreationFileTimeUtc -CreationDate $diagRootRow.CreationDate;$candidateRootTime=([Math]::Abs([long]$diagRootCreated-[long]$NativeProcess.Job.StartedUtc.ToFileTimeUtc()) -le 10)}
+                        }catch{}
+                        $candidateParentInList=$true;$candidateCreationTime=$true;$candidatePython=0;$candidateConhost=0;$candidateOther=0;$candidateUnknown=0;$diagConhostExpected=[IO.Path]::GetFullPath((Join-Path $env:SystemRoot 'System32\conhost.exe'))
+                        foreach($diagId in $diagIds){
+                            if([uint32]$diagId -eq [uint32]$rootPid){continue}
+                            if(-not $diagRowsByPid.ContainsKey([uint32]$diagId)){$candidateUnknown++;$candidateParentInList=$false;$candidateCreationTime=$false;continue}
+                            $diagChild=$diagRowsByPid[[uint32]$diagId];$diagParentInList=$false;$diagChildTime=$false;try{$diagParentInList=([uint32]$diagChild.ParentProcessId -eq [uint32]$rootPid)}catch{}
+                            if($diagChild.CreationDate -is [DateTime]){try{$diagChildCreated=ConvertTo-CvrNativeProcessCreationFileTimeUtc -CreationDate $diagChild.CreationDate;$diagChildTime=([long]$diagChildCreated -ge ([long]$diagRootCreated-10))}catch{}};if(-not $diagParentInList){$candidateParentInList=$false};if(-not $diagChildTime){$candidateCreationTime=$false}
+                            $diagChildPath='';$diagChildNoReparse=$false;try{$diagChildPath=[IO.Path]::GetFullPath([string]$diagChild.ExecutablePath);$diagChildItem=Get-Item -LiteralPath $diagChildPath -Force -ErrorAction Stop;$diagChildNoReparse=(($diagChildItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0)}catch{}
+                            if([string]$diagChild.Name -ieq 'python.exe' -and $diagChildNoReparse -and [StringComparer]::OrdinalIgnoreCase.Equals($diagChildPath,$diagExpectedPython) -and $diagParentInList -and $diagChildTime){try{if((Get-FileHash -LiteralPath $diagChildPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -ceq $ExpectedPythonSha256.ToLowerInvariant()){$candidatePython++}else{$candidateOther++}}catch{$candidateUnknown++}}
+                            elseif((Test-CvrNativeServerConhostRow -Process $diagChild -RootProcessId $rootPid -RootStartedFileTimeUtc ([long]$NativeProcess.Job.StartedUtc.ToFileTimeUtc()) -ExpectedConhostPath $diagConhostExpected) -and $diagParentInList -and $diagChildTime){$candidateConhost++}else{$candidateOther++}
+                        }
+                        $pidListAfter=Get-CvrNativeJobProcessIdSnapshot -NativeProcess $NativeProcess;$afterIds=@($pidListAfter.ProcessIds | ForEach-Object {[uint32]$_})
+                        $sameIds=([bool]$pidListAfter.Complete -and [bool]$pidListAfter.Stable -and $afterIds.Count -eq $diagIds.Count -and [int]$pidListAfter.AssignedCount -eq $pidListAssigned -and [int]$pidListAfter.ListCount -eq $pidListCount -and [int]$pidListAfter.RootOccurrences -eq 1 -and [uint32]$pidListAfter.ActiveBefore -eq [uint32]$pidListBefore.ActiveBefore -and [uint32]$pidListAfter.ActiveAfter -eq [uint32]$pidListBefore.ActiveAfter)
+                        if($sameIds){foreach($diagId in $diagIds){if($afterIds -notcontains [uint32]$diagId){$sameIds=$false;break}}}
+                        if($sameIds -and $active -eq 2 -and $candidateConhost -eq 1 -and $candidateOther -eq 0 -and $candidateUnknown -eq 0){
+                            $verifyFilter=[String]::Join(' OR ',@($diagIds | ForEach-Object {'ProcessId='+[string][uint32]$_}))
+                            $verifyRows=@(Get-CimInstance -ClassName Win32_Process -Filter $verifyFilter -OperationTimeoutSec 5 -ErrorAction Stop);$verifyByPid=@{};$dup=$false
+                            foreach($vrow in $verifyRows){$vpid=[uint32]$vrow.ProcessId;if($verifyByPid.ContainsKey($vpid)){$dup=$true}else{$verifyByPid[$vpid]=$vrow}}
+                            $vroot=$false;$vchild=$false
+                            if(-not $dup -and $verifyRows.Count -eq 2 -and $verifyByPid.ContainsKey([uint32]$rootPid)){
+                                $vr=$verifyByPid[[uint32]$rootPid]
+                                try{$vpath=[IO.Path]::GetFullPath([string]$vr.ExecutablePath);$ve=[IO.Path]::GetFullPath($ExpectedPythonPath);$vi=Get-Item -LiteralPath $vpath -Force -ErrorAction Stop
+                                    $vt=$false;if($vr.CreationDate -is [DateTime]){$vc=ConvertTo-CvrNativeProcessCreationFileTimeUtc -CreationDate $vr.CreationDate;$vt=([Math]::Abs([long]$vc-[long]$NativeProcess.Job.StartedUtc.ToFileTimeUtc()) -le 10)}
+                                    $vroot=([string]$vr.Name -ieq 'python.exe' -and (($vi.Attributes -band [IO.FileAttributes]::ReparsePoint)-eq 0) -and [StringComparer]::OrdinalIgnoreCase.Equals($vpath,$ve) -and (Get-FileHash -LiteralPath $vpath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -ceq $ExpectedPythonSha256.ToLowerInvariant() -and $vt)
+                                }catch{}
+                                $childId=@($diagIds | Where-Object {[uint32]$_ -ne [uint32]$rootPid})
+                                if($childId.Count -eq 1 -and $verifyByPid.ContainsKey([uint32]$childId[0])){$vchild=Test-CvrNativeServerConhostRow -Process $verifyByPid[[uint32]$childId[0]] -RootProcessId $rootPid -RootStartedFileTimeUtc ([long]$NativeProcess.Job.StartedUtc.ToFileTimeUtc()) -ExpectedConhostPath $diagConhostExpected}
+                            }
+                            $last=Get-CvrNativeJobProcessIdSnapshot -NativeProcess $NativeProcess;$lastIds=@($last.ProcessIds | ForEach-Object {[uint32]$_})
+                            $lastSame=([bool]$last.Complete -and [bool]$last.Stable -and $lastIds.Count -eq 2 -and [int]$last.ListCount -eq 2 -and [int]$last.AssignedCount -eq 2 -and [int]$last.RootOccurrences -eq 1 -and [uint32]$last.ActiveBefore -eq 2 -and [uint32]$last.ActiveAfter -eq 2)
+                            if($lastSame){foreach($diagId in $diagIds){if($lastIds -notcontains [uint32]$diagId){$lastSame=$false;break}}}
+                            $lastJob=Get-CvrNativeJobProcessSnapshot -NativeProcess $NativeProcess
+                            $extraIdentityReverified=($vroot -and $vchild -and $lastSame -and -not [bool]$lastJob.RootExited -and [uint64]$lastJob.ActiveProcesses -eq 2 -and [string]$lastJob.FailureReason -ceq 'none')
+                        }
+                        if($sameIds -and $extraIdentityReverified){$pidListStable=$true;$pidListStatus='complete';$rootIdentity=$candidateRootIdentity;$rootCreationTime=$candidateRootTime;$extraParentInList=$candidateParentInList;$extraCreationTime=$candidateCreationTime;$pinnedPythonExtras=$candidatePython;$systemConhostExtras=$candidateConhost;$otherExtras=$candidateOther;$unknownExtras=$candidateUnknown}else{$pidListStatus='race';$unknownExtras=[Math]::Max(0,$diagIds.Count-1)}
+                    }else{$pidListStatus='cim-query';$unknownExtras=[Math]::Max(0,$diagIds.Count-1)}
+                }else{$pidListStatus='root-missing';$unknownExtras=[Math]::Max(0,$diagIds.Count-1)}
+            }else{$pidListCount=[int]$pidListBefore.ListCount;$pidListAssigned=[int]$pidListBefore.AssignedCount;$pidListRootOccurrences=[int]$pidListBefore.RootOccurrences}
+        }catch{
+            if($pidListStatus -ceq 'complete'){$pidListStatus='cim-query'}else{$pidListStatus='unknown'};$pidListStable=$false;$rootIdentity=$false;$rootCreationTime=$false;$extraParentInList=$false;$extraCreationTime=$false;$pinnedPythonExtras=0;$systemConhostExtras=0;$otherExtras=0
+            if($pidListCount -gt 1){$unknownExtras=$pidListCount-1}
+        }
+        $acceptedConhost=($active -eq 2 -and [string]$jobSnapshot.FailureReason -ceq 'none' -and $pidListStatus -ceq 'complete' -and $pidListStable -and $pidListCount -eq 2 -and $pidListAssigned -eq 2 -and $pidListRootOccurrences -eq 1 -and $rootIdentity -and $rootCreationTime -and $extraParentInList -and $extraCreationTime -and $extraIdentityReverified -and $pinnedPythonExtras -eq 0 -and $systemConhostExtras -eq 1 -and $otherExtras -eq 0 -and $unknownExtras -eq 0)
+        try { Write-Host ("STCVRC_DIAG native-server-job-root rootExited={0} activeProcesses={1} jobQuery={2} failure={3} receiptRootPidMatch={4} pidListStatus={5} pidListStable={6} assigned={7} listed={8} rootOccurrences={9} rootIdentity={10} rootCreationTime={11} extraParentInList={12} extraCreationTime={13} extraIdentityReverified={14} acceptedConhost={15} pinnedPythonExtras={16} systemConhostExtras={17} otherExtras={18} unknownExtras={19}" -f $rootExited.ToString().ToLowerInvariant(),$active,$jobQuery,$failureReason,$receiptRootPidMatch.ToString().ToLowerInvariant(),$pidListStatus,$pidListStable.ToString().ToLowerInvariant(),$pidListAssigned,$pidListCount,$pidListRootOccurrences,$rootIdentity.ToString().ToLowerInvariant(),$rootCreationTime.ToString().ToLowerInvariant(),$extraParentInList.ToString().ToLowerInvariant(),$extraCreationTime.ToString().ToLowerInvariant(),$extraIdentityReverified.ToString().ToLowerInvariant(),$acceptedConhost.ToString().ToLowerInvariant(),$pinnedPythonExtras,$systemConhostExtras,$otherExtras,$unknownExtras) } catch {}
+        if(-not $acceptedConhost){throw 'Native fixture server Job Object does not prove the expected live root.'}
+    }
+    $rows = @(Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$rootPid" -OperationTimeoutSec 5 -ErrorAction Stop)
+    if ($rows.Count -ne 1 -or [int]$rows[0].ProcessId -ne $rootPid -or [string]$rows[0].Name -ine 'python.exe') {
+        throw 'Native fixture server process identity is unavailable.'
+    }
+    $actualPath = [IO.Path]::GetFullPath([string]$rows[0].ExecutablePath)
+    $expectedPath = [IO.Path]::GetFullPath($ExpectedPythonPath)
+    $item = Get-Item -LiteralPath $actualPath -Force -ErrorAction Stop
+    if ((($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or
+        -not [StringComparer]::OrdinalIgnoreCase.Equals($actualPath,$expectedPath)) {
+        throw 'Native fixture server executable path differs from the selected runner Python.'
+    }
+    $actualSha = (Get-FileHash -LiteralPath $actualPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+    if ($actualSha -cne $ExpectedPythonSha256.ToLowerInvariant()) {
+        throw 'Native fixture server executable digest changed after launch.'
+    }
+    if ($rows[0].CreationDate -isnot [DateTime]) {
+        throw 'Native fixture server CIM creation time is not a .NET DateTime.'
+    }
+    $actualCreated = ConvertTo-CvrNativeProcessCreationFileTimeUtc -CreationDate $rows[0].CreationDate
+    $expectedCreated = [long]$NativeProcess.Job.StartedUtc.ToFileTimeUtc()
+    $createdDifference = [Math]::Abs($actualCreated - $expectedCreated)
+    if ($createdDifference -gt 10) {
+        throw 'Native fixture server creation time differs from its Job Object root.'
+    }
+    Write-Host "STCVRC_NATIVE_SERVER_READY role=fixture-server identity=verified activeProcesses=$active creationDeltaTicks=$createdDifference result=PASS"
+}
 foreach ($path in @($script:serverStdoutPath,$script:serverStderrPath)) {
     if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
 }
 $serverCode=@'
 import json, os, socket, sys, tempfile, threading
+sys.stdout = open(os.environ['STCVRC_NATIVE_SERVER_STDOUT'], 'w', encoding='utf-8', buffering=1)
+sys.stderr = open(os.environ['STCVRC_NATIVE_SERVER_STDERR'], 'w', encoding='utf-8', buffering=1)
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
 sys.path.insert(0, os.path.dirname(os.environ["STCVRC_NATIVE_UDP_PORTS_SCRIPT"]))
@@ -1721,7 +1964,7 @@ def dns_server(sock,label):
 threading.Thread(target=dns_server,args=(dns_sockets["profileDnsPort"],"profile"),daemon=True).start()
 threading.Thread(target=dns_server,args=(dns_sockets["appDnsPort"],"app"),daemon=True).start()
 threading.Thread(target=dns_server,args=(dns_sockets["subscriptionDnsPort"],"subscription"),daemon=True).start()
-receipt={"schemaVersion":1}
+receipt={"schemaVersion":1,"serverPid":os.getpid()}
 for name in ("coreDnsPort","profileDnsPort","appDnsPort","subscriptionDnsPort"):
     receipt[name]=int(native_plan[name])
 receipt_path=Path(READY_RECEIPT)
@@ -1749,11 +1992,19 @@ $env:STCVRC_NATIVE_PROXY_PORT_B=[string]$proxyPortB
 $env:STCVRC_NATIVE_SUBSCRIPTION_DNS_STATE=$script:subscriptionDnsStatePath
 $env:STCVRC_NATIVE_DNS_LOG=$script:dnsLogPath
 $python=(Get-Command python.exe -ErrorAction Stop).Source
-$serverArgs=@('-u', ('"' + $serverPath + '"'))
-$server=Start-Process -FilePath $python -ArgumentList $serverArgs -PassThru -WindowStyle Hidden -RedirectStandardOutput $script:serverStdoutPath -RedirectStandardError $script:serverStderrPath
-$script:serverProcess=$server
+$python = [IO.Path]::GetFullPath($python)
+$pythonItem = Get-Item -LiteralPath $python -Force -ErrorAction Stop
+if ((($pythonItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { throw 'Selected runner Python path is a reparse point.' }
+$pythonSha = (Get-FileHash -LiteralPath $python -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+if ($pythonSha -notmatch '^[0-9a-f]{64}$') { throw 'Selected runner Python identity is invalid.' }
+$serverWatch = [Diagnostics.Stopwatch]::StartNew()
+$script:serverNativeJob = Start-CvrNativeJobProcess -Role 'fixture-server' -FilePath $python -ExpectedSha256 $pythonSha -ArgumentList @('-u',$serverPath) -WorkingDirectory (Get-Location).ProviderPath -DeadlineWatch $serverWatch -DeadlineMilliseconds 600000 -CleanupTimeoutMilliseconds 10000
 try {
+    $server = [Diagnostics.Process]::GetProcessById([int]$script:serverNativeJob.Job.RootProcessId)
+    $script:serverProcess = $server
     $nativePortPlan = Wait-StcvrcNativePortPlanReady -PlanPath $env:STCVRC_NATIVE_PORT_PLAN -ReceiptPath $script:nativeReadyReceiptPath -Process $server -TimeoutSeconds 10
+    $serverReceipt = Get-Content -LiteralPath $script:nativeReadyReceiptPath -Raw | ConvertFrom-Json -ErrorAction Stop
+    Assert-CvrNativeServerJobIdentity -NativeProcess $script:serverNativeJob -Receipt $serverReceipt -ExpectedPythonPath $python -ExpectedPythonSha256 $pythonSha
     $dnsPort = [int]$nativePortPlan.coreDnsPort
     $profileDnsPort = [int]$nativePortPlan.profileDnsPort
     $appDnsPort = [int]$nativePortPlan.appDnsPort
@@ -1770,8 +2021,12 @@ try {
         Install-CvrRecoveryService -CorePreimagePath $RecoveryServiceCorePreimagePath
     }
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=$devtoolsPort"
-    $gui=Start-Process -FilePath $guiPath -PassThru -WindowStyle Normal
+    $guiRole = "gui-$expectedVersion"
+    $guiWatch = [Diagnostics.Stopwatch]::StartNew()
+    $script:guiNativeJob = Start-CvrNativeJobProcess -Role $guiRole -FilePath $guiPath -ExpectedSha256 $expectedGuiSha -ArgumentList @() -WorkingDirectory (Get-Location).ProviderPath -DeadlineWatch $guiWatch -DeadlineMilliseconds 600000 -CleanupTimeoutMilliseconds 10000 -VisibleWindow
+    $gui = [Diagnostics.Process]::GetProcessById([int]$script:guiNativeJob.Job.RootProcessId)
     $script:guiProcess=$gui; $script:guiProcessId=[int]$gui.Id
+    $windowWatch=[Diagnostics.Stopwatch]::StartNew()
     $deadline=[DateTime]::UtcNow.AddSeconds(40); $windowReady=$false
     while ([DateTime]::UtcNow -lt $deadline) {
         $gui.Refresh()
@@ -1779,7 +2034,29 @@ try {
         if ($gui.MainWindowHandle -ne [IntPtr]::Zero -and -not [string]::IsNullOrWhiteSpace($gui.MainWindowTitle)) { $windowReady=$true; break }
         Start-Sleep -Milliseconds 500
     }
-    if (-not $windowReady) { throw 'Installed CVR GUI did not expose a native window on windows-2022.' }
+    if (-not $windowReady) {
+        $diagnosticProcessAlive='unknown'; $diagnosticSessionMatch='unknown'; $diagnosticHandlePresent='unknown'; $diagnosticTitlePresent='unknown'
+        try {
+            $gui.Refresh()
+            if ($gui.HasExited) { $diagnosticProcessAlive='false' } else { $diagnosticProcessAlive='true' }
+        } catch {}
+        if ($diagnosticProcessAlive -eq 'true') {
+            try {
+                $currentProcess=[Diagnostics.Process]::GetCurrentProcess()
+                try {
+                    if ([int]$gui.SessionId -eq [int]$currentProcess.SessionId) { $diagnosticSessionMatch='same' } else { $diagnosticSessionMatch='different' }
+                } finally { $currentProcess.Dispose() }
+            } catch {}
+            try {
+                if ($gui.MainWindowHandle -ne [IntPtr]::Zero) { $diagnosticHandlePresent='true' } else { $diagnosticHandlePresent='false' }
+            } catch {}
+            try {
+                if ([string]::IsNullOrWhiteSpace($gui.MainWindowTitle)) { $diagnosticTitlePresent='false' } else { $diagnosticTitlePresent='true' }
+            } catch {}
+        }
+        Write-Host (Get-CvrNativeGuiWindowTimeoutDiagnostic -ProcessAlive $diagnosticProcessAlive -SessionMatch $diagnosticSessionMatch -HandlePresent $diagnosticHandlePresent -TitlePresent $diagnosticTitlePresent -ElapsedMilliseconds ([long]$windowWatch.ElapsedMilliseconds))
+        throw 'Installed CVR GUI did not expose a native window on windows-2022.'
+    }
     Write-Host "Native GUI window shown: $($gui.MainWindowTitle); pid=$($gui.Id)."
     $target=$null; $deadline=[DateTime]::UtcNow.AddSeconds(35)
     while ([DateTime]::UtcNow -lt $deadline) {
@@ -1788,10 +2065,20 @@ try {
     }
     if (-not $target) { throw 'GUI WebView2 DevTools page was unavailable; real Tauri commands cannot be asserted.' }
     $script:cdp=[Net.WebSockets.ClientWebSocket]::new()
-    $null = $script:cdp.ConnectAsync([Uri]$target.webSocketDebuggerUrl,[Threading.CancellationToken]::None).GetAwaiter().GetResult()
-    $deadline=[DateTime]::UtcNow.AddSeconds(15); $ipcReady=$false
-    while ([DateTime]::UtcNow -lt $deadline) { try { $null=Invoke-CvrCommand -Command 'get_runtime_state'; $ipcReady=$true; break } catch { Start-Sleep -Milliseconds 500 } }
-    if (-not $ipcReady) { throw 'Visible GUI did not expose functioning Tauri commands over WebView2.' }
+    Connect-CvrWebSocketWithDeadline -Socket $script:cdp -Uri ([Uri]$target.webSocketDebuggerUrl) -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(20))
+    $deadline=[DateTime]::UtcNow.AddSeconds(15); $ipcReady=$false; $ipcFailureReason='command-error'
+    while ([DateTime]::UtcNow -lt $deadline) {
+        try {
+            $null=Invoke-CvrCommand -Command 'get_runtime_state' -DeadlineUtc $deadline
+            $ipcReady=$true
+            break
+        } catch {
+            if ($_.Exception -is [TimeoutException]) { $ipcFailureReason='timeout' } else { $ipcFailureReason='command-error' }
+            $remainingMs=($deadline-[DateTime]::UtcNow).TotalMilliseconds
+            if ($remainingMs -gt 0) { Start-Sleep -Milliseconds ([int][Math]::Min(500,[Math]::Ceiling($remainingMs))) }
+        }
+    }
+    if (-not $ipcReady) { throw "Visible GUI did not expose functioning Tauri commands over WebView2 (stage=webview-ipc reason=$ipcFailureReason)." }
 
     if ($Phase -eq 'seed') {
         try {
@@ -1950,42 +2237,29 @@ try {
         if ($script:cdp.State -eq [Net.WebSockets.WebSocketState]::Open) {
             try {
                 [void](Invoke-CvrCommand -Command 'patch_verge_config' -Payload @{ payload=@{ enable_tun_mode=$false } })
-                [void](Invoke-CvrCommand -Command 'uninstall_service')
                 Request-CvrGuiExit
             } catch { Add-Failure "Tauri runtime cleanup: $($_.Exception.Message)" }
         }
     }
 } catch {
-    Add-Failure "Native setup or GUI/CDP blocker: $($_.Exception.Message)"
+    if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) {
+        $closureRole = if ($script:guiNativeJob) { $script:guiNativeJob.Role } else { 'fixture-server' }
+        $null = Set-CvrNativeProcessTreeClosureFailure -ErrorValue $_ -Role $closureRole
+        Add-Failure 'Native setup or GUI/CDP blocker: process-tree closure is unconfirmed.'
+    } else {
+        Add-Failure "Native setup or GUI/CDP blocker: $($_.Exception.Message)"
+    }
 } finally {
     if ($script:cdp) {
-        try { if ($script:cdp.State -eq [Net.WebSockets.WebSocketState]::Open) { $script:cdp.CloseAsync([Net.WebSockets.WebSocketCloseStatus]::NormalClosure,'complete',[Threading.CancellationToken]::None).GetAwaiter().GetResult() } }
+        try { if ($script:cdp.State -eq [Net.WebSockets.WebSocketState]::Open) { Close-CvrWebSocketWithDeadline -Socket $script:cdp -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(3)) } }
         catch { Add-Failure "WebView2 cleanup: $($_.Exception.Message)" }
         $script:cdp.Dispose()
     }
-    if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) { Stop-Service -Name $serviceName -Force -ErrorAction SilentlyContinue; & sc.exe delete $serviceName | Out-Null }
-    if ($gui -and -not $gui.HasExited) { & taskkill.exe /PID $gui.Id /T /F | Out-Null }
-    foreach ($name in @('clash-verge','clash-verge-service','verge-mihomo','verge-mihomo-alpha')) { Get-Process -Name $name -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
-    if ($server -and -not $server.HasExited) { Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue }
-    if (Test-Path -LiteralPath $script:subscriptionDnsStatePath) { Remove-Item -LiteralPath $script:subscriptionDnsStatePath -Force }
-    Start-Sleep -Seconds 2
-    if ($script:fixtureSshKeyHash -and $script:fixtureSshKeyAlias) {
-        try {
-            $serviceUsers = Join-Path $serviceData 'users'
-            foreach ($runtimeDirectory in @(Get-ServiceRuntimeDirectories -ServiceUsersPath $serviceUsers | ForEach-Object { $_.FullName })) {
-                $stagedKeyPath = Join-Path $runtimeDirectory $script:fixtureSshKeyAlias
-                if (-not (Test-Path -LiteralPath $stagedKeyPath -PathType Leaf)) { continue }
-                if ((Get-FileHash -LiteralPath $stagedKeyPath -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $script:fixtureSshKeyHash) {
-                    Remove-Item -LiteralPath $stagedKeyPath -Force -ErrorAction Stop
-                } else {
-                    Add-Failure "SSH staged-key cleanup preserved unexpected content for alias $($script:fixtureSshKeyAlias)."
-                }
-            }
-        } catch { Add-Failure "SSH staged-key cleanup: $($_.Exception.Message)" }
-    }
+    Invoke-CvrNativeTargetCleanup
+    if ($gui) { try { $gui.Dispose() } catch { Add-Failure 'GUI process handle disposal failed.' } }
+    if ($server) { try { $server.Dispose() } catch { Add-Failure 'Synthetic server process handle disposal failed.' } }
     if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) { Add-Failure 'Temporary CVR service remained after cleanup.' }
     foreach ($name in @('clash-verge','clash-verge-service','verge-mihomo','verge-mihomo-alpha')) { if (Get-Process -Name $name -ErrorAction SilentlyContinue) { Add-Failure "Temporary process remained: $name" } }
-    foreach ($route in @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '198.18.0.0/16' -ErrorAction SilentlyContinue)) { try { $route | Remove-NetRoute -Confirm:$false -ErrorAction Stop } catch { Add-Failure "Could not remove exact synthetic route: $($_.Exception.Message)" } }
     try { Assert-SystemRoutesRemainScoped -OriginalDefaults $baselineDefaults -OriginalDns $baselineDns -Phase 'native cleanup' } catch { Add-Failure $_.Exception.Message }
 }
 $summary=@(
@@ -2004,4 +2278,14 @@ $summary=@(
 if ($failures.Count) { $summary += "- Result: FAIL ($($failures.Count) assertion(s))."; $summary += $failures | ForEach-Object { "- Failure: $_" } }
 else { $summary += '- Result: PASS.' }
 Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summary
+$script:nativePhaseWatch.Stop()
+$phaseOutcome = if ($failures.Count) { 'failure' } else { 'success' }
+$phaseExitCode = if ($failures.Count) { 1 } else { 0 }
+Write-Host (New-CvrNativeDiagnosticLine -Phase $Phase -Event 'finish' -Stage 'phase' -ElapsedMs $script:nativePhaseWatch.ElapsedMilliseconds -Outcome $phaseOutcome -ExitCode $phaseExitCode -TimedOut ([bool]$script:nativeWaitTimedOut))
+if ($script:nativeProcessTreeClosureUnconfirmed) {
+    if ($script:nativeProcessTreeClosureFailure -is [Stcvrc.CvrNativeProcessException] -and -not [bool]$script:nativeProcessTreeClosureFailure.TreeStopped) {
+        throw $script:nativeProcessTreeClosureFailure
+    }
+    throw (New-CvrNativeProcessException -Role 'fixture-server' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false)
+}
 if ($failures.Count) { throw "Native Windows acceptance failed: $($failures -join ' | ')" }

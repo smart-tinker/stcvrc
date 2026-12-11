@@ -60,6 +60,7 @@ if ($null -eq $vcRuntime -or [int]$vcRuntime.Installed -ne 1) {
 if (-not $env:APPDATA -or -not $env:PR_SOURCE -or -not $env:CUSTOM_CORE) { throw 'Required runner paths are missing.' }
 . (Join-Path $env:PR_SOURCE 'tools\network-lab\windows_core_preimage_paths.ps1')
 . (Join-Path $PSScriptRoot 'windows_core_identity.ps1')
+. (Join-Path $PSScriptRoot 'windows_native_waits.ps1')
 $legacyStateTransactionScript = Join-Path $PSScriptRoot 'windows_legacy_state_transaction.ps1'
 if (-not (Test-Path -LiteralPath $legacyStateTransactionScript -PathType Leaf)) { throw 'The shared legacy-state transaction helper is missing.' }
 . $legacyStateTransactionScript
@@ -168,8 +169,9 @@ function Invoke-CvrInstallerAction {
     $started = [DateTime]::UtcNow
     try {
         $installer = $installerPaths[$Version]
-        $process = Start-Process -FilePath $installer -ArgumentList $Arguments -Wait -PassThru -WindowStyle Hidden
-        if ($process.ExitCode -ne 0) { throw "CVR $Version installer exited with code $($process.ExitCode)." }
+        $release = @($manifest.releases | Where-Object { [string]$_.version -ceq $Version })
+        if ($release.Count -ne 1) { throw (New-CvrNativeProcessException -Role "installer-$Version" -Reason 'identity-mismatch' -TreeStopped $true -TimedOut $false) }
+        $installerResult = Invoke-CvrNativeJobProcess -Role "installer-$Version" -FilePath $installer -ExpectedSha256 ([string]$release[0].assets.installer.sha256) -ArgumentList $Arguments -WorkingDirectory (Split-Path -Parent $installer) -OperationTimeoutMilliseconds 120000 -CleanupTimeoutMilliseconds 10000
         $directory = Get-InstalledCvrDirectory -ExpectedVersion $Version
         Assert-NoService
         Assert-NoCvrProcesses
@@ -178,6 +180,7 @@ function Invoke-CvrInstallerAction {
         $script:phaseBoundaries.Add([PSCustomObject]@{ phase="installer-$Version"; startUtc=$started; endUtc=[DateTime]::UtcNow })
     }
 }
+
 
 
 function Get-CvrServiceInstallHelper {
@@ -268,12 +271,7 @@ function Restore-CvrCorePairPreimage {
         $serviceRestoreStage = 'helper lookup'
         $helper = Get-CvrServiceInstallHelper -Version $HelperVersion
         $serviceRestoreStage = 'helper core restore'
-        $output = & $helper.path --install-core $entry.backup --sha256 $entry.sha256 2>&1
-        $exitCode = $LASTEXITCODE
-        if ($exitCode -ne 0) {
-            $serviceRestoreDiagnostic = "helper exit=$exitCode"
-            throw "version-pinned helper exit $exitCode"
-        }
+        $null = Invoke-CvrPinnedNativeHelper -Version $HelperVersion -FilePath $helper.path -ExpectedSha256 $helper.sha256 -ArgumentList @('--install-core',[string]$entry.backup,'--sha256',[string]$entry.sha256) -OperationTimeoutMilliseconds 60000 -CleanupTimeoutMilliseconds 10000
         $serviceRestoreStage = 'service core content verification'
         if (-not (Test-Path -LiteralPath $entry.path -PathType Leaf)) {
             $serviceRestoreDiagnostic = 'service core destination missing after helper'
@@ -297,6 +295,7 @@ function Restore-CvrCorePairPreimage {
             throw 'service core ACL mismatch'
         }
     } catch {
+        if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) { throw $_.Exception }
         if (-not $serviceRestoreDiagnostic) {
             $failure = [string]$_.Exception.Message
             $serviceRestoreDiagnostic = if ($failure -match '^service core preimage backup validation failed at ') {
@@ -368,8 +367,13 @@ function Invoke-CvrOverlayReinstallAction {
     $started = [DateTime]::UtcNow
     $guiPath = Join-Path $InstallDirectory 'clash-verge.exe'
     $gui = $null
-    $installerProcess = $null
+    $guiNative = $null
+    $installerNative = $null
+    $installerWatch = $null
     $overlayInterval = $null
+    $treeCleanupFailure = $null
+    $otherCleanupFailure = $null
+    $overlayDiagnosticStage = 'setup'
     try {
         if (-not (Test-Path -LiteralPath $guiPath -PathType Leaf)) { throw 'Pinned CVR 2.5.10 GUI is missing before overlay.' }
         $expectedGuiSha = ([string]$env:CVR_2510_GUI_SHA256).ToLowerInvariant()
@@ -380,79 +384,136 @@ function Invoke-CvrOverlayReinstallAction {
 
         $overlayInterval = [PSCustomObject]@{ phase='overlay'; startUtc=$started; endUtc=[DateTime]::MaxValue }
         $script:overlayIntervals.Add($overlayInterval)
-        $gui = Start-Process -FilePath $guiPath -PassThru
+        $installerWatch = [Diagnostics.Stopwatch]::StartNew()
+        $guiNative = Start-CvrNativeJobProcess -Role 'gui-2.5.10' -FilePath $guiPath -ExpectedSha256 $expectedGuiSha -ArgumentList @() -WorkingDirectory (Get-Location).ProviderPath -DeadlineWatch $installerWatch -DeadlineMilliseconds 120000 -CleanupTimeoutMilliseconds 10000 -VisibleWindow
+        $gui = [Diagnostics.Process]::GetProcessById([int]$guiNative.Job.RootProcessId)
         if (-not (Get-Process -Id $gui.Id -ErrorAction SilentlyContinue)) { throw 'Pinned CVR GUI process exited before overlay started.' }
-        $guiRecord = Get-CimInstance Win32_Process -Filter "ProcessId = $($gui.Id)" -ErrorAction SilentlyContinue
+        $guiRecord = Get-CimInstance Win32_Process -Filter "ProcessId = $($gui.Id)" -OperationTimeoutSec 5 -ErrorAction Stop
         if (-not $guiRecord -or -not $guiRecord.ExecutablePath) { throw 'Could not verify the running CVR GUI executable path.' }
         $actualGuiPath = [IO.Path]::GetFullPath([string]$guiRecord.ExecutablePath).TrimEnd([char]92)
         $expectedGuiPath = [IO.Path]::GetFullPath($guiPath).TrimEnd([char]92)
         if ($actualGuiPath -ine $expectedGuiPath) { throw "Running GUI process did not match the pinned install path: $actualGuiPath" }
 
-        $installerProcess = Start-Process -FilePath $installerPaths['2.5.10'] -ArgumentList @('/S', '/P', '/UPDATE', '/NS') -PassThru -WindowStyle Hidden
-        $deadline = [DateTime]::UtcNow.AddSeconds(120)
+        $installerPath = [IO.Path]::GetFullPath([string]$installerPaths['2.5.10'])
+        $release = @($manifest.releases | Where-Object { [string]$_.version -ceq '2.5.10' })
+        if ($release.Count -ne 1) { throw (New-CvrNativeProcessException -Role 'installer-2.5.10' -Reason 'identity-mismatch' -TreeStopped $true -TimedOut $false) }
+        $installerNative = Start-CvrNativeJobProcess -Role 'installer-2.5.10' -FilePath $installerPath -ExpectedSha256 ([string]$release[0].assets.installer.sha256) -ArgumentList @('/S','/P','/UPDATE','/NS') -WorkingDirectory (Split-Path -Parent $installerPath) -DeadlineWatch $installerWatch -DeadlineMilliseconds 120000 -CleanupTimeoutMilliseconds 10000
         $guiExitedDuringOverlay = $false
-        while ([DateTime]::UtcNow -lt $deadline) {
-            $installerProcess.Refresh()
-            $gui.Refresh()
-            if ($gui.HasExited) {
-                $guiExitTime = $gui.ExitTime.ToUniversalTime()
-                $installerProcess.Refresh()
-                if ($guiExitTime -ge $installerProcess.StartTime.ToUniversalTime() -and
-                    (-not $installerProcess.HasExited -or
-                    $guiExitTime -lt $installerProcess.ExitTime.ToUniversalTime())) {
+        $nativeSnapshot = $null
+        while ($installerWatch.ElapsedMilliseconds -lt 120000) {
+            $overlayDiagnosticStage = 'snapshot'
+            $nativeSnapshot = Get-CvrNativeJobProcessSnapshot -NativeProcess $installerNative
+            $overlayDiagnosticStage = 'exit-time-compare'
+            if ($guiNative.Job.RootHasExited -and $nativeSnapshot.RootExited -and
+                $guiNative.Job.RootExitUtc -ne [DateTime]::MinValue -and $nativeSnapshot.RootExitUtc -ne [DateTime]::MinValue) {
+                $guiExitTime = ([DateTime]$guiNative.Job.RootExitUtc).ToUniversalTime()
+                if ($guiExitTime -ge $installerNative.Job.StartedUtc.ToUniversalTime() -and $guiExitTime -lt $nativeSnapshot.RootExitUtc.ToUniversalTime()) {
                     $guiExitedDuringOverlay = $true
                 }
             }
-            if ($installerProcess.HasExited) { break }
-            Start-Sleep -Milliseconds 50
+            if ($nativeSnapshot.TreeStopped) { break }
+            $remainingMilliseconds = 120000 - [int]$installerWatch.ElapsedMilliseconds
+            if ($remainingMilliseconds -le 0) { break }
+            Start-Sleep -Milliseconds ([Math]::Max(1,[Math]::Min(50,$remainingMilliseconds)))
         }
-        $installerProcess.Refresh()
-        $gui.Refresh()
-        if ($gui.HasExited -and $installerProcess.HasExited -and
-            $gui.ExitTime.ToUniversalTime() -ge $installerProcess.StartTime.ToUniversalTime() -and
-            $gui.ExitTime.ToUniversalTime() -lt $installerProcess.ExitTime.ToUniversalTime()) {
-            $guiExitedDuringOverlay = $true
+        $overlayDiagnosticStage = 'installer-complete'
+        $installerResult = Complete-CvrNativeJobProcess -NativeProcess $installerNative -OperationTimeoutMilliseconds 120000
+        $overlayDiagnosticStage = 'exit-time-compare'
+        if ($guiNative.Job.RootHasExited -and $installerResult.RootExited -and
+            $guiNative.Job.RootExitUtc -ne [DateTime]::MinValue -and $installerResult.RootExitUtc -ne [DateTime]::MinValue) {
+            $guiExitTime = ([DateTime]$guiNative.Job.RootExitUtc).ToUniversalTime()
+            if ($guiExitTime -ge $installerNative.Job.StartedUtc.ToUniversalTime() -and $guiExitTime -lt $installerResult.RootExitUtc.ToUniversalTime()) {
+                $guiExitedDuringOverlay = $true
+            }
         }
-        if (-not $installerProcess.HasExited) { throw 'CVR 2.5.10 overlay installer exceeded 120 seconds.' }
-        if ($installerProcess.ExitCode -ne 0) { throw "CVR 2.5.10 overlay installer exited with code $($installerProcess.ExitCode)." }
         if (-not $guiExitedDuringOverlay) { throw 'Expected the pinned CVR GUI process to exit during overlay.' }
 
+        $guiClosure = Stop-CvrNativeProcessTree -NativeProcess $guiNative -GraceWaitMilliseconds 5000
+        if (-not $guiClosure.confirmed) {
+            if ($guiClosure.exception -is [Stcvrc.CvrNativeProcessException] -and -not [bool]$guiClosure.exception.TreeStopped) { throw $guiClosure.exception }
+            throw (New-CvrNativeProcessException -Role 'gui-2.5.10' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false)
+        }
         $verifiedDirectory = Get-InstalledCvrDirectory -ExpectedVersion '2.5.10'
         if ($verifiedDirectory -ne $InstallDirectory) { throw 'CVR 2.5.10 overlay changed the install directory.' }
         Assert-NoService
         Assert-NoCvrProcesses
-        Write-Host 'CVR 2.5.10 overlay completed while the pinned GUI process was running; app exited and installer identity remained valid.'
-    } finally {
-        if ($installerProcess) {
-            try {
-                $installerProcess.Refresh()
-                if (-not $installerProcess.HasExited) {
-                    & taskkill.exe /PID $installerProcess.Id /T /F | Out-Null
-                    $installerProcess.Refresh()
-                    if (-not $installerProcess.HasExited) { Stop-Process -Id $installerProcess.Id -Force -ErrorAction SilentlyContinue }
-                }
-            } catch {
-                Write-Host "Could not stop overlay installer process $($installerProcess.Id): $($_.Exception.Message)" -ForegroundColor Red
-            }
+        Write-Host 'CVR 2.5.10 overlay completed while the pinned GUI process was running; app exited during overlay and both owned process trees were closed.'
+    } catch {
+        $overlayFailureRecord = $_
+        if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $overlayFailureRecord) {
+            $script:nativeProcessTreeClosureUnconfirmed = $true
+            if (-not $script:nativeProcessTreeClosureFailure) { $script:nativeProcessTreeClosureFailure = $_.Exception }
+            throw $_.Exception
         }
-        if ($gui) {
-            try {
-                $gui.Refresh()
-                if (-not $gui.HasExited) {
-                    $record = Get-CimInstance Win32_Process -Filter "ProcessId = $($gui.Id)" -ErrorAction SilentlyContinue
-                    if ($record.ExecutablePath -and [IO.Path]::GetFullPath([string]$record.ExecutablePath).TrimEnd([char]92) -ieq [IO.Path]::GetFullPath($guiPath).TrimEnd([char]92)) {
-                        Stop-Process -Id $gui.Id -Force -ErrorAction SilentlyContinue
+        try {
+            $safeOverlayStage=if([string]$overlayDiagnosticStage -in @('snapshot','gui-refresh','exit-time-compare','installer-complete')){[string]$overlayDiagnosticStage}else{'unknown'}
+            $safeOverlayType='unknown';try{$candidateOverlayType=[string]$overlayFailureRecord.Exception.GetType().Name;if($candidateOverlayType -match '^[A-Za-z][A-Za-z0-9]{0,63}$'){$safeOverlayType=$candidateOverlayType}}catch{}
+            $safeOverlayLine=0;$safeOverlayScript='other'
+            try{$overlayInfo=$overlayFailureRecord.InvocationInfo;$candidateOverlayLine=[int]$overlayInfo.ScriptLineNumber;if($candidateOverlayLine -ge 1 -and $candidateOverlayLine -le 10000){$safeOverlayLine=$candidateOverlayLine};if([IO.Path]::GetFileName([string]$overlayInfo.ScriptName) -ceq 'windows_install_update.ps1'){$safeOverlayScript='windows_install_update.ps1'}}catch{}
+            Write-Host ("STCVRC_DIAG overlay-first-failure stage={0} type={1} line={2} script={3}" -f $safeOverlayStage,$safeOverlayType,$safeOverlayLine,$safeOverlayScript)
+        } catch {}
+        throw
+    } finally {
+        try {
+            if ($installerNative) {
+                try {
+                    if (-not $installerNative.Completed) {
+                        $cleanup = Stop-CvrNativeJobProcess -NativeProcess $installerNative
+                        if (-not $cleanup.TreeStopped) {
+                            throw (New-CvrNativeProcessException -Role 'installer-2.5.10' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $true -ElapsedMilliseconds $installerWatch.ElapsedMilliseconds)
+                        }
+                    }
+                } catch {
+                    if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) {
+                        if (-not $treeCleanupFailure) { $treeCleanupFailure = $_.Exception }
+                    } elseif (-not $otherCleanupFailure) { $otherCleanupFailure = $_.Exception }
+                } finally {
+                    try { Close-CvrNativeJobProcess -NativeProcess $installerNative }
+                    catch { if (-not $otherCleanupFailure) { $otherCleanupFailure = $_.Exception } }
+                }
+            }
+            if ($guiNative) {
+                try {
+                    if (-not $guiNative.Closed) {
+                        $guiCleanup = Stop-CvrNativeProcessTree -NativeProcess $guiNative -GraceWaitMilliseconds 5000
+                        if (-not [bool]$guiCleanup.confirmed) {
+                            if ($guiCleanup.exception -is [Stcvrc.CvrNativeProcessException] -and -not [bool]$guiCleanup.exception.TreeStopped) {
+                                if (-not $treeCleanupFailure) { $treeCleanupFailure = $guiCleanup.exception }
+                            } elseif (-not $treeCleanupFailure) {
+                                $treeCleanupFailure = New-CvrNativeProcessException -Role 'gui-2.5.10' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false
+                            }
+                        }
+                    }
+                } catch {
+                    if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) {
+                        if (-not $treeCleanupFailure) { $treeCleanupFailure = $_.Exception }
+                    } elseif (-not $otherCleanupFailure) { $otherCleanupFailure = $_.Exception }
+                } finally {
+                    if (-not $guiNative.Closed) {
+                        try { Close-CvrNativeJobProcess -NativeProcess $guiNative }
+                        catch { if (-not $otherCleanupFailure) { $otherCleanupFailure = $_.Exception } }
                     }
                 }
-            } catch {
-                Write-Host "Could not stop overlay GUI process $($gui.Id): $($_.Exception.Message)" -ForegroundColor Red
             }
+        } finally {
+            if ($gui) { try { $gui.Dispose() } catch { if (-not $otherCleanupFailure) { $otherCleanupFailure = $_.Exception } } }
+            if ($installerWatch) { $installerWatch.Stop() }
+            if ($overlayInterval) { $overlayInterval.endUtc = [DateTime]::UtcNow }
+            $script:phaseBoundaries.Add([PSCustomObject]@{ phase='overlay-reinstall'; startUtc=$started; endUtc=[DateTime]::UtcNow })
         }
-        if ($overlayInterval) { $overlayInterval.endUtc = [DateTime]::UtcNow }
-        $script:phaseBoundaries.Add([PSCustomObject]@{ phase='overlay-reinstall'; startUtc=$started; endUtc=[DateTime]::UtcNow })
+        if ($treeCleanupFailure) {
+            $script:nativeProcessTreeClosureUnconfirmed = $true
+            if (-not $script:nativeProcessTreeClosureFailure) { $script:nativeProcessTreeClosureFailure = $treeCleanupFailure }
+        }
+        if ($script:nativeProcessTreeClosureUnconfirmed) {
+            if ($script:nativeProcessTreeClosureFailure -is [Stcvrc.CvrNativeProcessException] -and -not [bool]$script:nativeProcessTreeClosureFailure.TreeStopped) {
+                throw $script:nativeProcessTreeClosureFailure
+            }
+            throw (New-CvrNativeProcessException -Role 'gui-2.5.10' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false)
+        }
+        if ($otherCleanupFailure) { throw $otherCleanupFailure }
     }
 }
-
 function Install-CandidateCore {
     param([string]$InstallDirectory, [string]$Phase, [ValidateSet('2.5.8','2.5.10')][string]$HelperVersion)
     $started = [DateTime]::UtcNow
@@ -469,9 +530,7 @@ function Install-CandidateCore {
         if ((Get-FileHash -LiteralPath $helpers[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $helperPin.sha256) {
             throw "Installed CVR $HelperVersion service helper does not match its extracted installer pin."
         }
-        $stageOutput = & $helpers[0].FullName --install-core $installedCore --sha256 $coreSha 2>&1
-        $stageExit = $LASTEXITCODE
-        if ($stageExit -ne 0) { throw "SHA-pinned core staging failed after $Phase ($stageExit)." }
+        $null = Invoke-CvrPinnedNativeHelper -Version $HelperVersion -FilePath $helpers[0].FullName -ExpectedSha256 $helperPin.sha256 -ArgumentList @('--install-core',$installedCore,'--sha256',$coreSha) -OperationTimeoutMilliseconds 60000 -CleanupTimeoutMilliseconds 10000
         $stagedCore = Join-Path $serviceData 'cores\verge-mihomo.exe'
         if (-not (Test-Path -LiteralPath $stagedCore -PathType Leaf) -or
             (Get-FileHash -LiteralPath $stagedCore -Algorithm SHA256).Hash.ToLowerInvariant() -ne $coreSha) {
@@ -482,6 +541,8 @@ function Install-CandidateCore {
     }
 }
 
+$script:nativeProcessTreeClosureUnconfirmed = $false
+$script:nativeProcessTreeClosureFailure = $null
 $script:nativeIntervals = [Collections.Generic.List[object]]::new()
 $script:overlayIntervals = [Collections.Generic.List[object]]::new()
 $script:phaseBoundaries = [Collections.Generic.List[object]]::new()
@@ -604,9 +665,7 @@ function Install-CvrIdleService {
         throw 'Refusing to replace a preexisting CVR service during idle capture.'
     }
     $helper = Get-CvrServiceInstallHelper -Version $Version
-    $helperOutput = & $helper.path --install-service --install-core $CoreEntry.backup --sha256 $CoreEntry.sha256 2>&1
-    $helperExit = $LASTEXITCODE
-    if ($helperExit -ne 0) { throw "Pinned CVR $Version idle-service helper exited $helperExit." }
+    $null = Invoke-CvrPinnedNativeHelper -Version $Version -FilePath $helper.path -ExpectedSha256 $helper.sha256 -ArgumentList @('--install-service','--install-core',[string]$CoreEntry.backup,'--sha256',[string]$CoreEntry.sha256) -OperationTimeoutMilliseconds 60000 -CleanupTimeoutMilliseconds 10000
 
     $serviceCore = Join-Path $serviceData 'cores\verge-mihomo.exe'
     if (-not (Test-Path -LiteralPath $serviceCore -PathType Leaf) -or
@@ -637,46 +696,252 @@ function Install-CvrIdleService {
     return (Get-CvrIdleBaselineObservation -Version $Version -InstallDirectory $InstallDirectory -CoreShouldBeRunning $CoreShouldBeRunning -ExpectedProgramFilesCoreSha256 ([string]$ProgramFilesEntry.sha256) -ExpectedServiceCoreSha256 ([string]$CoreEntry.sha256))
 }
 
-function Stop-CvrRunnerRuntime {
-    $service = Get-Service -Name 'clash_verge_service' -ErrorAction SilentlyContinue
-    if ($service) {
-        if ($service.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
-            Stop-Service -Name 'clash_verge_service' -Force -ErrorAction Stop
-            $service.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(30))
-        }
-        $null = & sc.exe delete 'clash_verge_service' 2>&1
-    }
-
-    $expectedGui = [IO.Path]::GetFullPath((Join-Path $script:installDirectory 'clash-verge.exe'))
-    $expectedServiceExe = [IO.Path]::GetFullPath((Join-Path $serviceData 'bin\clash-verge-service.exe'))
-    $expectedCoreDirectories = @(
-        [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath((Join-Path $script:installDirectory 'verge-mihomo.exe'))),
-        [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath((Join-Path $serviceData 'cores\verge-mihomo.exe')))
+function Get-CvrRunnerStopSnapshot {
+    param(
+        [Parameter(Mandatory)][Diagnostics.Stopwatch]$Watch,
+        [Parameter(Mandatory)][ValidateRange(1,60000)][int]$AbsoluteDeadlineMilliseconds
     )
-    $processes = @(Get-CimInstance Win32_Process -Filter "Name='clash-verge.exe' OR Name='clash-verge-service.exe' OR Name='verge-mihomo.exe' OR Name='verge-mihomo-alpha.exe'" -ErrorAction Stop)
-    foreach ($process in $processes) {
-        if (-not $process.ExecutablePath) { throw 'Refusing cleanup without a CVR process path.' }
-        $path = [IO.Path]::GetFullPath([string]$process.ExecutablePath)
-        $owned = if ($process.Name -ieq 'clash-verge.exe') {
-            $path -ieq $expectedGui
-        } elseif ($process.Name -ieq 'clash-verge-service.exe') {
-            $path -ieq $expectedServiceExe
-        } elseif ($process.Name -ieq 'verge-mihomo.exe' -or $process.Name -ieq 'verge-mihomo-alpha.exe') {
-            [IO.Path]::GetDirectoryName($path) -in $expectedCoreDirectories
-        } else { $false }
-        if (-not $owned) { throw 'Refusing cleanup of an unowned CVR process.' }
-        Stop-Process -Id ([int]$process.ProcessId) -Force -ErrorAction Stop
-    }
+    $remaining = $AbsoluteDeadlineMilliseconds - [int]$Watch.ElapsedMilliseconds
+    if ($remaining -lt 1000) { throw 'runner-stop-read-budget-expired' }
+    $timeoutSeconds = [int][Math]::Floor($remaining / 1000)
+    $services = @(Get-CimInstance -ClassName Win32_Service -Filter "Name='clash_verge_service'" -OperationTimeoutSec $timeoutSeconds -ErrorAction Stop)
+    if ($Watch.ElapsedMilliseconds -ge $AbsoluteDeadlineMilliseconds) { throw 'runner-stop-read-budget-expired' }
+    $remaining = $AbsoluteDeadlineMilliseconds - [int]$Watch.ElapsedMilliseconds
+    if ($remaining -lt 1000) { throw 'runner-stop-read-budget-expired' }
+    $timeoutSeconds = [int][Math]::Floor($remaining / 1000)
+    $processes = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='clash-verge.exe' OR Name='clash-verge-service.exe' OR Name='verge-mihomo.exe' OR Name='verge-mihomo-alpha.exe'" -OperationTimeoutSec $timeoutSeconds -ErrorAction Stop)
+    if ($Watch.ElapsedMilliseconds -ge $AbsoluteDeadlineMilliseconds) { throw 'runner-stop-read-budget-expired' }
+    return [PSCustomObject]@{ Services=$services; Processes=$processes }
+}
 
-    $deadline = [DateTime]::UtcNow.AddSeconds(15)
-    do {
-        $remaining = @(Get-CimInstance Win32_Process -Filter "Name='clash-verge.exe' OR Name='clash-verge-service.exe' OR Name='verge-mihomo.exe' OR Name='verge-mihomo-alpha.exe'" -ErrorAction Stop)
-        $service = Get-Service -Name 'clash_verge_service' -ErrorAction SilentlyContinue
-        if (-not $remaining.Count -and -not $service) { break }
-        Start-Sleep -Milliseconds 250
-    } while ([DateTime]::UtcNow -lt $deadline)
-    if ($remaining.Count -or $service) { throw 'CVR runner runtime did not stop and delete within the bound.' }
-    Assert-NoCvrProcesses
+function New-CvrRunnerStopUnconfirmed {
+    param([switch]$TimedOut, [long]$ElapsedMilliseconds = 0)
+    if ($TimedOut) { $script:nativeWaitTimedOut = $true }
+    return New-CvrNativeProcessException -Role 'sc-stop' -Reason 'runner-stop-unconfirmed' -TreeStopped $false -TimedOut ([bool]$TimedOut) -ElapsedMilliseconds $ElapsedMilliseconds
+}
+
+function Stop-CvrRunnerRuntime {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $operationBudgetMilliseconds = 30000
+    $proofDeadlineMilliseconds = 40000
+    $serviceDataRoot = [IO.Path]::GetFullPath($serviceData).TrimEnd([char]92)
+    $expectedServiceExe = [IO.Path]::GetFullPath((Join-Path $serviceDataRoot 'bin\clash-verge-service.exe'))
+    $scExe = [IO.Path]::GetFullPath((Join-Path $env:SystemRoot 'System32\sc.exe'))
+    $system32 = [IO.Path]::GetDirectoryName($scExe)
+    $servicePins = @([string]$env:CVR_258_SERVICE_SHA256,[string]$env:CVR_2510_SERVICE_SHA256) | Where-Object { $_ -match '^[0-9a-f]{64}$' }
+    $guiPins = @([string]$env:CVR_258_GUI_SHA256,[string]$env:CVR_2510_GUI_SHA256) | Where-Object { $_ -match '^[0-9a-f]{64}$' }
+    $corePins = [Collections.Generic.List[string]]::new()
+    foreach ($pin in @([string]$coreSha,[string]$script:stockProgramFilesCore.sha256,[string]$script:idleCorePair.programFiles.sha256,[string]$script:idleCorePair.service.sha256)) {
+        if ($pin -match '^[0-9a-f]{64}$' -and -not $corePins.Contains($pin.ToLowerInvariant())) { $corePins.Add($pin.ToLowerInvariant()) }
+    }
+    $corePaths = [Collections.Generic.List[string]]::new()
+    foreach ($directory in $allowedInstallDirs) {
+        foreach ($leaf in @('verge-mihomo.exe','verge-mihomo-alpha.exe')) {
+            $candidatePath = [IO.Path]::GetFullPath((Join-Path $directory $leaf))
+            if (@($corePaths | Where-Object { $_ -ieq $candidatePath }).Count -eq 0) { $corePaths.Add($candidatePath) }
+        }
+    }
+    foreach ($leaf in @('verge-mihomo.exe','verge-mihomo-alpha.exe')) {
+        $candidatePath = [IO.Path]::GetFullPath((Join-Path (Join-Path $serviceDataRoot 'cores') $leaf))
+        if (@($corePaths | Where-Object { $_ -ieq $candidatePath }).Count -eq 0) { $corePaths.Add($candidatePath) }
+    }
+    $knownServicePid = 0
+    $serviceStopIssued = $false
+    $serviceDeleteIssued = $false
+    $terminationRequests = @{}
+    $timedOut = $false
+    $diagnosticStage = 'cim-read'
+    try {
+        while ($watch.ElapsedMilliseconds -lt $proofDeadlineMilliseconds) {
+            $diagnosticStage = 'cim-read'
+            $snapshot = Get-CvrRunnerStopSnapshot -Watch $watch -AbsoluteDeadlineMilliseconds $proofDeadlineMilliseconds
+            $diagnosticStage = 'service-identity'
+            if ($snapshot.Services.Count -gt 1) { throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds) }
+            $service = if ($snapshot.Services.Count -eq 1) { $snapshot.Services[0] } else { $null }
+            if ($service) {
+                if ([string]$service.Name -cne 'clash_verge_service') {
+                    throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds)
+                }
+                $pathText = [string]$service.PathName
+                $pathMatch = [regex]::Match($pathText,'^\s*(?:"([^"]+)"|(\S+))')
+                if (-not $pathMatch.Success) {
+                    throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds)
+                }
+                $registeredPath = if ($pathMatch.Groups[1].Success) { [string]$pathMatch.Groups[1].Value } else { [string]$pathMatch.Groups[2].Value }
+                if ([IO.Path]::GetFullPath($registeredPath) -ine $expectedServiceExe -or
+                    -not (Test-Path -LiteralPath $expectedServiceExe -PathType Leaf)) {
+                    throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds)
+                }
+                $registeredSha = (Get-FileHash -LiteralPath $expectedServiceExe -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+                if ($servicePins -notcontains $registeredSha) {
+                    throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds)
+                }
+                $servicePid = [int]$service.ProcessId
+                if ($servicePid -gt 0) { $knownServicePid = $servicePid }
+                if ([string]$service.State -notin @('Running','Stopped','Start Pending','Stop Pending','Paused','Continue Pending','Pause Pending')) {
+                    throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds)
+                }
+            }
+            $diagnosticStage = 'process-identity'
+            $serviceProcesses = @($snapshot.Processes | Where-Object { [string]$_.Name -ieq 'clash-verge-service.exe' })
+            if ($serviceProcesses.Count -gt 1) { throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds) }
+            $rows = [Collections.Generic.List[object]]::new()
+            foreach ($process in $snapshot.Processes) {
+                if (-not $process.ExecutablePath -or [int]$process.ProcessId -le 0 -or -not $process.CreationDate) {
+                    throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds)
+                }
+                $path = [IO.Path]::GetFullPath([string]$process.ExecutablePath)
+                $name = [string]$process.Name
+                $sha = (Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+                $kind = ''
+                if ($name -ieq 'clash-verge-service.exe') {
+                    if ($path -ine $expectedServiceExe -or $servicePins -notcontains $sha) {
+                        throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds)
+                    }
+                    if ($service) {
+                        if ([int]$service.ProcessId -gt 0 -and [int]$process.ProcessId -ne [int]$service.ProcessId) {
+                            throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds)
+                        }
+                    } elseif ($knownServicePid -le 0 -or [int]$process.ProcessId -ne $knownServicePid) {
+                        throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds)
+                    }
+                    $kind = 'service'
+                } elseif ($name -ieq 'clash-verge.exe') {
+                    $allowedGuiPath = $false
+                    foreach ($directory in $allowedInstallDirs) {
+                        if ($path -ieq [IO.Path]::GetFullPath((Join-Path $directory 'clash-verge.exe'))) { $allowedGuiPath = $true }
+                    }
+                    if (-not $allowedGuiPath -or $guiPins -notcontains $sha) {
+                        throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds)
+                    }
+                    $kind = 'gui'
+                } elseif ($name -ieq 'verge-mihomo.exe' -or $name -ieq 'verge-mihomo-alpha.exe') {
+                    if (@($corePaths | Where-Object { $_ -ieq $path }).Count -eq 0 -or $corePins -notcontains $sha) {
+                        throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds)
+                    }
+                    $kind = 'core'
+                } else {
+                    throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds)
+                }
+                $diagnosticStage = 'creation-time'
+                $createdFileTime = ConvertTo-CvrNativeProcessCreationFileTimeUtc -CreationDate $process.CreationDate
+                if ($createdFileTime -le 0) { throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds) }
+                $rows.Add([PSCustomObject]@{ ProcessId=[int]$process.ProcessId; CreatedFileTime=[long]$createdFileTime; Path=$path; Kind=$kind })
+            }
+            $serviceProcessPresent = ($serviceProcesses.Count -eq 1)
+            if (-not $service -and -not $rows.Count) {
+                Write-Host "STCVRC_RUNNER_STOP state=closed timedOut=$($timedOut.ToString().ToLowerInvariant()) operationMs=$([Math]::Min($watch.ElapsedMilliseconds,$operationBudgetMilliseconds)) proofMs=$($watch.ElapsedMilliseconds) result=PASS"
+                return
+            }
+            $canMutate = ($watch.ElapsedMilliseconds -lt $operationBudgetMilliseconds)
+            if ($canMutate) {
+                if ($service -and [string]$service.State -cne 'Stopped' -and -not $serviceStopIssued) {
+                    if ([int]$service.ProcessId -le 0) { throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds) }
+                    $serviceStopIssued = $true
+                    $remainingOperation = $operationBudgetMilliseconds - [int]$watch.ElapsedMilliseconds
+                    if ($remainingOperation -le 0) { $timedOut = $true; $script:nativeWaitTimedOut = $true }
+                    else {
+                        try {
+                            $diagnosticStage = 'service-stop'
+                            $null = Invoke-CvrNativeJobProcess -Role 'sc-stop' -FilePath $scExe -ArgumentList @('stop','clash_verge_service') -WorkingDirectory $system32 -OperationTimeoutMilliseconds $remainingOperation -CleanupTimeoutMilliseconds 10000 -DeadlineWatch $watch -DeadlineMilliseconds $operationBudgetMilliseconds
+                        } catch {
+                            if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) { throw $_.Exception }
+                            if ($_.Exception -isnot [Stcvrc.CvrNativeProcessException] -or -not [bool]$_.Exception.TreeStopped) { throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds) }
+                            if ([bool]$_.Exception.TimedOut) { $timedOut = $true; $script:nativeWaitTimedOut = $true }
+                        }
+                    }
+                } elseif ($service -and [string]$service.State -ceq 'Stopped' -and -not $serviceProcessPresent -and -not $serviceDeleteIssued) {
+                    $remainingOperation = $operationBudgetMilliseconds - [int]$watch.ElapsedMilliseconds
+                    if ($remainingOperation -le 0) { $timedOut = $true; $script:nativeWaitTimedOut = $true }
+                    else {
+                        $serviceDeleteIssued = $true
+                        try {
+                            $diagnosticStage = 'service-delete'
+                            $null = Invoke-CvrNativeJobProcess -Role 'sc-delete' -FilePath $scExe -ArgumentList @('delete','clash_verge_service') -WorkingDirectory $system32 -OperationTimeoutMilliseconds $remainingOperation -CleanupTimeoutMilliseconds 10000 -DeadlineWatch $watch -DeadlineMilliseconds $operationBudgetMilliseconds
+                        } catch {
+                            if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) { throw $_.Exception }
+                            if ($_.Exception -isnot [Stcvrc.CvrNativeProcessException] -or -not [bool]$_.Exception.TreeStopped) { throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds) }
+                            if ([bool]$_.Exception.TimedOut) { $timedOut = $true; $script:nativeWaitTimedOut = $true }
+                        }
+                    }
+                }
+                if ($watch.ElapsedMilliseconds -lt $operationBudgetMilliseconds) {
+                    $serviceStopped = (-not $service -or [string]$service.State -ceq 'Stopped')
+                    if ($serviceStopped -and $serviceProcessPresent) {
+                        $row = $rows | Where-Object { $_.Kind -eq 'service' -and $_.ProcessId -eq $knownServicePid } | Select-Object -First 1
+                        if (-not $row) { throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds) }
+                        $key = "$($row.ProcessId)|$($row.CreatedFileTime)"
+                        if (-not $terminationRequests.ContainsKey($key)) {
+                            if ($watch.ElapsedMilliseconds -ge $operationBudgetMilliseconds) {
+                                $timedOut = $true
+                                $script:nativeWaitTimedOut = $true
+                            } else {
+                                $diagnosticStage = 'termination-proof'
+                                $termination = [Stcvrc.CvrJobProcess]::RequestTerminateExisting([int]$row.ProcessId,[long]$row.CreatedFileTime,[string]$row.Path)
+                                if ([string]$termination.Outcome -notin @('request-sent','already-exited','not-found')) {
+                                    throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds)
+                                }
+                                $terminationRequests[$key] = $true
+                            }
+                        }
+                    } elseif ($serviceStopped) {
+                        foreach ($row in @($rows | Where-Object { $_.Kind -ne 'service' })) {
+                            $key = "$($row.ProcessId)|$($row.CreatedFileTime)"
+                            if ($terminationRequests.ContainsKey($key)) { continue }
+                            if ($watch.ElapsedMilliseconds -ge $operationBudgetMilliseconds) {
+                                $timedOut = $true
+                                $script:nativeWaitTimedOut = $true
+                                break
+                            }
+                            $diagnosticStage = 'termination-proof'
+                            $termination = [Stcvrc.CvrJobProcess]::RequestTerminateExisting([int]$row.ProcessId,[long]$row.CreatedFileTime,[string]$row.Path)
+                            if ([string]$termination.Outcome -notin @('request-sent','already-exited','not-found')) {
+                                throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds)
+                            }
+                            $terminationRequests[$key] = $true
+                        }
+                    }
+                } else {
+                    $timedOut = $true
+                    $script:nativeWaitTimedOut = $true
+                }
+                if ($watch.ElapsedMilliseconds -ge $operationBudgetMilliseconds) {
+                    $timedOut = $true
+                    $script:nativeWaitTimedOut = $true
+                }
+            }
+            $diagnosticStage = 'stop-proof'
+            $sleepRemaining = $proofDeadlineMilliseconds - [int]$watch.ElapsedMilliseconds
+            if ($sleepRemaining -lt 1) { break }
+            Start-Sleep -Milliseconds ([Math]::Max(1,[Math]::Min(200,$sleepRemaining)))
+        }
+        throw (New-CvrRunnerStopUnconfirmed -TimedOut:$timedOut -ElapsedMilliseconds $watch.ElapsedMilliseconds)
+    } catch {
+        $errorTimedOut = $false
+        if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) {
+            $errorTimedOut = [bool]$_.Exception.TimedOut
+        }
+        $timedOut = ($timedOut -or $errorTimedOut -or $watch.ElapsedMilliseconds -ge $operationBudgetMilliseconds)
+        if ($timedOut) { $script:nativeWaitTimedOut = $true }
+        $diagnosticReason = if ($timedOut) {
+            'timeout'
+        } else {
+            switch ($diagnosticStage) {
+                'cim-read' { 'cim-read-failed' }
+                'service-identity' { 'service-identity-refused' }
+                'process-identity' { 'process-identity-refused' }
+                'creation-time' { 'creation-time-invalid' }
+                'service-stop' { 'service-stop-unconfirmed' }
+                'service-delete' { 'service-delete-unconfirmed' }
+                'termination-proof' { 'termination-unconfirmed' }
+                default { 'stop-proof-unconfirmed' }
+            }
+        }
+        Write-Host "STCVRC_RUNNER_STOP state=unconfirmed stage=$diagnosticStage reason=$diagnosticReason timedOut=$($timedOut.ToString().ToLowerInvariant()) operationMs=$([Math]::Min($watch.ElapsedMilliseconds,$operationBudgetMilliseconds)) proofMs=$($watch.ElapsedMilliseconds) result=FAIL"
+        throw (New-CvrRunnerStopUnconfirmed -TimedOut:$timedOut -ElapsedMilliseconds $watch.ElapsedMilliseconds)
+    } finally {
+        $watch.Stop()
+    }
 }
 
 function New-CvrIdleTransactionCapture {
@@ -726,6 +991,11 @@ function New-CvrIdleTransactionCapture {
 
 function Restore-CvrIdleTransaction {
     param([Parameter(Mandatory)]$Capture)
+    if ($script:nativeProcessTreeClosureUnconfirmed) {
+        $failure = $script:nativeProcessTreeClosureFailure
+        if ($failure -is [Stcvrc.CvrNativeProcessException] -and -not [bool]$failure.TreeStopped) { throw $failure }
+        throw (New-CvrNativeProcessException -Role 'fixture-server' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false)
+    }
     if ($Capture.coreShouldBeRunning -isnot [bool] -or $Capture.coreShouldBeRunning) {
         throw 'Captured idle intent is not the strict false Boolean.'
     }
@@ -784,6 +1054,11 @@ function Invoke-NativePhase {
             & $nativeScript -Phase $Phase -ExpectedProgramFilesCoreSha256 $ExpectedProgramFilesCoreSha -ExpectedServiceCoreSha256 $ExpectedServiceCoreSha
         }
     } catch {
+        if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) {
+            $script:nativeProcessTreeClosureUnconfirmed = $true
+            if (-not $script:nativeProcessTreeClosureFailure) { $script:nativeProcessTreeClosureFailure = $_.Exception }
+            throw $_.Exception
+        }
         $failure = $_.Exception.Message
         $script:nativeFailures.Add("$Phase`: $failure")
         Write-Host "Native $Phase phase failed; continuing the bounded recovery sequence: $failure" -ForegroundColor Red
@@ -831,9 +1106,7 @@ $script:installDirectory = $install258
 $stockProgramFilesCore = Save-CvrSyntheticStockCore -InstallDirectory $install258
 $stockHelper = Get-CvrServiceInstallHelper -Version '2.5.8'
 if ([IO.Path]::GetFileName([string]$env:CUSTOM_CORE) -cne 'verge-mihomo.exe') { throw 'Fresh source-built core basename does not match the service helper contract.' }
-$baselineServiceStageOutput = & $stockHelper.path --install-core $env:CUSTOM_CORE --sha256 $coreSha 2>&1
-$baselineServiceStageExit = $LASTEXITCODE
-if ($baselineServiceStageExit -ne 0) { throw "Pinned 2.5.8 helper could not stage the source-built baseline service core ($baselineServiceStageExit)." }
+$null = Invoke-CvrPinnedNativeHelper -Version '2.5.8' -FilePath $stockHelper.path -ExpectedSha256 $stockHelper.sha256 -ArgumentList @('--install-core',$env:CUSTOM_CORE,'--sha256',$coreSha) -OperationTimeoutMilliseconds 60000 -CleanupTimeoutMilliseconds 10000
 Install-CandidateCore -InstallDirectory $install258 -Phase '2.5.8 baseline' -HelperVersion '2.5.8'
 Invoke-NativePhase -Phase seed -InstallDirectory $install258 -ExpectedProgramFilesCoreSha $coreSha -ExpectedServiceCoreSha $coreSha
 Set-CvrSyntheticSplitCorePreimage -InstallDirectory $install258 -StockCore $stockProgramFilesCore
@@ -916,9 +1189,7 @@ $idleTransactionCallbacks = @{
         throw 'Candidate Program Files core changed after the 2.5.10 native exercise.'
     }
     $candidateServiceHelper = Get-CvrServiceInstallHelper -Version '2.5.10'
-    $null = & $candidateServiceHelper.path --install-core $env:CUSTOM_CORE --sha256 $coreSha 2>&1
-    $candidateServiceStageExit = $LASTEXITCODE
-    if ($candidateServiceStageExit -ne 0) { throw "Pinned 2.5.10 helper could not restore the candidate service core after exercise ($candidateServiceStageExit)." }
+    $null = Invoke-CvrPinnedNativeHelper -Version '2.5.10' -FilePath $candidateServiceHelper.path -ExpectedSha256 $candidateServiceHelper.sha256 -ArgumentList @('--install-core',$env:CUSTOM_CORE,'--sha256',$coreSha) -OperationTimeoutMilliseconds 60000 -CleanupTimeoutMilliseconds 10000
     $candidateServiceCore = Join-Path $serviceData 'cores\verge-mihomo.exe'
     if (-not (Test-Path -LiteralPath $candidateServiceCore -PathType Leaf) -or
         (Get-FileHash -LiteralPath $candidateServiceCore -Algorithm SHA256).Hash.ToLowerInvariant() -cne $coreSha) {
@@ -1020,7 +1291,11 @@ foreach ($event in $coreEvents) {
 }
 if ($script:nativeFailures.Count) { $summary += '- Native/process-start acceptance: FAIL.'; $summary += $script:nativeFailures | ForEach-Object { "- Failure: $_" } }
 else { $summary += '- Native/process-start acceptance: PASS.' }
-if ($script:legacyStateFixture) { Remove-CvrSyntheticLegacyPreimage -Fixture $script:legacyStateFixture }
+if ($script:nativeProcessTreeClosureUnconfirmed) {
+    Write-Host 'STCVRC_NATIVE_TRANSACTION_CLEANUP outcome=suppressed reason=process-tree-unconfirmed'
+} elseif ($script:legacyStateFixture) {
+    Remove-CvrSyntheticLegacyPreimage -Fixture $script:legacyStateFixture
+}
 if ($transactionFailure) { $summary += "- Candidate update/recovery transaction: FAIL — $transactionFailure" } else { $summary += '- Candidate update/recovery transaction: PASS.' }
 if ($idleRestoreFailure) { $summary += "- Captured idle baseline restore: FAIL — $idleRestoreFailure" } else { $summary += '- Captured idle baseline restore: PASS.' }
 Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summary

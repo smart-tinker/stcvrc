@@ -143,6 +143,147 @@ class LabTests(unittest.TestCase):
             lab.PORTS.update(original_ports)
             lab.TARGET = original_target
 
+    def test_mixed_port_reservation_falls_back_after_wsaeacces(self):
+        class SyntheticWsaeacces(PermissionError):
+            @property
+            def winerror(self):
+                return 10013
+
+        def exercise(denials=(), deny_all=False):
+            original_ports, original_target = lab.PORTS.copy(), lab.TARGET
+            denials = set(denials)
+            active = {"tcp": set(), "udp": set()}
+            sockets = []
+            binds = []
+            pair_binds = []
+            denied = []
+            candidate_ports = []
+            mixed_ports = []
+            udp_ephemeral = iter(range(51000, 51100, 2))
+            tcp_ephemeral = iter(range(51001, 51100, 2))
+            other_tcp_ephemeral = iter(range(53000, 53100))
+            core_selected = [False]
+
+            class FakeSocket:
+                def __init__(self, protocol):
+                    self.protocol = protocol
+                    self.port = None
+                    self.closed = False
+
+                def bind(self, address):
+                    host, requested_port = address
+                    binds.append((self.protocol, requested_port))
+                    if host != lab.HOST:
+                        raise AssertionError("allocator changed its loopback host")
+                    if requested_port == 0:
+                        if self.protocol == "udp":
+                            port = next(udp_ephemeral)
+                        elif core_selected[0]:
+                            port = next(other_tcp_ephemeral)
+                        else:
+                            port = next(tcp_ephemeral)
+                        candidate_ports.append(port)
+                    else:
+                        stage = "tcp-mixed" if self.protocol == "tcp" else "udp-mixed"
+                        pair_binds.append((stage, requested_port))
+                        if deny_all or (stage, requested_port) in denials:
+                            error = SyntheticWsaeacces(13, "synthetic access denial")
+                            denied.append((stage, requested_port, error.errno, error.winerror))
+                            raise error
+                        port = requested_port
+
+                    self.port = port
+                    active[self.protocol].add(port)
+                    other = "udp" if self.protocol == "tcp" else "tcp"
+                    if port in active[other]:
+                        mixed_ports.append(port)
+                        core_selected[0] = True
+
+                def getsockname(self):
+                    return (lab.HOST, self.port)
+
+                def close(self):
+                    if self.port is not None:
+                        active[self.protocol].discard(self.port)
+                        self.port = None
+                    self.closed = True
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    self.close()
+
+            def socket_factory(family=socket.AF_INET, socket_type=socket.SOCK_STREAM, *args, **kwargs):
+                protocol = "udp" if socket_type == socket.SOCK_DGRAM else "tcp"
+                result = FakeSocket(protocol)
+                sockets.append(result)
+                return result
+
+            failure = None
+            try:
+                with mock.patch.object(lab.socket, "socket", side_effect=socket_factory):
+                    try:
+                        lab.select_ports()
+                    except OSError as error:
+                        failure = error
+                ports_after = lab.PORTS.copy()
+                target_after = lab.TARGET
+            finally:
+                lab.PORTS.update(original_ports)
+                lab.TARGET = original_target
+            return {
+                "failure": failure, "ports": ports_after, "target": target_after,
+                "original_ports": original_ports, "original_target": original_target,
+                "active": active, "sockets": sockets, "binds": binds,
+                "pair_binds": pair_binds, "denied": denied,
+                "candidate_ports": candidate_ports, "mixed_ports": mixed_ports,
+            }
+
+        with self.subTest(direction="tcp-mixed-recovers-with-tcp-first"):
+            result = exercise({("tcp-mixed", 51000)})
+            self.assertIsNone(result["failure"])
+            self.assertEqual(result["pair_binds"][:2], [("tcp-mixed", 51000), ("udp-mixed", 51001)])
+            self.assertEqual(result["denied"], [("tcp-mixed", 51000, 13, 10013)])
+            self.assertEqual(result["candidate_ports"][:2], [51000, 51001])
+            self.assertEqual(result["ports"]["core"], 51001)
+            self.assertEqual(len(set(result["ports"].values())), 4)
+            self.assertEqual(result["mixed_ports"], [51001])
+            self.assertTrue(result["sockets"] and all(item.closed for item in result["sockets"]))
+            self.assertEqual(result["active"], {"tcp": set(), "udp": set()})
+
+        with self.subTest(direction="reverse-udp-mixed-denial-returns-to-udp-first"):
+            result = exercise({("tcp-mixed", 51000), ("udp-mixed", 51001)})
+            self.assertIsNone(result["failure"])
+            self.assertEqual(result["pair_binds"][:3], [
+                ("tcp-mixed", 51000), ("udp-mixed", 51001), ("tcp-mixed", 51002),
+            ])
+            self.assertEqual(result["denied"], [
+                ("tcp-mixed", 51000, 13, 10013), ("udp-mixed", 51001, 13, 10013),
+            ])
+            self.assertEqual(result["candidate_ports"][:3], [51000, 51001, 51002])
+            self.assertEqual(result["ports"]["core"], 51002)
+            self.assertEqual(len(set(result["ports"].values())), 4)
+            self.assertEqual(result["mixed_ports"], [51002])
+            self.assertTrue(result["sockets"] and all(item.closed for item in result["sockets"]))
+            self.assertEqual(result["active"], {"tcp": set(), "udp": set()})
+
+        with self.subTest(direction="targeted-denials-exhaust-bounded-candidates"):
+            result = exercise(deny_all=True)
+            self.assertIsInstance(result["failure"], OSError)
+            self.assertEqual(len(result["pair_binds"]), 32)
+            self.assertEqual(len(result["candidate_ports"]), 32)
+            self.assertEqual(len(set(result["candidate_ports"])), 32)
+            self.assertRegex(
+                str(result["failure"]),
+                r"last bind error type=SyntheticWsaeacces errno=13 winerror=10013 stage=udp-mixed",
+            )
+            self.assertNotIn("synthetic access denial", str(result["failure"]))
+            self.assertEqual(result["ports"], result["original_ports"])
+            self.assertEqual(result["target"], result["original_target"])
+            self.assertTrue(result["sockets"] and all(item.closed for item in result["sockets"]))
+            self.assertEqual(result["active"], {"tcp": set(), "udp": set()})
+
     def test_mixed_port_exhaustion_reports_sanitized_bind_code(self):
         original_ports, original_target = lab.PORTS.copy(), lab.TARGET
         sockets = []

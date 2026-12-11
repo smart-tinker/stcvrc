@@ -214,6 +214,14 @@ function Remove-CvrSyntheticLegacyPreimage {
     Assert-CvrLegacyState -Expected $Fixture.baseline -Phase 'synthetic baseline restore'
 }
 
+function Test-CvrLegacyTransactionStopUnconfirmed {
+    param([Parameter(Mandatory)][object]$ErrorValue)
+    if (Get-Command -Name Test-CvrNativeJobStopUnconfirmed -CommandType Function -ErrorAction SilentlyContinue) {
+        return [bool](Test-CvrNativeJobStopUnconfirmed -ErrorValue $ErrorValue)
+    }
+    return $false
+}
+
 function Invoke-CvrStateTransaction {
     param(
         [string]$Phase,
@@ -231,6 +239,7 @@ function Invoke-CvrStateTransaction {
 
     $result = $null
     $actionFailure = $null
+    $actionException = $null
     try {
         $result = & $Action
         if ($script:legacyStateFixture) {
@@ -238,6 +247,18 @@ function Invoke-CvrStateTransaction {
         }
     } catch {
         $actionFailure = $_.Exception.Message
+        $actionException = $_.Exception
+    }
+    if ($actionException -and (Test-CvrLegacyTransactionStopUnconfirmed -ErrorValue $actionException)) {
+        Write-Host "STCVRC_IDLE_RESTORE outcome=suppressed reason=process-tree-unconfirmed phase=$Phase"
+        throw $actionException
+    }
+    if (Get-Command -Name Stop-CvrRunnerRuntime -CommandType Function -ErrorAction SilentlyContinue) {
+        try { Stop-CvrRunnerRuntime }
+        catch {
+            if (Test-CvrLegacyTransactionStopUnconfirmed -ErrorValue $_) { throw $_.Exception }
+            throw
+        }
     }
 
     $restoreFailures = [Collections.Generic.List[string]]::new()
@@ -245,6 +266,7 @@ function Invoke-CvrStateTransaction {
         Restore-CvrLegacyState -State $legacyPreimage
         Assert-CvrLegacyState -Expected $legacyPreimage -Phase "$Phase legacy restore"
     } catch {
+        if (Test-CvrLegacyTransactionStopUnconfirmed -ErrorValue $_) { throw $_.Exception }
         $restoreFailures.Add("legacy state: $($_.Exception.Message)")
     }
     if ($corePreimage) {
@@ -252,6 +274,7 @@ function Invoke-CvrStateTransaction {
             Restore-CvrCorePairPreimage -Preimage $corePreimage -HelperVersion $HelperVersion
             Assert-CvrCorePairPreimage -Preimage $corePreimage -Phase $Phase
         } catch {
+            if (Test-CvrLegacyTransactionStopUnconfirmed -ErrorValue $_) { throw $_.Exception }
             $restoreFailures.Add("separate core files: $($_.Exception.Message)")
         }
     }
