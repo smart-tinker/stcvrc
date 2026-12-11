@@ -373,6 +373,7 @@ function Invoke-CvrOverlayReinstallAction {
     $overlayInterval = $null
     $treeCleanupFailure = $null
     $otherCleanupFailure = $null
+    $overlayDiagnosticStage = 'setup'
     try {
         if (-not (Test-Path -LiteralPath $guiPath -PathType Leaf)) { throw 'Pinned CVR 2.5.10 GUI is missing before overlay.' }
         $expectedGuiSha = ([string]$env:CVR_2510_GUI_SHA256).ToLowerInvariant()
@@ -400,8 +401,11 @@ function Invoke-CvrOverlayReinstallAction {
         $guiExitedDuringOverlay = $false
         $nativeSnapshot = $null
         while ($installerWatch.ElapsedMilliseconds -lt 120000) {
+            $overlayDiagnosticStage = 'snapshot'
             $nativeSnapshot = Get-CvrNativeJobProcessSnapshot -NativeProcess $installerNative
+            $overlayDiagnosticStage = 'gui-refresh'
             $gui.Refresh()
+            $overlayDiagnosticStage = 'exit-time-compare'
             if ($gui.HasExited -and $nativeSnapshot.RootExitUtc -ne [DateTime]::MinValue) {
                 $guiExitTime = $gui.ExitTime.ToUniversalTime()
                 if ($guiExitTime -ge $installerNative.Job.StartedUtc.ToUniversalTime() -and $guiExitTime -lt $nativeSnapshot.RootExitUtc.ToUniversalTime()) {
@@ -413,8 +417,11 @@ function Invoke-CvrOverlayReinstallAction {
             if ($remainingMilliseconds -le 0) { break }
             Start-Sleep -Milliseconds ([Math]::Max(1,[Math]::Min(50,$remainingMilliseconds)))
         }
+        $overlayDiagnosticStage = 'installer-complete'
         $installerResult = Complete-CvrNativeJobProcess -NativeProcess $installerNative -OperationTimeoutMilliseconds 120000
+        $overlayDiagnosticStage = 'gui-refresh'
         $gui.Refresh()
+        $overlayDiagnosticStage = 'exit-time-compare'
         if ($gui.HasExited -and $installerResult.RootExitUtc -ne [DateTime]::MinValue) {
             $guiExitTime = $gui.ExitTime.ToUniversalTime()
             if ($guiExitTime -ge $installerNative.Job.StartedUtc.ToUniversalTime() -and $guiExitTime -lt $installerResult.RootExitUtc.ToUniversalTime()) {
@@ -434,10 +441,18 @@ function Invoke-CvrOverlayReinstallAction {
         Assert-NoCvrProcesses
         Write-Host 'CVR 2.5.10 overlay completed while the pinned GUI process was running; app exited during overlay and both owned process trees were closed.'
     } catch {
-        if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) {
+        $overlayFailureRecord = $_
+        try {
+            $safeOverlayStage=if([string]$overlayDiagnosticStage -in @('snapshot','gui-refresh','exit-time-compare','installer-complete')){[string]$overlayDiagnosticStage}else{'unknown'}
+            $safeOverlayType='unknown';try{$candidateOverlayType=[string]$overlayFailureRecord.Exception.GetType().Name;if($candidateOverlayType -match '^[A-Za-z][A-Za-z0-9]{0,63}$'){$safeOverlayType=$candidateOverlayType}}catch{}
+            $safeOverlayLine=0;$safeOverlayScript='other'
+            try{$overlayInfo=$overlayFailureRecord.InvocationInfo;$candidateOverlayLine=[int]$overlayInfo.ScriptLineNumber;if($candidateOverlayLine -ge 1 -and $candidateOverlayLine -le 10000){$safeOverlayLine=$candidateOverlayLine};if([IO.Path]::GetFileName([string]$overlayInfo.ScriptName) -ceq 'windows_install_update.ps1'){$safeOverlayScript='windows_install_update.ps1'}}catch{}
+            Write-Host ("STCVRC_DIAG overlay-first-failure stage={0} type={1} line={2} script={3}" -f $safeOverlayStage,$safeOverlayType,$safeOverlayLine,$safeOverlayScript)
+        } catch {}
+        if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $overlayFailureRecord) {
             $script:nativeProcessTreeClosureUnconfirmed = $true
             if (-not $script:nativeProcessTreeClosureFailure) { $script:nativeProcessTreeClosureFailure = $_.Exception }
-            throw $_.Exception
+            throw $overlayFailureRecord.Exception
         }
         throw
     } finally {

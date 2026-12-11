@@ -59,7 +59,7 @@ if (-not (Test-Path -LiteralPath $helperPath -PathType Leaf)) {
 }
 . $helperPath
 
-$required = @('Connect-CvrWebSocketWithDeadline','Send-CvrWebSocketMessage','Receive-CvrWebSocketMessage','Receive-CvrWebSocketTextMessage','Receive-CvrWebSocketJsonMessage','Invoke-CvrCdpRequest','Close-CvrWebSocketWithDeadline','Wait-CvrProcessWithDeadline','New-CvrNativeDiagnosticLine')
+$required = @('Connect-CvrWebSocketWithDeadline','Send-CvrWebSocketMessage','Receive-CvrWebSocketMessage','Receive-CvrWebSocketTextMessage','Receive-CvrWebSocketJsonMessage','Invoke-CvrCdpRequest','Close-CvrWebSocketWithDeadline','Wait-CvrProcessWithDeadline','New-CvrNativeDiagnosticLine','Get-CvrNativeJobProcessIdSnapshot')
 foreach ($name in $required) {
     if (-not (Get-Command -Name $name -CommandType Function -ErrorAction SilentlyContinue)) {
         throw "Expected behavior RED: required bounded wait function is missing: $name"
@@ -884,6 +884,12 @@ try {
     if ($identityDelta117 -gt 10 -or [Math]::Abs([long]$convertedDmtf117 - $probeCreationTicks117) -gt 10) {
         throw 'cim-creation-date-does-not-match-job-start'
     }
+$pidList117=Get-CvrNativeJobProcessIdSnapshot -NativeProcess $probeJob117
+$rootOccurrences117=@($pidList117.ProcessIds | Where-Object {[uint32]$_ -eq [uint32]$probePid117}).Count
+if (-not [bool]$pidList117.Complete -or -not [bool]$pidList117.Stable -or [string]$pidList117.FailureReason -cne 'none' -or [bool]$pidList117.RootExited -or
+    [uint32]$pidList117.ActiveBefore -ne 1 -or [uint32]$pidList117.ActiveAfter -ne 1 -or [uint32]$pidList117.AssignedCount -ne 1 -or
+    [uint32]$pidList117.ListCount -ne 1 -or $rootOccurrences117 -ne 1 -or [uint32]$pidList117.RootOccurrences -ne 1) {throw 'job-pid-list-not-complete-stable-root-once'}
+Write-Host ("STCVRC_JOB_PID_LIST scenario=issue117 complete=true stable=true assigned={0} listed={1} activeBefore={2} activeAfter={3} rootOccurrences={4}" -f [uint32]$pidList117.AssignedCount,[uint32]$pidList117.ListCount,[uint32]$pidList117.ActiveBefore,[uint32]$pidList117.ActiveAfter,$rootOccurrences117)
 # Issue 117: exercise sanitized stop-stage diagnostics through the production Stop-CvrRunnerRuntime.
 $runnerStopDiagnosticsPass117=$false
 $runnerStopDiagnosticsFailures117=[Collections.Generic.List[string]]::new()

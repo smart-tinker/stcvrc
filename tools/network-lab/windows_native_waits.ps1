@@ -363,6 +363,21 @@ namespace Stcvrc
         public System.DateTime RootExitUtc { get; internal set; }
     }
 
+    public sealed class CvrJobProcessIdSnapshot
+    {
+        public bool Complete { get; internal set; }
+        public bool Stable { get; internal set; }
+        public bool RootExited { get; internal set; }
+        public uint RootProcessId { get; internal set; }
+        public uint ActiveBefore { get; internal set; }
+        public uint ActiveAfter { get; internal set; }
+        public uint AssignedCount { get; internal set; }
+        public uint ListCount { get; internal set; }
+        public uint RootOccurrences { get; internal set; }
+        public uint[] ProcessIds { get; internal set; }
+        public string FailureReason { get; internal set; }
+    }
+
     public sealed class CvrNativeProcessException : System.Exception
     {
         public string Role { get; private set; }
@@ -396,7 +411,10 @@ namespace Stcvrc
         private const uint WAIT_OBJECT_0 = 0;
         private const uint TERMINATION_CODE = 0xE0000001;
         private const int JobObjectBasicAccountingInformation = 1;
+        private const int JobObjectBasicProcessIdList = 3;
         private const int JobObjectExtendedLimitInformation = 9;
+        private const int ErrorMoreData = 234;
+        private const int MaximumProcessIdSnapshotCount = 8;
         private System.IntPtr _job;
         private System.IntPtr _process;
         private System.IntPtr _thread;
@@ -494,6 +512,37 @@ namespace Stcvrc
                 if (job != System.IntPtr.Zero) CloseHandle(job);
                 throw;
             }
+        }
+
+        public CvrJobProcessIdSnapshot GetProcessIdSnapshot()
+        {
+            if (_disposed) throw new System.ObjectDisposedException("CvrJobProcess");
+            CvrJobProcessIdSnapshot result = new CvrJobProcessIdSnapshot();
+            result.RootProcessId = unchecked((uint)_processId); result.ProcessIds = new uint[0]; result.FailureReason = "unknown";
+            uint activeBefore;
+            if (!TryGetActiveCount(out activeBefore)) { result.FailureReason = "job-query"; return result; }
+            result.ActiveBefore = activeBefore;
+            if (RootIsSignaled()) { result.RootExited = true; result.FailureReason = "root-exited"; return result; }
+            uint assignedFirst, listedFirst, assignedSecond, listedSecond; uint[] idsFirst, idsSecond; string queryFailure;
+            if (!TryQueryProcessIds(_job, out assignedFirst, out listedFirst, out idsFirst, out queryFailure)) { result.FailureReason = queryFailure; return result; }
+            if (!TryQueryProcessIds(_job, out assignedSecond, out listedSecond, out idsSecond, out queryFailure)) { result.FailureReason = queryFailure; return result; }
+            uint activeAfter;
+            if (!TryGetActiveCount(out activeAfter)) { result.FailureReason = "job-query"; return result; }
+            result.ActiveAfter = activeAfter; result.AssignedCount = assignedSecond; result.ListCount = listedSecond; result.ProcessIds = idsSecond;
+            for (int i = 0; i < idsSecond.Length; i++) if (idsSecond[i] == result.RootProcessId) result.RootOccurrences++;
+            result.RootExited = RootIsSignaled();
+            if (result.RootExited) { result.FailureReason = "root-exited"; return result; }
+            bool sameIds = idsFirst.Length == idsSecond.Length;
+            if (sameIds) for (int i = 0; i < idsFirst.Length && sameIds; i++)
+            {
+                bool found = false;
+                for (int j = 0; j < idsSecond.Length; j++) if (idsFirst[i] == idsSecond[j]) { found = true; break; }
+                if (!found) sameIds = false;
+            }
+            if (assignedFirst != assignedSecond || listedFirst != listedSecond || !sameIds || activeBefore != activeAfter) { result.FailureReason = "race"; return result; }
+            if (assignedSecond != listedSecond || assignedSecond != activeBefore || assignedSecond != activeAfter) { result.FailureReason = "incomplete"; return result; }
+            if (result.RootOccurrences != 1) { result.FailureReason = "root-missing"; return result; }
+            result.Complete = true; result.Stable = true; result.FailureReason = "none"; return result;
         }
 
         public CvrJobWaitResult GetSnapshot()
@@ -694,6 +743,28 @@ namespace Stcvrc
             return QueryActiveCount(job, out finalActive) && WaitForSingleObject(process, 0) == WAIT_OBJECT_0 && finalActive == 0;
         }
 
+        private static bool TryQueryProcessIds(System.IntPtr job, out uint assigned, out uint listed, out uint[] processIds, out string failureReason)
+        {
+            assigned=0;listed=0;processIds=new uint[0];failureReason="unknown";
+            if(job==System.IntPtr.Zero){failureReason="job-query";return false;}
+            int size=8+MaximumProcessIdSnapshotCount*System.IntPtr.Size;System.IntPtr buffer=System.Runtime.InteropServices.Marshal.AllocHGlobal(size);
+            try{
+                for(int offset=0;offset<size;offset+=4)System.Runtime.InteropServices.Marshal.WriteInt32(buffer,offset,0);
+                uint returned;
+                if(!QueryInformationJobObject(job,JobObjectBasicProcessIdList,buffer,(uint)size,out returned)){failureReason=System.Runtime.InteropServices.Marshal.GetLastWin32Error()==ErrorMoreData?"incomplete":"job-query";return false;}
+                assigned=unchecked((uint)System.Runtime.InteropServices.Marshal.ReadInt32(buffer,0));listed=unchecked((uint)System.Runtime.InteropServices.Marshal.ReadInt32(buffer,4));
+                if(assigned>MaximumProcessIdSnapshotCount||listed>MaximumProcessIdSnapshotCount||assigned!=listed||returned<(uint)(8+((int)listed*System.IntPtr.Size))){failureReason="incomplete";return false;}
+                uint[] values=new uint[(int)listed];
+                for(int i=0;i<values.Length;i++){
+                    int offset=8+i*System.IntPtr.Size;
+                    ulong pid=System.IntPtr.Size==4?(ulong)unchecked((uint)System.Runtime.InteropServices.Marshal.ReadInt32(buffer,offset)):unchecked((ulong)System.Runtime.InteropServices.Marshal.ReadInt64(buffer,offset));
+                    if(pid==0||pid>System.UInt32.MaxValue){failureReason="invalid";return false;}values[i]=(uint)pid;
+                    for(int j=0;j<i;j++)if(values[j]==values[i]){failureReason="invalid";return false;}
+                }
+                processIds=values;failureReason="none";return true;
+            }finally{System.Runtime.InteropServices.Marshal.FreeHGlobal(buffer);}
+        }
+
         private static bool QueryActiveCount(System.IntPtr job, out uint active)
         {
             active = System.UInt32.MaxValue;
@@ -794,6 +865,8 @@ namespace Stcvrc
         private static extern bool SetInformationJobObject(System.IntPtr job, int infoClass, System.IntPtr info, uint length);
         [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool QueryInformationJobObject(System.IntPtr job, int infoClass, out JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info, uint length, out uint returned);
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool QueryInformationJobObject(System.IntPtr job, int infoClass, System.IntPtr info, uint length, out uint returned);
         [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool AssignProcessToJobObject(System.IntPtr job, System.IntPtr process);
         [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
@@ -917,6 +990,13 @@ function Get-CvrNativeJobProcessSnapshot {
     param([Parameter(Mandatory)][object]$NativeProcess)
     if ($NativeProcess.Closed) { throw 'Native process handle is already closed.' }
     return $NativeProcess.Job.GetSnapshot()
+}
+
+function Get-CvrNativeJobProcessIdSnapshot {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][object]$NativeProcess)
+    if ($NativeProcess.Closed) { throw 'Native process handle is already closed.' }
+    return $NativeProcess.Job.GetProcessIdSnapshot()
 }
 
 function Stop-CvrNativeJobProcess {
