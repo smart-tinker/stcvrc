@@ -732,9 +732,12 @@ function Stop-CvrRunnerRuntime {
     $serviceDeleteIssued = $false
     $terminationRequests = @{}
     $timedOut = $false
+    $diagnosticStage = 'cim-read'
     try {
         while ($watch.ElapsedMilliseconds -lt $proofDeadlineMilliseconds) {
+            $diagnosticStage = 'cim-read'
             $snapshot = Get-CvrRunnerStopSnapshot -Watch $watch -AbsoluteDeadlineMilliseconds $proofDeadlineMilliseconds
+            $diagnosticStage = 'service-identity'
             if ($snapshot.Services.Count -gt 1) { throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds) }
             $service = if ($snapshot.Services.Count -eq 1) { $snapshot.Services[0] } else { $null }
             if ($service) {
@@ -761,6 +764,7 @@ function Stop-CvrRunnerRuntime {
                     throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds)
                 }
             }
+            $diagnosticStage = 'process-identity'
             $serviceProcesses = @($snapshot.Processes | Where-Object { [string]$_.Name -ieq 'clash-verge-service.exe' })
             if ($serviceProcesses.Count -gt 1) { throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds) }
             $rows = [Collections.Generic.List[object]]::new()
@@ -801,6 +805,7 @@ function Stop-CvrRunnerRuntime {
                 } else {
                     throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds)
                 }
+                $diagnosticStage = 'creation-time'
                 $createdFileTime = ConvertTo-CvrNativeProcessCreationFileTimeUtc -CreationDate $process.CreationDate
                 if ($createdFileTime -le 0) { throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds) }
                 $rows.Add([PSCustomObject]@{ ProcessId=[int]$process.ProcessId; CreatedFileTime=[long]$createdFileTime; Path=$path; Kind=$kind })
@@ -819,6 +824,7 @@ function Stop-CvrRunnerRuntime {
                     if ($remainingOperation -le 0) { $timedOut = $true; $script:nativeWaitTimedOut = $true }
                     else {
                         try {
+                            $diagnosticStage = 'service-stop'
                             $null = Invoke-CvrNativeJobProcess -Role 'sc-stop' -FilePath $scExe -ArgumentList @('stop','clash_verge_service') -WorkingDirectory $system32 -OperationTimeoutMilliseconds $remainingOperation -CleanupTimeoutMilliseconds 10000 -DeadlineWatch $watch -DeadlineMilliseconds $operationBudgetMilliseconds
                         } catch {
                             if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) { throw $_.Exception }
@@ -832,6 +838,7 @@ function Stop-CvrRunnerRuntime {
                     else {
                         $serviceDeleteIssued = $true
                         try {
+                            $diagnosticStage = 'service-delete'
                             $null = Invoke-CvrNativeJobProcess -Role 'sc-delete' -FilePath $scExe -ArgumentList @('delete','clash_verge_service') -WorkingDirectory $system32 -OperationTimeoutMilliseconds $remainingOperation -CleanupTimeoutMilliseconds 10000 -DeadlineWatch $watch -DeadlineMilliseconds $operationBudgetMilliseconds
                         } catch {
                             if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) { throw $_.Exception }
@@ -851,6 +858,7 @@ function Stop-CvrRunnerRuntime {
                                 $timedOut = $true
                                 $script:nativeWaitTimedOut = $true
                             } else {
+                                $diagnosticStage = 'termination-proof'
                                 $termination = [Stcvrc.CvrJobProcess]::RequestTerminateExisting([int]$row.ProcessId,[long]$row.CreatedFileTime,[string]$row.Path)
                                 if ([string]$termination.Outcome -notin @('request-sent','already-exited','not-found')) {
                                     throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds)
@@ -867,6 +875,7 @@ function Stop-CvrRunnerRuntime {
                                 $script:nativeWaitTimedOut = $true
                                 break
                             }
+                            $diagnosticStage = 'termination-proof'
                             $termination = [Stcvrc.CvrJobProcess]::RequestTerminateExisting([int]$row.ProcessId,[long]$row.CreatedFileTime,[string]$row.Path)
                             if ([string]$termination.Outcome -notin @('request-sent','already-exited','not-found')) {
                                 throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds)
@@ -883,6 +892,7 @@ function Stop-CvrRunnerRuntime {
                     $script:nativeWaitTimedOut = $true
                 }
             }
+            $diagnosticStage = 'stop-proof'
             $sleepRemaining = $proofDeadlineMilliseconds - [int]$watch.ElapsedMilliseconds
             if ($sleepRemaining -lt 1) { break }
             Start-Sleep -Milliseconds ([Math]::Max(1,[Math]::Min(200,$sleepRemaining)))
@@ -895,7 +905,21 @@ function Stop-CvrRunnerRuntime {
         }
         $timedOut = ($timedOut -or $errorTimedOut -or $watch.ElapsedMilliseconds -ge $operationBudgetMilliseconds)
         if ($timedOut) { $script:nativeWaitTimedOut = $true }
-        Write-Host "STCVRC_RUNNER_STOP state=unconfirmed timedOut=$($timedOut.ToString().ToLowerInvariant()) operationMs=$([Math]::Min($watch.ElapsedMilliseconds,$operationBudgetMilliseconds)) proofMs=$($watch.ElapsedMilliseconds) result=FAIL"
+        $diagnosticReason = if ($timedOut) {
+            'timeout'
+        } else {
+            switch ($diagnosticStage) {
+                'cim-read' { 'cim-read-failed' }
+                'service-identity' { 'service-identity-refused' }
+                'process-identity' { 'process-identity-refused' }
+                'creation-time' { 'creation-time-invalid' }
+                'service-stop' { 'service-stop-unconfirmed' }
+                'service-delete' { 'service-delete-unconfirmed' }
+                'termination-proof' { 'termination-unconfirmed' }
+                default { 'stop-proof-unconfirmed' }
+            }
+        }
+        Write-Host "STCVRC_RUNNER_STOP state=unconfirmed stage=$diagnosticStage reason=$diagnosticReason timedOut=$($timedOut.ToString().ToLowerInvariant()) operationMs=$([Math]::Min($watch.ElapsedMilliseconds,$operationBudgetMilliseconds)) proofMs=$($watch.ElapsedMilliseconds) result=FAIL"
         throw (New-CvrRunnerStopUnconfirmed -TimedOut:$timedOut -ElapsedMilliseconds $watch.ElapsedMilliseconds)
     } finally {
         $watch.Stop()

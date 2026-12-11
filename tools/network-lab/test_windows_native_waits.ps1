@@ -736,15 +736,19 @@ try{
         throw 'Unexpected synthetic CIM query.'
     }
     $script:callMode106='stop';$script:nativeWaitTimedOut=$false;$script:lastPid106=0;$script:lastCreated106=0L
-    $stopError106=$null
-    try{Stop-CvrRunnerRuntime}catch{$stopError106=$_.Exception}
+    $stopOutput106=@(& { try { Stop-CvrRunnerRuntime } catch { $_.Exception } } 6>&1)
+    $stopErrors106=@($stopOutput106 | Where-Object { $_ -is [Stcvrc.CvrNativeProcessException] } | Select-Object -First 1)
+    $stopError106=if($stopErrors106.Count){$stopErrors106[0]}else{$null}
+    $stopDiagnostics106=@($stopOutput106 | Where-Object { $_ -is [Management.Automation.InformationRecord] } | ForEach-Object { [string]$_.MessageData } | Where-Object { $_ -like 'STCVRC_RUNNER_STOP state=unconfirmed *' } | Select-Object -First 1)
+    $stopDiagnostic106=if($stopDiagnostics106.Count){[string]$stopDiagnostics106[0]}else{''}
     $stopGone106=Test-CvrSyntheticRootGone106 -Id $script:lastPid106 -Creation $script:lastCreated106
     $ownedCleanup106=$ownedCleanup106 -and $stopGone106
     $stopClassified106=($stopError106 -is [Stcvrc.CvrNativeProcessException] -and $stopError106.Reason -ceq 'runner-stop-unconfirmed' -and -not $stopError106.TreeStopped -and $stopError106.TimedOut)
+    $stopDiagnosticPass106=($stopDiagnostic106 -match '^STCVRC_RUNNER_STOP state=unconfirmed stage=(?:service-stop|stop-proof) reason=timeout timedOut=true operationMs=[0-9]+ proofMs=[0-9]+ result=FAIL$')
     $stopCimBounded106=($script:cimTimeouts106.Count -gt 4 -and @($script:cimTimeouts106|Where-Object{$_ -lt 1 -or $_ -gt 6}).Count -eq 0)
     $stopElapsed106=[long]$script:stopWatch106.ElapsedMilliseconds
-$stopPass106=($stopClassified106 -and $script:nativeWaitTimedOut -and $stopCimBounded106 -and $script:stopRequestPass106 -and $script:stopCalls106 -eq 1 -and -not $script:stopUnexpected106 -and $stopGone106 -and $stopElapsed106 -le 8000)
-    Write-Host ("STCVRC_CASE issue=106 case=service-stop classified=$stopClassified106 timeout=$([bool]$script:nativeWaitTimedOut) sameDeadline=$($script:stopRequestPass106) boundedCim=$stopCimBounded106 elapsedMs=$stopElapsed106 rootGone=$stopGone106 result=$(if($stopPass106){'PASS'}else{'RED'})")
+$stopPass106=($stopClassified106 -and $stopDiagnosticPass106 -and $script:nativeWaitTimedOut -and $stopCimBounded106 -and $script:stopRequestPass106 -and $script:stopCalls106 -eq 1 -and -not $script:stopUnexpected106 -and $stopGone106 -and $stopElapsed106 -le 8000)
+    Write-Host ("STCVRC_CASE issue=106 case=service-stop classified=$stopClassified106 diagnostic=$stopDiagnosticPass106 timeout=$([bool]$script:nativeWaitTimedOut) sameDeadline=$($script:stopRequestPass106) boundedCim=$stopCimBounded106 elapsedMs=$stopElapsed106 rootGone=$stopGone106 result=$(if($stopPass106){'PASS'}else{'RED'})")
     if(-not $stopPass106){$issue106Failures.Add('service-stop')}
     Microsoft.PowerShell.Management\Remove-Item -Path Function:\Get-CimInstance -ErrorAction Stop
 
@@ -825,6 +829,121 @@ try {
     if ($identityDelta117 -gt 10 -or [Math]::Abs([long]$convertedDmtf117 - $probeCreationTicks117) -gt 10) {
         throw 'cim-creation-date-does-not-match-job-start'
     }
+# Issue 117: exercise sanitized stop-stage diagnostics through the production Stop-CvrRunnerRuntime.
+$runnerStopDiagnosticsPass117=$false
+$runnerStopDiagnosticsFailures117=[Collections.Generic.List[string]]::new()
+$installSource117=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'windows_install_update.ps1'),[Text.UTF8Encoding]::new($false,$true))
+$installTokens117=$null;$installErrors117=$null
+$installAst117=[System.Management.Automation.Language.Parser]::ParseInput($installSource117,[ref]$installTokens117,[ref]$installErrors117)
+if($installErrors117.Count){throw 'Production install/update source parse failed in issue 117 stop diagnostic fixture.'}
+$installNames117=@('Get-CvrRunnerStopSnapshot','New-CvrRunnerStopUnconfirmed','Stop-CvrRunnerRuntime')
+$installFns117=@{}
+foreach($name117 in $installNames117){
+    $node117=$installAst117.Find({param($n)$n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name117},$true)
+    if(-not $node117){throw "Expected behavior RED: issue 117 production function is missing: $name117"}
+    $installFns117[$name117]=$node117.Extent.Text
+}
+$priorFunctions117=@{}
+foreach($name117 in $installNames117){$priorFunctions117[$name117]=Get-Command -Name $name117 -CommandType Function -ErrorAction SilentlyContinue}
+$priorCimFunction117=Get-Command -Name Get-CimInstance -CommandType Function -ErrorAction SilentlyContinue
+$priorNativeInvoke117=Get-Command -Name Invoke-CvrNativeJobProcess -CommandType Function -ErrorAction SilentlyContinue
+if($priorCimFunction117){throw 'Issue 117 runner-stop fixture found an unexpected Get-CimInstance function shadow.'}
+$vars117=@{
+    serviceData=$script:serviceData;coreSha=$script:coreSha;allowedInstallDirs=$script:allowedInstallDirs
+    stockProgramFilesCore=$script:stockProgramFilesCore;idleCorePair=$script:idleCorePair
+}
+$envNames117=@('CVR_258_SERVICE_SHA256','CVR_2510_SERVICE_SHA256','CVR_258_GUI_SHA256','CVR_2510_GUI_SHA256')
+$env117=@{};foreach($name117 in $envNames117){$env117[$name117]=[Environment]::GetEnvironmentVariable($name117,'Process')}
+$root117=Join-Path $env:RUNNER_TEMP ('stcvrc-stop-diag-117-'+[guid]::NewGuid().ToString('N'))
+$serviceData117=Join-Path $root117 'ProgramData\clash-verge-service'
+$serviceExe117=Join-Path $serviceData117 'bin\clash-verge-service.exe'
+$script:runnerStopScenario117=''
+$script:runnerStopServiceExe117=$serviceExe117
+$script:runnerStopPid117=$probePid117
+$script:runnerStopCreationDate117=[DateTime]::MinValue
+$script:runnerStopNativeCalls117=0
+$runnerStopCases117=@(
+    [PSCustomObject]@{Scenario='cim-read';Stage='cim-read';Reason='cim-read-failed';TimedOut=$false},
+    [PSCustomObject]@{Scenario='service-identity';Stage='service-identity';Reason='service-identity-refused';TimedOut=$false},
+    [PSCustomObject]@{Scenario='process-identity';Stage='process-identity';Reason='process-identity-refused';TimedOut=$false},
+    [PSCustomObject]@{Scenario='creation-time';Stage='creation-time';Reason='creation-time-invalid';TimedOut=$false},
+    [PSCustomObject]@{Scenario='termination-proof';Stage='termination-proof';Reason='termination-unconfirmed';TimedOut=$false}
+)
+try{
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $serviceExe117))
+    [IO.File]::WriteAllBytes($serviceExe117,[Text.Encoding]::ASCII.GetBytes('synthetic pinned service image for sanitized diagnostic fixture'))
+    $serviceHash117=(Get-FileHash -LiteralPath $serviceExe117 -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+    $script:serviceData=$serviceData117;$script:coreSha=('a'*64);$script:allowedInstallDirs=@();$script:stockProgramFilesCore=$null;$script:idleCorePair=$null
+    $env:CVR_258_SERVICE_SHA256=$serviceHash117;$env:CVR_2510_SERVICE_SHA256=$serviceHash117
+    $env:CVR_258_GUI_SHA256=('b'*64);$env:CVR_2510_GUI_SHA256=$env:CVR_258_GUI_SHA256
+    $script:runnerStopCreationDate117=[DateTime]$rows117[0].CreationDate
+    foreach($name117 in $installNames117){Invoke-Expression $installFns117[$name117]}
+    function Get-CimInstance {
+        [CmdletBinding()]
+        param([string]$ClassName,[string]$Filter,[int]$OperationTimeoutSec)
+        if($script:runnerStopScenario117 -ceq 'cim-read'){throw 'synthetic CIM read failure'}
+        if($ClassName -ceq 'Win32_Service'){
+            $serviceName117=if($script:runnerStopScenario117 -ceq 'service-identity'){'unexpected_service'}else{'clash_verge_service'}
+            $serviceState117=if($script:runnerStopScenario117 -ceq 'termination-proof'){'Stopped'}else{'Running'}
+            return [PSCustomObject]@{Name=$serviceName117;State=$serviceState117;PathName=('"' + [IO.Path]::GetFullPath($script:runnerStopServiceExe117) + '"');ProcessId=$script:runnerStopPid117}
+        }
+        if($ClassName -ceq 'Win32_Process'){
+            if($script:runnerStopScenario117 -ceq 'process-identity'){
+                return [PSCustomObject]@{Name='unexpected.exe';ExecutablePath=$script:runnerStopServiceExe117;ProcessId=$script:runnerStopPid117;CreationDate=$script:runnerStopCreationDate117}
+            }
+            if($script:runnerStopScenario117 -ceq 'creation-time'){
+                return [PSCustomObject]@{Name='clash-verge-service.exe';ExecutablePath=$script:runnerStopServiceExe117;ProcessId=$script:runnerStopPid117;CreationDate='invalid-creation-time'}
+            }
+            if($script:runnerStopScenario117 -ceq 'termination-proof'){
+                return [PSCustomObject]@{Name='clash-verge-service.exe';ExecutablePath=$script:runnerStopServiceExe117;ProcessId=$script:runnerStopPid117;CreationDate=$script:runnerStopCreationDate117}
+            }
+            return @()
+        }
+        throw 'unexpected synthetic CIM class'
+    }
+    function Invoke-CvrNativeJobProcess {
+        [CmdletBinding()]
+        param([string]$Role,[string]$FilePath,[string[]]$ArgumentList,[string]$WorkingDirectory,[string]$ExpectedSha256,[int]$OperationTimeoutMilliseconds=60000,[int]$CleanupTimeoutMilliseconds=10000,[Diagnostics.Stopwatch]$DeadlineWatch,[int]$DeadlineMilliseconds=0)
+        $script:runnerStopNativeCalls117++
+        throw 'native process launch was not expected in stop diagnostic fixture'
+    }
+    function Invoke-CvrRunnerStopDiagnostic117 {
+        param([string]$Scenario)
+        $script:runnerStopScenario117=$Scenario
+        $script:nativeWaitTimedOut=$false
+        $output117=@(& { try { Stop-CvrRunnerRuntime } catch { $_.Exception } } 6>&1)
+        $exception117=@($output117 | Where-Object { $_ -is [Stcvrc.CvrNativeProcessException] } | Select-Object -First 1)
+        $exception117=if($exception117.Count){$exception117[0]}else{$null}
+        $line117=@($output117 | Where-Object { $_ -is [Management.Automation.InformationRecord] } | ForEach-Object { [string]$_.MessageData } | Where-Object { $_ -like 'STCVRC_RUNNER_STOP state=unconfirmed *' } | Select-Object -First 1)
+        $line117=if($line117.Count){[string]$line117[0]}else{''}
+        return [PSCustomObject]@{Exception=$exception117;Diagnostic=$line117;NativeWaitTimedOut=[bool]$script:nativeWaitTimedOut}
+    }
+    foreach($case117 in $runnerStopCases117){
+        $result117=Invoke-CvrRunnerStopDiagnostic117 -Scenario $case117.Scenario
+        $pattern117='^STCVRC_RUNNER_STOP state=unconfirmed stage='+[regex]::Escape($case117.Stage)+' reason='+[regex]::Escape($case117.Reason)+' timedOut='+$case117.TimedOut.ToString().ToLowerInvariant()+' operationMs=[0-9]+ proofMs=[0-9]+ result=FAIL$'
+        $typed117=($result117.Exception -is [Stcvrc.CvrNativeProcessException] -and $result117.Exception.Reason -ceq 'runner-stop-unconfirmed' -and -not [bool]$result117.Exception.TreeStopped -and [bool]$result117.Exception.TimedOut -eq [bool]$case117.TimedOut)
+        $timeoutFlag117=([bool]$script:nativeWaitTimedOut -eq [bool]$case117.TimedOut)
+        $diagnostic117=($result117.Diagnostic -match $pattern117)
+        $live117=Get-CvrNativeJobProcessSnapshot -NativeProcess $probeJob117
+        $noMutation117=([uint64]$live117.ActiveProcesses -eq 1 -and -not [bool]$live117.RootExited -and $script:runnerStopNativeCalls117 -eq 0)
+        $casePass117=($typed117 -and $timeoutFlag117 -and $diagnostic117 -and $noMutation117)
+        Write-Host ("STCVRC_CASE issue=117 case=runner-stop-diagnostic scenario=$($case117.Scenario) stage=$($case117.Stage) reason=$($case117.Reason) timeout=$timeoutFlag117 typed=$typed117 noMutation=$noMutation117 result=$(if($casePass117){'PASS'}else{'RED'})")
+        if(-not $casePass117){$runnerStopDiagnosticsFailures117.Add($case117.Scenario)}
+    }
+    $runnerStopDiagnosticsPass117=($runnerStopDiagnosticsFailures117.Count -eq 0 -and $script:runnerStopNativeCalls117 -eq 0)
+}finally{
+    Microsoft.PowerShell.Management\Remove-Item -Path Function:\Get-CimInstance,Function:\Invoke-CvrNativeJobProcess,Function:\Invoke-CvrRunnerStopDiagnostic117,Function:\Get-CvrRunnerStopSnapshot,Function:\New-CvrRunnerStopUnconfirmed,Function:\Stop-CvrRunnerRuntime -ErrorAction SilentlyContinue
+    foreach($name117 in $installNames117){
+        if($priorFunctions117[$name117]){Set-Item -Path ("Function:\"+$name117) -Value $priorFunctions117[$name117].ScriptBlock}
+    }
+    if($priorCimFunction117){Set-Item Function:\Get-CimInstance -Value $priorCimFunction117.ScriptBlock}
+    if($priorNativeInvoke117){Set-Item Function:\Invoke-CvrNativeJobProcess -Value $priorNativeInvoke117.ScriptBlock}
+    foreach($name117 in $envNames117){[Environment]::SetEnvironmentVariable($name117,$env117[$name117],'Process')}
+    foreach($name117 in @('serviceData','coreSha','allowedInstallDirs','stockProgramFilesCore','idleCorePair')){if($vars117.ContainsKey($name117)){Set-Variable -Scope Script -Name $name117 -Value $vars117[$name117] -Force}}
+    if([IO.Directory]::Exists($root117)){Microsoft.PowerShell.Management\Remove-Item -LiteralPath $root117 -Recurse -Force -ErrorAction Stop}
+}
+if(-not $runnerStopDiagnosticsPass117){throw 'Expected behavior RED: stop diagnostics must preserve a sanitized stage/reason and typed unconfirmed result.'}
+
     $wrong117 = [Stcvrc.CvrJobProcess]::RequestTerminateExisting($probePid117,([long]$converted117 + 100),$powerShell117)
     $wrongSnapshot117 = Get-CvrNativeJobProcessSnapshot -NativeProcess $probeJob117
     $wrongReject117 = ([string]$wrong117.Outcome -ceq 'identity-mismatch' -and
@@ -832,7 +951,7 @@ try {
     $right117 = [Stcvrc.CvrJobProcess]::RequestTerminateExisting($probePid117,[long]$converted117,$powerShell117)
     $correctRequest117 = ([string]$right117.Outcome -ceq 'request-sent')
     $wait117 = $probeJob117.Job.WaitForTree(5000,10000)
-    $pass117 = ($timestampType117 -ceq 'DateTime' -and $wrongReject117 -and $correctRequest117 -and
+    $pass117 = ($runnerStopDiagnosticsPass117 -and $timestampType117 -ceq 'DateTime' -and $wrongReject117 -and $correctRequest117 -and
         [bool]$wait117.TreeStopped -and [bool]$wait117.RootExited -and [uint64]$wait117.ActiveProcesses -eq 0)
 } catch {
     Write-Host "STCVRC_CASE issue=117 case=cim-datetime exceptionType=$($_.Exception.GetType().Name) result=RED"
@@ -854,7 +973,7 @@ try {
     }
 }
 $pass117 = $pass117 -and $cleanup117
-Write-Host ("STCVRC_CASE issue=117 case=cim-datetime timestampType=$timestampType117 wrongIdentityRejected=$wrongReject117 correctIdentityRequest=$correctRequest117 creationDeltaTicks=$identityDelta117 treeCleanup=$cleanup117 result=$(if($pass117){'PASS'}else{'RED'})")
+Write-Host ("STCVRC_CASE issue=117 case=cim-datetime timestampType=$timestampType117 stopDiagnostics=$runnerStopDiagnosticsPass117 wrongIdentityRejected=$wrongReject117 correctIdentityRequest=$correctRequest117 creationDeltaTicks=$identityDelta117 treeCleanup=$cleanup117 result=$(if($pass117){'PASS'}else{'RED'})")
 if (-not $pass117) { throw 'Expected behavior RED: live CIM DateTime identity must match the owned Job Object process.' }
 
 # Issue 116: cleanup writes require both owned process trees to be proven closed.

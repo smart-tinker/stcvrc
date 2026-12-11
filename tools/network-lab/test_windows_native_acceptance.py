@@ -564,11 +564,13 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
             "Expected the pinned CVR GUI process to exit during overlay.",
             "Stop-CvrNativeProcessTree -NativeProcess $guiNative -GraceWaitMilliseconds 5000",
             "if (-not $guiClosure.confirmed)",
-            "if ($guiNative -and -not $guiNative.Closed)",
+            "if ($guiNative) {",
+            "if (-not $guiNative.Closed) {",
+            "Close-CvrNativeJobProcess -NativeProcess $guiNative",
             "Get-InstalledCvrDirectory -ExpectedVersion '2.5.10'",
             "Stop-CvrNativeJobProcess -NativeProcess $installerNative",
             "if (-not $cleanup.TreeStopped)",
-            "if ($treeCleanupFailure) { throw $treeCleanupFailure }",
+            "if ($treeCleanupFailure) {",
             "if ($otherCleanupFailure) { throw $otherCleanupFailure }",
         ):
             with self.subTest(assertion=assertion):
@@ -584,7 +586,7 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
             overlay.index("Start-CvrNativeJobProcess -Role 'installer-2.5.10'"),
         )
         self.assertLess(
-            overlay.index("if ($treeCleanupFailure) { throw $treeCleanupFailure }"),
+            overlay.index("if ($treeCleanupFailure) {"),
             overlay.index("if ($otherCleanupFailure) { throw $otherCleanupFailure }"),
         )
         polling = overlay.split(
@@ -975,8 +977,17 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         self.assertEqual(source.count("Start-CvrNativeJobProcess -Role 'fixture-server'"), 1)
         self.assertEqual(source.count("Start-CvrNativeJobProcess -Role $guiRole"), 1)
         self.assertIn("Wait-StcvrcNativePortPlanReady -PlanPath $env:STCVRC_NATIVE_PORT_PLAN -ReceiptPath $script:nativeReadyReceiptPath -Process $server -TimeoutSeconds 10", source)
-        self.assertLess(source.index("Wait-StcvrcNativePortPlanReady -PlanPath $env:STCVRC_NATIVE_PORT_PLAN"), source.index("$serverReceipt = Get-Content"))
-        self.assertLess(source.index("$serverReceipt = Get-Content"), source.index("Assert-CvrNativeServerJobIdentity"))
+        server_launch = source.split(
+            "$script:serverNativeJob = Start-CvrNativeJobProcess -Role 'fixture-server'", 1
+        )[1].split("$dnsPort = [int]$nativePortPlan.coreDnsPort", 1)[0]
+        self.assertLess(
+            server_launch.index("Wait-StcvrcNativePortPlanReady -PlanPath $env:STCVRC_NATIVE_PORT_PLAN"),
+            server_launch.index("$serverReceipt = Get-Content"),
+        )
+        self.assertLess(
+            server_launch.index("$serverReceipt = Get-Content"),
+            server_launch.index("Assert-CvrNativeServerJobIdentity -NativeProcess"),
+        )
         self.assertNotIn("Start-Process -FilePath $guiPath", source)
         self.assertNotIn("Start-Process -FilePath $python", source)
         for assertion in (
