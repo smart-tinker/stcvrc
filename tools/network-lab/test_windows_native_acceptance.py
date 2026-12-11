@@ -1101,5 +1101,33 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         self.assertIn("Invoke-CvrNativeTargetCleanup", final)
         self.assertIn("if ($script:nativeProcessTreeClosureFailure -is [Stcvrc.CvrNativeProcessException]", source)
 
+    def test_gui_window_timeout_diagnostic_emits_only_allowlisted_state(self):
+        source = NATIVE_SMOKE.read_text(encoding="utf-8")
+        diagnostic_match = re.search(
+            r"(?ms)^function Get-CvrNativeGuiWindowTimeoutDiagnostic \{\n.*?^\}",
+            source,
+        )
+        self.assertIsNotNone(diagnostic_match)
+        timeout = source.split("if (-not $windowReady) {", 1)[1].split("\n    }", 1)[0]
+        self.assertIn("Write-Host (Get-CvrNativeGuiWindowTimeoutDiagnostic", timeout)
+        command = diagnostic_match.group(0) + """
+$line = Get-CvrNativeGuiWindowTimeoutDiagnostic -ProcessAlive 'true' -SessionMatch 'different' -HandlePresent 'false' -TitlePresent 'true' -ElapsedMilliseconds 40000
+Write-Output $line
+"""
+        result = subprocess.run(
+            ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            result.stdout.strip(),
+            "STCVRC_GUI_WINDOW_READY outcome=timeout processAlive=true sessionMatch=different handlePresent=false titlePresent=true elapsedMs=40000",
+        )
+        self.assertEqual(result.stderr, "")
+
+
 if __name__ == "__main__":
     unittest.main()

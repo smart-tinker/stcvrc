@@ -113,6 +113,21 @@ $script:usedPorts = [Collections.Generic.HashSet[int]]::new()
 $script:fixtureSshKeyHash = $null
 $script:fixtureSshKeyAlias = $null
 function Add-Failure { param([string]$Message) $failures.Add($Message); Write-Host "ASSERTION FAILED: $Message" -ForegroundColor Red }
+
+function Get-CvrNativeGuiWindowTimeoutDiagnostic {
+    param(
+        [Parameter(Mandatory)][ValidateSet('true','false','unknown')][string]$ProcessAlive,
+        [Parameter(Mandatory)][ValidateSet('same','different','unknown')][string]$SessionMatch,
+        [Parameter(Mandatory)][ValidateSet('true','false','unknown')][string]$HandlePresent,
+        [Parameter(Mandatory)][ValidateSet('true','false','unknown')][string]$TitlePresent,
+        [Parameter(Mandatory)][long]$ElapsedMilliseconds
+    )
+    if ($ElapsedMilliseconds -lt 0) {
+        throw 'GUI window readiness diagnostic elapsed time is invalid.'
+    }
+    return ("STCVRC_GUI_WINDOW_READY outcome=timeout processAlive={0} sessionMatch={1} handlePresent={2} titlePresent={3} elapsedMs={4}" -f $ProcessAlive, $SessionMatch, $HandlePresent, $TitlePresent, $ElapsedMilliseconds)
+}
+
 function Set-CvrNativeProcessTreeClosureFailure {
     param([object]$ErrorValue, [Parameter(Mandatory)][ValidateSet('fixture-server','gui-2.5.8','gui-2.5.10','sc-stop')][string]$Role)
     $exception = if ($ErrorValue -is [System.Management.Automation.ErrorRecord]) { $ErrorValue.Exception } else { $ErrorValue }
@@ -2011,6 +2026,7 @@ try {
     $script:guiNativeJob = Start-CvrNativeJobProcess -Role $guiRole -FilePath $guiPath -ExpectedSha256 $expectedGuiSha -ArgumentList @() -WorkingDirectory (Get-Location).ProviderPath -DeadlineWatch $guiWatch -DeadlineMilliseconds 600000 -CleanupTimeoutMilliseconds 10000 -VisibleWindow
     $gui = [Diagnostics.Process]::GetProcessById([int]$script:guiNativeJob.Job.RootProcessId)
     $script:guiProcess=$gui; $script:guiProcessId=[int]$gui.Id
+    $windowWatch=[Diagnostics.Stopwatch]::StartNew()
     $deadline=[DateTime]::UtcNow.AddSeconds(40); $windowReady=$false
     while ([DateTime]::UtcNow -lt $deadline) {
         $gui.Refresh()
@@ -2018,7 +2034,29 @@ try {
         if ($gui.MainWindowHandle -ne [IntPtr]::Zero -and -not [string]::IsNullOrWhiteSpace($gui.MainWindowTitle)) { $windowReady=$true; break }
         Start-Sleep -Milliseconds 500
     }
-    if (-not $windowReady) { throw 'Installed CVR GUI did not expose a native window on windows-2022.' }
+    if (-not $windowReady) {
+        $diagnosticProcessAlive='unknown'; $diagnosticSessionMatch='unknown'; $diagnosticHandlePresent='unknown'; $diagnosticTitlePresent='unknown'
+        try {
+            $gui.Refresh()
+            if ($gui.HasExited) { $diagnosticProcessAlive='false' } else { $diagnosticProcessAlive='true' }
+        } catch {}
+        if ($diagnosticProcessAlive -eq 'true') {
+            try {
+                $currentProcess=[Diagnostics.Process]::GetCurrentProcess()
+                try {
+                    if ([int]$gui.SessionId -eq [int]$currentProcess.SessionId) { $diagnosticSessionMatch='same' } else { $diagnosticSessionMatch='different' }
+                } finally { $currentProcess.Dispose() }
+            } catch {}
+            try {
+                if ($gui.MainWindowHandle -ne [IntPtr]::Zero) { $diagnosticHandlePresent='true' } else { $diagnosticHandlePresent='false' }
+            } catch {}
+            try {
+                if ([string]::IsNullOrWhiteSpace($gui.MainWindowTitle)) { $diagnosticTitlePresent='false' } else { $diagnosticTitlePresent='true' }
+            } catch {}
+        }
+        Write-Host (Get-CvrNativeGuiWindowTimeoutDiagnostic -ProcessAlive $diagnosticProcessAlive -SessionMatch $diagnosticSessionMatch -HandlePresent $diagnosticHandlePresent -TitlePresent $diagnosticTitlePresent -ElapsedMilliseconds ([long]$windowWatch.ElapsedMilliseconds))
+        throw 'Installed CVR GUI did not expose a native window on windows-2022.'
+    }
     Write-Host "Native GUI window shown: $($gui.MainWindowTitle); pid=$($gui.Id)."
     $target=$null; $deadline=[DateTime]::UtcNow.AddSeconds(35)
     while ([DateTime]::UtcNow -lt $deadline) {
