@@ -1353,4 +1353,146 @@ try{
 }
 if(-not $all123){throw 'Expected behavior RED: overlay finalizer must preserve the first typed closure failure and suppress rollback writes.'}
 
+
+# Issues 125/126: keep mandatory argv, allow the real empty GUI vector, and separate phase deadline from per-operation policy.
+$issue125126Failures = [Collections.Generic.List[string]]::new()
+$startArgumentMetadata125 = (Get-Command -Name Start-CvrNativeJobProcess -CommandType Function -ErrorAction Stop).Parameters['ArgumentList']
+$argumentStillMandatory125 = @($startArgumentMetadata125.Attributes | Where-Object { $_ -is [System.Management.Automation.ParameterAttribute] -and $_.Mandatory }).Count -gt 0
+$emptyCollectionAllowed125 = @($startArgumentMetadata125.Attributes | Where-Object { $_ -is [System.Management.Automation.AllowEmptyCollectionAttribute] }).Count -gt 0
+$whoamiPath125 = [IO.Path]::GetFullPath((Join-Path $env:SystemRoot 'System32\whoami.exe'))
+$whoamiSha125 = (Get-FileHash -LiteralPath $whoamiPath125 -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+$powerShellPath125 = [IO.Path]::GetFullPath((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'))
+$powerShellSha125 = (Get-FileHash -LiteralPath $powerShellPath125 -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+$fixtureSystem32_125 = [IO.Path]::GetDirectoryName($whoamiPath125)
+
+# Empty argv is the actual bounded Start -> Complete path used by GUI phases.
+$emptyWatch125 = [Diagnostics.Stopwatch]::StartNew()
+$emptyNative125 = $null
+$emptyResult125 = $null
+$emptySnapshot125 = $null
+$emptyError125 = $null
+$emptyCleanup125 = $true
+try {
+    $emptyNative125 = Start-CvrNativeJobProcess -Role 'fixture-helper' -FilePath $whoamiPath125 -ExpectedSha256 $whoamiSha125 -ArgumentList ([string[]]@()) -WorkingDirectory $fixtureSystem32_125 -DeadlineWatch $emptyWatch125 -DeadlineMilliseconds 600000 -CleanupTimeoutMilliseconds 3000
+    $emptyResult125 = Complete-CvrNativeJobProcess -NativeProcess $emptyNative125 -OperationTimeoutMilliseconds 15000
+    $emptySnapshot125 = Get-CvrNativeJobProcessSnapshot -NativeProcess $emptyNative125
+} catch { $emptyError125 = $_.Exception }
+finally {
+    if ($emptyNative125) {
+        if (-not $emptyNative125.Completed) {
+            try { $cleanup125 = Stop-CvrNativeJobProcess -NativeProcess $emptyNative125; if (-not $cleanup125.TreeStopped) { $emptyCleanup125 = $false } }
+            catch { $emptyCleanup125 = $false }
+        }
+        try { Close-CvrNativeJobProcess -NativeProcess $emptyNative125 } catch { $emptyCleanup125 = $false }
+    }
+    $emptyWatch125.Stop()
+}
+$emptyCompleted125 = (
+    $null -eq $emptyError125 -and $emptyResult125 -and $emptySnapshot125 -and
+    [bool]$emptyResult125.TreeStopped -and [bool]$emptyResult125.RootExited -and
+    [uint64]$emptyResult125.ActiveProcesses -eq 0 -and [bool]$emptyResult125.HasExitCode -and [int]$emptyResult125.ExitCode -eq 0 -and
+    [string]$emptyResult125.FailureReason -ceq 'none' -and
+    [bool]$emptySnapshot125.TreeStopped -and [bool]$emptySnapshot125.RootExited -and [uint64]$emptySnapshot125.ActiveProcesses -eq 0 -and
+    $argumentStillMandatory125 -and $emptyCollectionAllowed125 -and $emptyCleanup125
+)
+Write-Host "STCVRC_CASE issue=125 case=empty-argument-vector mandatory=$argumentStillMandatory125 allowEmpty=$emptyCollectionAllowed125 treeStopped=$([bool]($emptyResult125 -and $emptyResult125.TreeStopped)) rootExited=$([bool]($emptyResult125 -and $emptyResult125.RootExited)) activeZero=$([bool]($emptySnapshot125 -and [uint64]$emptySnapshot125.ActiveProcesses -eq 0)) cleanup=$emptyCleanup125 result=$(if($emptyCompleted125){'PASS'}else{'RED'})"
+if (-not $emptyCompleted125) { $issue125126Failures.Add('empty-argument-vector') }
+
+# Missing/incorrect executable identity still rejects before the launch marker.
+$wrongHashWatch125 = [Diagnostics.Stopwatch]::StartNew()
+$wrongHashOutput125 = @()
+$wrongHashError125 = $null
+try {
+    $wrongHashOutput125 = @(Start-CvrNativeJobProcess -Role 'fixture-helper' -FilePath $whoamiPath125 -ExpectedSha256 ('0' * 64) -ArgumentList ([string[]]@()) -WorkingDirectory $fixtureSystem32_125 -DeadlineWatch $wrongHashWatch125 -DeadlineMilliseconds 600000 -CleanupTimeoutMilliseconds 3000 6>&1)
+} catch { $wrongHashError125 = $_.Exception }
+finally { $wrongHashWatch125.Stop() }
+$wrongHashStartMarkers125 = @($wrongHashOutput125 | Where-Object { $_ -is [System.Management.Automation.InformationRecord] -and [string]$_.MessageData -like 'STCVRC_NATIVE_PROCESS role=fixture-helper stage=start*' }).Count
+$wrongHashRejected125 = (
+    $wrongHashError125 -is [Stcvrc.CvrNativeProcessException] -and
+    [string]$wrongHashError125.Reason -ceq 'identity-mismatch' -and
+    [bool]$wrongHashError125.TreeStopped -and -not [bool]$wrongHashError125.TimedOut -and
+    $wrongHashStartMarkers125 -eq 0
+)
+Write-Host "STCVRC_CASE issue=125 case=wrong-hash rejected=$wrongHashRejected125 launchMarkerCount=$wrongHashStartMarkers125 result=$(if($wrongHashRejected125){'PASS'}else{'RED'})"
+if (-not $wrongHashRejected125) { $issue125126Failures.Add('wrong-hash') }
+
+# A 600 s phase remains valid while the real Complete call enforces its 1.2 s operation cap.
+$phaseWatch126 = [Diagnostics.Stopwatch]::StartNew()
+$script:nativeWaitTimedOut = $false
+$phaseError126 = $null
+$phaseElapsed126 = 0L
+try {
+    $null = Invoke-CvrNativeJobProcess -Role 'fixture-helper' -FilePath $powerShellPath125 -ExpectedSha256 $powerShellSha125 -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60') -WorkingDirectory $fixtureSystem32_125 -OperationTimeoutMilliseconds 1200 -CleanupTimeoutMilliseconds 3000 -DeadlineWatch $phaseWatch126 -DeadlineMilliseconds 600000
+} catch { $phaseError126 = $_.Exception }
+finally { $phaseElapsed126 = [long]$phaseWatch126.ElapsedMilliseconds; $phaseWatch126.Stop() }
+$phaseTimeout126 = (
+    $phaseError126 -is [Stcvrc.CvrNativeProcessException] -and
+    [string]$phaseError126.Reason -ceq 'operation-timeout' -and
+    [bool]$phaseError126.TreeStopped -and [bool]$phaseError126.TimedOut -and
+    $script:nativeWaitTimedOut -and $phaseElapsed126 -ge 700 -and $phaseElapsed126 -le 12000
+)
+Write-Host "STCVRC_CASE issue=126 case=long-phase operationTimeout=true phaseDeadlineMs=600000 timedOut=$([bool]($phaseError126 -and $phaseError126.TimedOut)) treeStopped=$([bool]($phaseError126 -and $phaseError126.TreeStopped)) elapsedMs=$phaseElapsed126 result=$(if($phaseTimeout126){'PASS'}else{'RED'})"
+if (-not $phaseTimeout126) { $issue125126Failures.Add('long-phase-cap') }
+
+# Tighten only the fixture's absolute deadline after a contained child is running; Complete must use the same Stopwatch and remaining budget.
+$nearWatch126 = [Diagnostics.Stopwatch]::StartNew()
+$nearNative126 = $null
+$nearError126 = $null
+$nearCleanup126 = $true
+$nearRemaining126 = -1
+$nearSameWatch126 = $false
+$script:nativeWaitTimedOut = $false
+$nearElapsed126 = 0L
+try {
+    $nearNative126 = Start-CvrNativeJobProcess -Role 'fixture-helper' -FilePath $powerShellPath125 -ExpectedSha256 $powerShellSha125 -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60') -WorkingDirectory $fixtureSystem32_125 -DeadlineWatch $nearWatch126 -DeadlineMilliseconds 600000 -CleanupTimeoutMilliseconds 3000
+    $nearNative126.DeadlineMilliseconds = [int][Math]::Ceiling($nearWatch126.Elapsed.TotalMilliseconds) + 1400
+    $nearSameWatch126 = [object]::ReferenceEquals($nearNative126.DeadlineWatch,$nearWatch126)
+    $nearRemaining126 = Get-CvrNativeRemainingMilliseconds -DeadlineWatch $nearWatch126 -DeadlineMilliseconds $nearNative126.DeadlineMilliseconds -PolicyMilliseconds 120000
+    try { $null = Complete-CvrNativeJobProcess -NativeProcess $nearNative126 -OperationTimeoutMilliseconds 120000 }
+    catch { $nearError126 = $_.Exception }
+} catch { if (-not $nearError126) { $nearError126 = $_.Exception } }
+finally {
+    if ($nearNative126) {
+        if (-not $nearNative126.Completed) {
+            try { $nearCleanupResult126 = Stop-CvrNativeJobProcess -NativeProcess $nearNative126; if (-not $nearCleanupResult126.TreeStopped) { $nearCleanup126 = $false } }
+            catch { $nearCleanup126 = $false }
+        }
+        try { Close-CvrNativeJobProcess -NativeProcess $nearNative126 } catch { $nearCleanup126 = $false }
+    }
+    $nearElapsed126 = [long]$nearWatch126.ElapsedMilliseconds
+    $nearWatch126.Stop()
+}
+$nearTimeout126 = (
+    $nearError126 -is [Stcvrc.CvrNativeProcessException] -and
+    [string]$nearError126.Reason -ceq 'operation-timeout' -and
+    [bool]$nearError126.TreeStopped -and [bool]$nearError126.TimedOut -and
+    $script:nativeWaitTimedOut -and $nearSameWatch126 -and
+    $nearRemaining126 -ge 1000 -and $nearRemaining126 -le 1400 -and
+    $nearElapsed126 -le 12000 -and $nearCleanup126
+)
+Write-Host "STCVRC_CASE issue=126 case=near-expiry sameStopwatch=$nearSameWatch126 remainingMs=$nearRemaining126 timedOut=$([bool]($nearError126 -and $nearError126.TimedOut)) treeStopped=$([bool]($nearError126 -and $nearError126.TreeStopped)) elapsedMs=$nearElapsed126 cleanup=$nearCleanup126 result=$(if($nearTimeout126){'PASS'}else{'RED'})"
+if (-not $nearTimeout126) { $issue125126Failures.Add('near-expiry') }
+
+# An expired absolute deadline refuses before identity work or process launch.
+$expiredWatch126 = [Diagnostics.Stopwatch]::StartNew()
+Start-Sleep -Milliseconds 30
+$expiredOutput126 = @()
+$expiredError126 = $null
+try {
+    $expiredOutput126 = @(Start-CvrNativeJobProcess -Role 'fixture-helper' -FilePath $powerShellPath125 -ExpectedSha256 $powerShellSha125 -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60') -WorkingDirectory $fixtureSystem32_125 -DeadlineWatch $expiredWatch126 -DeadlineMilliseconds 1 -CleanupTimeoutMilliseconds 3000 6>&1)
+} catch { $expiredError126 = $_.Exception }
+finally { $expiredWatch126.Stop() }
+$expiredMarkers126 = @($expiredOutput126 | Where-Object { $_ -is [System.Management.Automation.InformationRecord] -and [string]$_.MessageData -like 'STCVRC_NATIVE_PROCESS role=fixture-helper stage=start*' }).Count
+$expiredBeforeLaunch126 = (
+    $expiredError126 -is [Stcvrc.CvrNativeProcessException] -and
+    [string]$expiredError126.Reason -ceq 'deadline-expired' -and
+    [bool]$expiredError126.TreeStopped -and [bool]$expiredError126.TimedOut -and
+    $expiredMarkers126 -eq 0
+)
+Write-Host "STCVRC_CASE issue=126 case=expired-before-launch refused=$expiredBeforeLaunch126 launchMarkerCount=$expiredMarkers126 result=$(if($expiredBeforeLaunch126){'PASS'}else{'RED'})"
+if (-not $expiredBeforeLaunch126) { $issue125126Failures.Add('expired-before-launch') }
+
+if ($issue125126Failures.Count) { throw 'Expected behavior RED: native empty arguments or separated phase/operation deadlines remain incomplete.' }
+Write-Host 'Native empty-argument launch and phase/operation deadline boundaries passed.'
+
 Write-Host 'Native CDP deadlines, process cleanup state, and sanitized phase diagnostics passed.'

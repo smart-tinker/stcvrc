@@ -854,7 +854,7 @@ function Start-CvrNativeJobProcess {
     param(
         [Parameter(Mandatory)][ValidateSet('installer-2.5.8','installer-2.5.10','helper-2.5.8','helper-2.5.10','gui-2.5.8','gui-2.5.10','fixture-server','sc-stop','sc-delete','fixture-helper')][string]$Role,
         [Parameter(Mandatory)][string]$FilePath,
-        [Parameter(Mandatory)][string[]]$ArgumentList,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$ArgumentList,
         [Parameter(Mandatory)][string]$WorkingDirectory,
         [string]$ExpectedSha256,
         [Parameter(Mandatory)][Diagnostics.Stopwatch]$DeadlineWatch,
@@ -862,7 +862,7 @@ function Start-CvrNativeJobProcess {
         [Parameter(Mandatory)][ValidateRange(100,30000)][int]$CleanupTimeoutMilliseconds = 10000,
         [switch]$VisibleWindow
     )
-    $remaining = Get-CvrNativeRemainingMilliseconds -DeadlineWatch $DeadlineWatch -DeadlineMilliseconds $DeadlineMilliseconds -PolicyMilliseconds $DeadlineMilliseconds
+    $remaining = Get-CvrNativeRemainingMilliseconds -DeadlineWatch $DeadlineWatch -DeadlineMilliseconds $DeadlineMilliseconds -PolicyMilliseconds 120000
     if ($remaining -lt 1) {
         throw (New-CvrNativeProcessException -Role $Role -Reason 'deadline-expired' -TreeStopped $true -TimedOut $true -ElapsedMilliseconds $DeadlineWatch.ElapsedMilliseconds)
     }
