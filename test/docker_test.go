@@ -6,12 +6,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/docker/docker/api/types"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/image"
+	"github.com/moby/moby/client"
 )
 
-func hasLocalImageReference(images []types.ImageSummary, ref string) bool {
+func hasLocalImageReference(images []image.Summary, ref string) bool {
 	digestSuffix := ""
 	if i := strings.IndexByte(ref, '@'); i >= 0 {
 		digestSuffix = ref[i:]
@@ -34,19 +34,19 @@ func hasLocalImageReference(images []types.ImageSummary, ref string) bool {
 
 func TestHasLocalImageReference(t *testing.T) {
 	const pinned = "mritd/shadowsocks@sha256:7b6d3b887eb2bf5de27bc164580653baff9f6b9e8a460baaf23e100ca0353405"
-	if !hasLocalImageReference([]types.ImageSummary{{RepoDigests: []string{"docker.io/" + pinned}}}, pinned) {
+	if !hasLocalImageReference([]image.Summary{{RepoDigests: []string{"docker.io/" + pinned}}}, pinned) {
 		t.Fatal("did not find the pinned image in RepoDigests")
 	}
-	if hasLocalImageReference([]types.ImageSummary{{RepoDigests: []string{"docker.io/mritd/shadowsocks@sha256:0000000000000000000000000000000000000000000000000000000000000000"}}}, pinned) {
+	if hasLocalImageReference([]image.Summary{{RepoDigests: []string{"docker.io/mritd/shadowsocks@sha256:0000000000000000000000000000000000000000000000000000000000000000"}}}, pinned) {
 		t.Fatal("matched a different image digest")
 	}
-	if !hasLocalImageReference([]types.ImageSummary{{RepoTags: []string{"mritd/shadowsocks:latest"}}}, "mritd/shadowsocks:latest") {
+	if !hasLocalImageReference([]image.Summary{{RepoTags: []string{"mritd/shadowsocks:latest"}}}, "mritd/shadowsocks:latest") {
 		t.Fatal("did not find a tagged image in RepoTags")
 	}
 }
 
 func startContainer(cfg *container.Config, hostCfg *container.HostConfig, name string) (string, error) {
-	c, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	c, err := client.New(client.FromEnv)
 	if err != nil {
 		return "", err
 	}
@@ -56,16 +56,20 @@ func startContainer(cfg *container.Config, hostCfg *container.HostConfig, name s
 		hostCfg.NetworkMode = "host"
 	}
 
-	container, err := c.ContainerCreate(context.Background(), cfg, hostCfg, nil, nil, name)
+	container, err := c.ContainerCreate(context.Background(), client.ContainerCreateOptions{
+		Config:     cfg,
+		HostConfig: hostCfg,
+		Name:       name,
+	})
 	if err != nil {
 		return "", err
 	}
 
-	if err = c.ContainerStart(context.Background(), container.ID, types.ContainerStartOptions{}); err != nil {
+	if _, err = c.ContainerStart(context.Background(), container.ID, client.ContainerStartOptions{}); err != nil {
 		return "", err
 	}
 
-	response, err := c.ContainerAttach(context.Background(), container.ID, types.ContainerAttachOptions{
+	response, err := c.ContainerAttach(context.Background(), container.ID, client.ContainerAttachOptions{
 		Stdout: true,
 		Stderr: true,
 		Logs:   true,
@@ -83,12 +87,13 @@ func startContainer(cfg *container.Config, hostCfg *container.HostConfig, name s
 }
 
 func cleanContainer(id string) error {
-	c, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	c, err := client.New(client.FromEnv)
 	if err != nil {
 		return err
 	}
 	defer c.Close()
 
-	removeOpts := types.ContainerRemoveOptions{Force: true}
-	return c.ContainerRemove(context.Background(), id, removeOpts)
+	removeOpts := client.ContainerRemoveOptions{Force: true}
+	_, err = c.ContainerRemove(context.Background(), id, removeOpts)
+	return err
 }
