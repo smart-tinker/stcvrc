@@ -824,6 +824,30 @@ if(-not $stopPass106 -or -not $helperPass106 -or -not $ownedCleanup106 -or $issu
 }
 Write-Host 'Bounded service stop and pinned recovery helper operations passed.'
 
+# Issue 130: production conhost identity predicate, synthetic rows only.
+$pass130=$false;$restore130=$false
+$source130=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'windows_native_acceptance.ps1') -Raw -ErrorAction Stop
+$tokens130=$null;$errors130=$null;$ast130=[Management.Automation.Language.Parser]::ParseInput($source130,[ref]$tokens130,[ref]$errors130)
+$member130=$ast130.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Test-CvrNativeServerConhostRow'},$true)
+if($errors130.Count -ne 0 -or -not $member130){throw 'Issue 130 production conhost predicate is unavailable.'}
+$prior130=Get-Command Test-CvrNativeServerConhostRow -CommandType Function -ErrorAction SilentlyContinue;$priorBlock130=if($prior130){$prior130.ScriptBlock}else{$null}
+try{
+    . ([scriptblock]::Create($member130.Extent.Text))
+    $expected130=[IO.Path]::GetFullPath((Join-Path $env:SystemRoot 'System32\conhost.exe'))
+    $wrong130=[IO.Path]::GetFullPath((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'))
+    $rootPid130=41001;$start130=[DateTime]::UtcNow.ToFileTimeUtc();$goodTime130=[DateTime]::FromFileTimeUtc($start130+10000)
+    $valid130=Test-CvrNativeServerConhostRow -Process ([PSCustomObject]@{Name='conhost.exe';ParentProcessId=$rootPid130;ExecutablePath=$expected130;CreationDate=$goodTime130}) -RootProcessId $rootPid130 -RootStartedFileTimeUtc $start130 -ExpectedConhostPath $expected130
+    $parent130=Test-CvrNativeServerConhostRow -Process ([PSCustomObject]@{Name='conhost.exe';ParentProcessId=41002;ExecutablePath=$expected130;CreationDate=$goodTime130}) -RootProcessId $rootPid130 -RootStartedFileTimeUtc $start130 -ExpectedConhostPath $expected130
+    $path130=Test-CvrNativeServerConhostRow -Process ([PSCustomObject]@{Name='conhost.exe';ParentProcessId=$rootPid130;ExecutablePath=$wrong130;CreationDate=$goodTime130}) -RootProcessId $rootPid130 -RootStartedFileTimeUtc $start130 -ExpectedConhostPath $expected130
+    $time130=Test-CvrNativeServerConhostRow -Process ([PSCustomObject]@{Name='conhost.exe';ParentProcessId=$rootPid130;ExecutablePath=$expected130;CreationDate=[DateTime]::FromFileTimeUtc($start130-10000)}) -RootProcessId $rootPid130 -RootStartedFileTimeUtc $start130 -ExpectedConhostPath $expected130
+    $pass130=($valid130 -and -not $parent130 -and -not $path130 -and -not $time130)
+    Write-Host ("STCVRC_CASE issue=130 case=conhost-identity positive=$valid130 wrongParentRejected=$(-not $parent130) wrongPathRejected=$(-not $path130) earlyCreationRejected=$(-not $time130) result=$(if($pass130){'PASS'}else{'RED'})")
+}finally{
+    Microsoft.PowerShell.Management\Remove-Item -Path Function:\Test-CvrNativeServerConhostRow -ErrorAction SilentlyContinue
+    if($priorBlock130){Set-Item -Path Function:\Test-CvrNativeServerConhostRow -Value $priorBlock130;$restored130=Get-Command Test-CvrNativeServerConhostRow -CommandType Function -ErrorAction SilentlyContinue;$restore130=($restored130 -and [object]::ReferenceEquals($restored130.ScriptBlock,$priorBlock130))}
+}
+if(-not $pass130 -or ($priorBlock130 -and -not $restore130)){throw 'Expected behavior RED: same-Job conhost identity must be exact and root-parented.'}
+
 # Issue 117: exercise the real Win32_Process DateTime and process-identity path on an owned fixture.
 $pass117 = $false
 $cleanup117 = $true

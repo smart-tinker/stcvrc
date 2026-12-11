@@ -403,11 +403,10 @@ function Invoke-CvrOverlayReinstallAction {
         while ($installerWatch.ElapsedMilliseconds -lt 120000) {
             $overlayDiagnosticStage = 'snapshot'
             $nativeSnapshot = Get-CvrNativeJobProcessSnapshot -NativeProcess $installerNative
-            $overlayDiagnosticStage = 'gui-refresh'
-            $gui.Refresh()
             $overlayDiagnosticStage = 'exit-time-compare'
-            if ($gui.HasExited -and $nativeSnapshot.RootExitUtc -ne [DateTime]::MinValue) {
-                $guiExitTime = $gui.ExitTime.ToUniversalTime()
+            if ($guiNative.Job.RootHasExited -and $nativeSnapshot.RootExited -and
+                $guiNative.Job.RootExitUtc -ne [DateTime]::MinValue -and $nativeSnapshot.RootExitUtc -ne [DateTime]::MinValue) {
+                $guiExitTime = ([DateTime]$guiNative.Job.RootExitUtc).ToUniversalTime()
                 if ($guiExitTime -ge $installerNative.Job.StartedUtc.ToUniversalTime() -and $guiExitTime -lt $nativeSnapshot.RootExitUtc.ToUniversalTime()) {
                     $guiExitedDuringOverlay = $true
                 }
@@ -419,11 +418,10 @@ function Invoke-CvrOverlayReinstallAction {
         }
         $overlayDiagnosticStage = 'installer-complete'
         $installerResult = Complete-CvrNativeJobProcess -NativeProcess $installerNative -OperationTimeoutMilliseconds 120000
-        $overlayDiagnosticStage = 'gui-refresh'
-        $gui.Refresh()
         $overlayDiagnosticStage = 'exit-time-compare'
-        if ($gui.HasExited -and $installerResult.RootExitUtc -ne [DateTime]::MinValue) {
-            $guiExitTime = $gui.ExitTime.ToUniversalTime()
+        if ($guiNative.Job.RootHasExited -and $installerResult.RootExited -and
+            $guiNative.Job.RootExitUtc -ne [DateTime]::MinValue -and $installerResult.RootExitUtc -ne [DateTime]::MinValue) {
+            $guiExitTime = ([DateTime]$guiNative.Job.RootExitUtc).ToUniversalTime()
             if ($guiExitTime -ge $installerNative.Job.StartedUtc.ToUniversalTime() -and $guiExitTime -lt $installerResult.RootExitUtc.ToUniversalTime()) {
                 $guiExitedDuringOverlay = $true
             }

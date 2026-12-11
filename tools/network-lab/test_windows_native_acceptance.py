@@ -558,6 +558,11 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
             "while ($installerWatch.ElapsedMilliseconds -lt 120000)",
             "Get-CvrNativeJobProcessSnapshot -NativeProcess $installerNative",
             "if ($nativeSnapshot.TreeStopped) { break }",
+            "$guiNative.Job.RootHasExited -and $nativeSnapshot.RootExited",
+            "$guiNative.Job.RootExitUtc -ne [DateTime]::MinValue",
+            "$installerResult.RootExited",
+            "if ($guiNative.Job.RootHasExited -and $installerResult.RootExited -and",
+            "$installerResult.RootExitUtc -ne [DateTime]::MinValue",
             "$guiExitTime -ge $installerNative.Job.StartedUtc.ToUniversalTime()",
             "$guiExitTime -lt $nativeSnapshot.RootExitUtc.ToUniversalTime()",
             "Complete-CvrNativeJobProcess -NativeProcess $installerNative -OperationTimeoutMilliseconds 120000",
@@ -983,6 +988,7 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
             source,
         )
         self.assertIsNotNone(server_code_match)
+        self.assertNotIn("$gui.ExitTime", source)
         server_code = server_code_match.group(1)
         server_identity = source.split("function Assert-CvrNativeServerJobIdentity", 1)[1].split(
             "foreach ($path in @($script:serverStdoutPath", 1
@@ -1011,6 +1017,9 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
                 self.assertIn(assertion, server_code)
         for assertion in (
             "$Receipt.serverPid -ne $rootPid",
+            "function Test-CvrNativeServerConhostRow",
+            "ParentProcessId -ne [uint32]$RootProcessId",
+            "Test-CvrNativeServerConhostRow -Process $diagChild",
             "Get-CimInstance -ClassName Win32_Process -Filter \"ProcessId=$rootPid\"",
             "$rows[0].CreationDate -isnot [DateTime]",
             "ConvertTo-CvrNativeProcessCreationFileTimeUtc -CreationDate $rows[0].CreationDate",

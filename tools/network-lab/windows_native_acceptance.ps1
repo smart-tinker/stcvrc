@@ -1704,6 +1704,19 @@ $env:STCVRC_NATIVE_SERVER_STDERR=$script:serverStderrPath
 $script:nativeReadyReceiptPath=Join-Path $env:RUNNER_TEMP ("stcvrc-native-ready-" + $Phase + "-" + [Guid]::NewGuid().ToString('N') + ".json")
 if (Test-Path -LiteralPath $script:nativeReadyReceiptPath) { throw 'Refusing a preexisting native UDP readiness receipt.' }
 $env:STCVRC_NATIVE_READY_RECEIPT=$script:nativeReadyReceiptPath
+function Test-CvrNativeServerConhostRow {
+    param([Parameter(Mandatory)][object]$Process,[Parameter(Mandatory)][int]$RootProcessId,[Parameter(Mandatory)][long]$RootStartedFileTimeUtc,[Parameter(Mandatory)][string]$ExpectedConhostPath)
+    try {
+        if([string]$Process.Name -ine 'conhost.exe' -or [uint32]$Process.ParentProcessId -ne [uint32]$RootProcessId -or $Process.CreationDate -isnot [DateTime]){return $false}
+        $actual=[IO.Path]::GetFullPath([string]$Process.ExecutablePath);$expected=[IO.Path]::GetFullPath($ExpectedConhostPath)
+        if(-not [StringComparer]::OrdinalIgnoreCase.Equals($actual,$expected)){return $false}
+        $item=Get-Item -LiteralPath $actual -Force -ErrorAction Stop
+        if(($item.Attributes -band [IO.FileAttributes]::ReparsePoint)-ne 0){return $false}
+        $created=ConvertTo-CvrNativeProcessCreationFileTimeUtc -CreationDate $Process.CreationDate
+        return ([long]$created -ge ([long]$RootStartedFileTimeUtc-10))
+    }catch{return $false}
+}
+
 function Assert-CvrNativeServerJobIdentity {
     param(
         [Parameter(Mandatory)][object]$NativeProcess,
@@ -1727,7 +1740,7 @@ function Assert-CvrNativeServerJobIdentity {
         }
         $receiptRootPidMatch = ([int]$Receipt.serverPid -eq $rootPid)
         $pidListStatus='unknown';$pidListStable=$false;$pidListCount=0;$pidListAssigned=0;$pidListRootOccurrences=0
-        $rootIdentity=$false;$rootCreationTime=$false;$extraParentInList=$false;$extraCreationTime=$false
+        $rootIdentity=$false;$rootCreationTime=$false;$extraParentInList=$false;$extraCreationTime=$false;$extraIdentityReverified=$false
         $pinnedPythonExtras=0;$systemConhostExtras=0;$otherExtras=0;$unknownExtras=0
         try {
             $pidListBefore=Get-CvrNativeJobProcessIdSnapshot -NativeProcess $NativeProcess
@@ -1737,12 +1750,12 @@ function Assert-CvrNativeServerJobIdentity {
             }
             if ([bool]$pidListBefore.Complete -and [bool]$pidListBefore.Stable) {
                 $diagIds=@($pidListBefore.ProcessIds | ForEach-Object {[uint32]$_});$pidListCount=$diagIds.Count;$pidListAssigned=[int]$pidListBefore.AssignedCount;$pidListRootOccurrences=[int]$pidListBefore.RootOccurrences
-                if ($diagIds.Count -gt 0 -and ($diagIds -contains [uint32]$rootPid) -and $pidListRootOccurrences -eq 1) {
+                if ($diagIds.Count -gt 0 -and $diagIds.Count -eq [int]$pidListBefore.ListCount -and $diagIds.Count -eq [int]$pidListBefore.AssignedCount -and [uint64]$diagIds.Count -eq $active -and ($diagIds -contains [uint32]$rootPid) -and $pidListRootOccurrences -eq 1) {
                     $diagFilter=[String]::Join(' OR ',@($diagIds | ForEach-Object { 'ProcessId='+[string][uint32]$_ }))
                     $diagRows=@(Get-CimInstance -ClassName Win32_Process -Filter $diagFilter -OperationTimeoutSec 5 -ErrorAction Stop);$diagRowsByPid=@{};$diagDuplicateRows=$false
                     foreach($diagRow in $diagRows){$diagRowPid=[uint32]$diagRow.ProcessId;if($diagRowsByPid.ContainsKey($diagRowPid)){$diagDuplicateRows=$true}else{$diagRowsByPid[$diagRowPid]=$diagRow}}
                     if(-not $diagDuplicateRows -and $diagRows.Count -eq $diagIds.Count -and $diagRowsByPid.ContainsKey([uint32]$rootPid)){
-                        $diagRootRow=$diagRowsByPid[[uint32]$rootPid];$candidateRootIdentity=$false;$candidateRootTime=$false
+                        $diagRootRow=$diagRowsByPid[[uint32]$rootPid];$candidateRootIdentity=$false;$candidateRootTime=$false;$diagRootCreated=[long]0
                         try{$diagRootPath=[IO.Path]::GetFullPath([string]$diagRootRow.ExecutablePath);$diagExpectedPython=[IO.Path]::GetFullPath($ExpectedPythonPath);$diagRootItem=Get-Item -LiteralPath $diagRootPath -Force -ErrorAction Stop
                             $candidateRootIdentity=([string]$diagRootRow.Name -ieq 'python.exe' -and (($diagRootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) -and [StringComparer]::OrdinalIgnoreCase.Equals($diagRootPath,$diagExpectedPython) -and (Get-FileHash -LiteralPath $diagRootPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -ceq $ExpectedPythonSha256.ToLowerInvariant())
                             if($diagRootRow.CreationDate -is [DateTime]){$diagRootCreated=ConvertTo-CvrNativeProcessCreationFileTimeUtc -CreationDate $diagRootRow.CreationDate;$candidateRootTime=([Math]::Abs([long]$diagRootCreated-[long]$NativeProcess.Job.StartedUtc.ToFileTimeUtc()) -le 10)}
@@ -1751,16 +1764,36 @@ function Assert-CvrNativeServerJobIdentity {
                         foreach($diagId in $diagIds){
                             if([uint32]$diagId -eq [uint32]$rootPid){continue}
                             if(-not $diagRowsByPid.ContainsKey([uint32]$diagId)){$candidateUnknown++;$candidateParentInList=$false;$candidateCreationTime=$false;continue}
-                            $diagChild=$diagRowsByPid[[uint32]$diagId];$diagParentInList=$false;$diagChildTime=$false;try{$diagParentInList=($diagIds -contains [uint32]$diagChild.ParentProcessId)}catch{}
-                            if($diagChild.CreationDate -is [DateTime]){$diagChildTime=$true};if(-not $diagParentInList){$candidateParentInList=$false};if(-not $diagChildTime){$candidateCreationTime=$false}
+                            $diagChild=$diagRowsByPid[[uint32]$diagId];$diagParentInList=$false;$diagChildTime=$false;try{$diagParentInList=([uint32]$diagChild.ParentProcessId -eq [uint32]$rootPid)}catch{}
+                            if($diagChild.CreationDate -is [DateTime]){try{$diagChildCreated=ConvertTo-CvrNativeProcessCreationFileTimeUtc -CreationDate $diagChild.CreationDate;$diagChildTime=([long]$diagChildCreated -ge ([long]$diagRootCreated-10))}catch{}};if(-not $diagParentInList){$candidateParentInList=$false};if(-not $diagChildTime){$candidateCreationTime=$false}
                             $diagChildPath='';$diagChildNoReparse=$false;try{$diagChildPath=[IO.Path]::GetFullPath([string]$diagChild.ExecutablePath);$diagChildItem=Get-Item -LiteralPath $diagChildPath -Force -ErrorAction Stop;$diagChildNoReparse=(($diagChildItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0)}catch{}
                             if([string]$diagChild.Name -ieq 'python.exe' -and $diagChildNoReparse -and [StringComparer]::OrdinalIgnoreCase.Equals($diagChildPath,$diagExpectedPython) -and $diagParentInList -and $diagChildTime){try{if((Get-FileHash -LiteralPath $diagChildPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -ceq $ExpectedPythonSha256.ToLowerInvariant()){$candidatePython++}else{$candidateOther++}}catch{$candidateUnknown++}}
-                            elseif([string]$diagChild.Name -ieq 'conhost.exe' -and $diagChildNoReparse -and [StringComparer]::OrdinalIgnoreCase.Equals($diagChildPath,$diagConhostExpected) -and $diagParentInList -and $diagChildTime){$candidateConhost++}else{$candidateOther++}
+                            elseif((Test-CvrNativeServerConhostRow -Process $diagChild -RootProcessId $rootPid -RootStartedFileTimeUtc ([long]$NativeProcess.Job.StartedUtc.ToFileTimeUtc()) -ExpectedConhostPath $diagConhostExpected) -and $diagParentInList -and $diagChildTime){$candidateConhost++}else{$candidateOther++}
                         }
                         $pidListAfter=Get-CvrNativeJobProcessIdSnapshot -NativeProcess $NativeProcess;$afterIds=@($pidListAfter.ProcessIds | ForEach-Object {[uint32]$_})
-                        $sameIds=([bool]$pidListAfter.Complete -and [bool]$pidListAfter.Stable -and $afterIds.Count -eq $diagIds.Count -and [uint32]$pidListAfter.ActiveBefore -eq [uint32]$pidListBefore.ActiveBefore -and [uint32]$pidListAfter.ActiveAfter -eq [uint32]$pidListBefore.ActiveAfter)
+                        $sameIds=([bool]$pidListAfter.Complete -and [bool]$pidListAfter.Stable -and $afterIds.Count -eq $diagIds.Count -and [int]$pidListAfter.AssignedCount -eq $pidListAssigned -and [int]$pidListAfter.ListCount -eq $pidListCount -and [int]$pidListAfter.RootOccurrences -eq 1 -and [uint32]$pidListAfter.ActiveBefore -eq [uint32]$pidListBefore.ActiveBefore -and [uint32]$pidListAfter.ActiveAfter -eq [uint32]$pidListBefore.ActiveAfter)
                         if($sameIds){foreach($diagId in $diagIds){if($afterIds -notcontains [uint32]$diagId){$sameIds=$false;break}}}
-                        if($sameIds){$pidListStable=$true;$pidListStatus='complete';$rootIdentity=$candidateRootIdentity;$rootCreationTime=$candidateRootTime;$extraParentInList=$candidateParentInList;$extraCreationTime=$candidateCreationTime;$pinnedPythonExtras=$candidatePython;$systemConhostExtras=$candidateConhost;$otherExtras=$candidateOther;$unknownExtras=$candidateUnknown}else{$pidListStatus='race';$unknownExtras=[Math]::Max(0,$diagIds.Count-1)}
+                        if($sameIds -and $active -eq 2 -and $candidateConhost -eq 1 -and $candidateOther -eq 0 -and $candidateUnknown -eq 0){
+                            $verifyFilter=[String]::Join(' OR ',@($diagIds | ForEach-Object {'ProcessId='+[string][uint32]$_}))
+                            $verifyRows=@(Get-CimInstance -ClassName Win32_Process -Filter $verifyFilter -OperationTimeoutSec 5 -ErrorAction Stop);$verifyByPid=@{};$dup=$false
+                            foreach($vrow in $verifyRows){$vpid=[uint32]$vrow.ProcessId;if($verifyByPid.ContainsKey($vpid)){$dup=$true}else{$verifyByPid[$vpid]=$vrow}}
+                            $vroot=$false;$vchild=$false
+                            if(-not $dup -and $verifyRows.Count -eq 2 -and $verifyByPid.ContainsKey([uint32]$rootPid)){
+                                $vr=$verifyByPid[[uint32]$rootPid]
+                                try{$vpath=[IO.Path]::GetFullPath([string]$vr.ExecutablePath);$ve=[IO.Path]::GetFullPath($ExpectedPythonPath);$vi=Get-Item -LiteralPath $vpath -Force -ErrorAction Stop
+                                    $vt=$false;if($vr.CreationDate -is [DateTime]){$vc=ConvertTo-CvrNativeProcessCreationFileTimeUtc -CreationDate $vr.CreationDate;$vt=([Math]::Abs([long]$vc-[long]$NativeProcess.Job.StartedUtc.ToFileTimeUtc()) -le 10)}
+                                    $vroot=([string]$vr.Name -ieq 'python.exe' -and (($vi.Attributes -band [IO.FileAttributes]::ReparsePoint)-eq 0) -and [StringComparer]::OrdinalIgnoreCase.Equals($vpath,$ve) -and (Get-FileHash -LiteralPath $vpath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -ceq $ExpectedPythonSha256.ToLowerInvariant() -and $vt)
+                                }catch{}
+                                $childId=@($diagIds | Where-Object {[uint32]$_ -ne [uint32]$rootPid})
+                                if($childId.Count -eq 1 -and $verifyByPid.ContainsKey([uint32]$childId[0])){$vchild=Test-CvrNativeServerConhostRow -Process $verifyByPid[[uint32]$childId[0]] -RootProcessId $rootPid -RootStartedFileTimeUtc ([long]$NativeProcess.Job.StartedUtc.ToFileTimeUtc()) -ExpectedConhostPath $diagConhostExpected}
+                            }
+                            $last=Get-CvrNativeJobProcessIdSnapshot -NativeProcess $NativeProcess;$lastIds=@($last.ProcessIds | ForEach-Object {[uint32]$_})
+                            $lastSame=([bool]$last.Complete -and [bool]$last.Stable -and $lastIds.Count -eq 2 -and [int]$last.ListCount -eq 2 -and [int]$last.AssignedCount -eq 2 -and [int]$last.RootOccurrences -eq 1 -and [uint32]$last.ActiveBefore -eq 2 -and [uint32]$last.ActiveAfter -eq 2)
+                            if($lastSame){foreach($diagId in $diagIds){if($lastIds -notcontains [uint32]$diagId){$lastSame=$false;break}}}
+                            $lastJob=Get-CvrNativeJobProcessSnapshot -NativeProcess $NativeProcess
+                            $extraIdentityReverified=($vroot -and $vchild -and $lastSame -and -not [bool]$lastJob.RootExited -and [uint64]$lastJob.ActiveProcesses -eq 2 -and [string]$lastJob.FailureReason -ceq 'none')
+                        }
+                        if($sameIds -and $extraIdentityReverified){$pidListStable=$true;$pidListStatus='complete';$rootIdentity=$candidateRootIdentity;$rootCreationTime=$candidateRootTime;$extraParentInList=$candidateParentInList;$extraCreationTime=$candidateCreationTime;$pinnedPythonExtras=$candidatePython;$systemConhostExtras=$candidateConhost;$otherExtras=$candidateOther;$unknownExtras=$candidateUnknown}else{$pidListStatus='race';$unknownExtras=[Math]::Max(0,$diagIds.Count-1)}
                     }else{$pidListStatus='cim-query';$unknownExtras=[Math]::Max(0,$diagIds.Count-1)}
                 }else{$pidListStatus='root-missing';$unknownExtras=[Math]::Max(0,$diagIds.Count-1)}
             }else{$pidListCount=[int]$pidListBefore.ListCount;$pidListAssigned=[int]$pidListBefore.AssignedCount;$pidListRootOccurrences=[int]$pidListBefore.RootOccurrences}
@@ -1768,8 +1801,9 @@ function Assert-CvrNativeServerJobIdentity {
             if($pidListStatus -ceq 'complete'){$pidListStatus='cim-query'}else{$pidListStatus='unknown'};$pidListStable=$false;$rootIdentity=$false;$rootCreationTime=$false;$extraParentInList=$false;$extraCreationTime=$false;$pinnedPythonExtras=0;$systemConhostExtras=0;$otherExtras=0
             if($pidListCount -gt 1){$unknownExtras=$pidListCount-1}
         }
-        try { Write-Host ("STCVRC_DIAG native-server-job-root rootExited={0} activeProcesses={1} jobQuery={2} failure={3} receiptRootPidMatch={4} pidListStatus={5} pidListStable={6} assigned={7} listed={8} rootOccurrences={9} rootIdentity={10} rootCreationTime={11} extraParentInList={12} extraCreationTime={13} pinnedPythonExtras={14} systemConhostExtras={15} otherExtras={16} unknownExtras={17}" -f $rootExited.ToString().ToLowerInvariant(),$active,$jobQuery,$failureReason,$receiptRootPidMatch.ToString().ToLowerInvariant(),$pidListStatus,$pidListStable.ToString().ToLowerInvariant(),$pidListAssigned,$pidListCount,$pidListRootOccurrences,$rootIdentity.ToString().ToLowerInvariant(),$rootCreationTime.ToString().ToLowerInvariant(),$extraParentInList.ToString().ToLowerInvariant(),$extraCreationTime.ToString().ToLowerInvariant(),$pinnedPythonExtras,$systemConhostExtras,$otherExtras,$unknownExtras) } catch {}
-        throw 'Native fixture server Job Object does not prove the expected live root.'
+        $acceptedConhost=($active -eq 2 -and [string]$jobSnapshot.FailureReason -ceq 'none' -and $pidListStatus -ceq 'complete' -and $pidListStable -and $pidListCount -eq 2 -and $pidListAssigned -eq 2 -and $pidListRootOccurrences -eq 1 -and $rootIdentity -and $rootCreationTime -and $extraParentInList -and $extraCreationTime -and $extraIdentityReverified -and $pinnedPythonExtras -eq 0 -and $systemConhostExtras -eq 1 -and $otherExtras -eq 0 -and $unknownExtras -eq 0)
+        try { Write-Host ("STCVRC_DIAG native-server-job-root rootExited={0} activeProcesses={1} jobQuery={2} failure={3} receiptRootPidMatch={4} pidListStatus={5} pidListStable={6} assigned={7} listed={8} rootOccurrences={9} rootIdentity={10} rootCreationTime={11} extraParentInList={12} extraCreationTime={13} extraIdentityReverified={14} acceptedConhost={15} pinnedPythonExtras={16} systemConhostExtras={17} otherExtras={18} unknownExtras={19}" -f $rootExited.ToString().ToLowerInvariant(),$active,$jobQuery,$failureReason,$receiptRootPidMatch.ToString().ToLowerInvariant(),$pidListStatus,$pidListStable.ToString().ToLowerInvariant(),$pidListAssigned,$pidListCount,$pidListRootOccurrences,$rootIdentity.ToString().ToLowerInvariant(),$rootCreationTime.ToString().ToLowerInvariant(),$extraParentInList.ToString().ToLowerInvariant(),$extraCreationTime.ToString().ToLowerInvariant(),$extraIdentityReverified.ToString().ToLowerInvariant(),$acceptedConhost.ToString().ToLowerInvariant(),$pinnedPythonExtras,$systemConhostExtras,$otherExtras,$unknownExtras) } catch {}
+        if(-not $acceptedConhost){throw 'Native fixture server Job Object does not prove the expected live root.'}
     }
     $rows = @(Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$rootPid" -OperationTimeoutSec 5 -ErrorAction Stop)
     if ($rows.Count -ne 1 -or [int]$rows[0].ProcessId -ne $rootPid -or [string]$rows[0].Name -ine 'python.exe') {
@@ -1795,7 +1829,7 @@ function Assert-CvrNativeServerJobIdentity {
     if ($createdDifference -gt 10) {
         throw 'Native fixture server creation time differs from its Job Object root.'
     }
-    Write-Host "STCVRC_NATIVE_SERVER_READY role=fixture-server identity=verified activeProcesses=1 creationDeltaTicks=$createdDifference result=PASS"
+    Write-Host "STCVRC_NATIVE_SERVER_READY role=fixture-server identity=verified activeProcesses=$active creationDeltaTicks=$createdDifference result=PASS"
 }
 foreach ($path in @($script:serverStdoutPath,$script:serverStderrPath)) {
     if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
