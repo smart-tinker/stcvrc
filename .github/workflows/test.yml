@@ -1087,18 +1087,6 @@ jobs:
           tar -xzf go.tar.gz
           printf '%s\n' "$RUNNER_TEMP/test-go/go/bin" >> "$GITHUB_PATH"
 
-      - name: Verify nested test-module lockfile before readonly tests
-        working-directory: source/test
-        run: |
-          set -euo pipefail
-          export GOPATH="$RUNNER_TEMP/test-tidy-go-path"
-          export GOMODCACHE="$RUNNER_TEMP/test-tidy-go-modcache"
-          export GOCACHE="$RUNNER_TEMP/test-tidy-go-cache"
-          mkdir -p "$GOPATH" "$GOMODCACHE" "$GOCACHE"
-          go version
-          go mod tidy
-          git -C "$GITHUB_WORKSPACE/source" diff --exit-code -- test/go.mod test/go.sum
-
       - name: Test fragmented v2ray-plugin mux status header
         working-directory: source
         run: |
@@ -1140,6 +1128,8 @@ jobs:
           export GOCACHE="$RUNNER_TEMP/test-go-cache"
           mkdir -p "$GOPATH" "$GOMODCACHE" "$GOCACHE"
           go version
+          go mod tidy
+          git -C "$GITHUB_WORKSPACE/source" diff --exit-code -- test/go.mod test/go.sum
           go test -p=1 -v -mod=readonly -count=1 -timeout=25m ./...
           go mod verify
           printf '%s\n' \
