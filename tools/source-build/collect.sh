@@ -47,7 +47,7 @@ RUSTUP_HOME="$(native_path "$root/rustup")"
 CARGO_HOME="$(native_path "$root/cargo")"
 export RUSTUP_HOME CARGO_HOME CARGO_BUILD_JOBS=2 CARGO_NET_OFFLINE=true
 
-test "$(go version | awk '{print $3}')" = go1.26.11
+test "$(go version | awk '{print $3}')" = go1.26.12
 test "$(rustc --version | awk '{print $2}')" = 1.95.0
 test "$(cargo --version | awk '{print $2}')" = 1.95.0
 python "$recipe/tools/license-audit/collect.py" --build-root "$root"

@@ -8,16 +8,16 @@ recipe="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 case "${RUNNER_OS:-}" in
   Linux)
     host=linux
-    go_archive=go1.26.11.linux-amd64.tar.gz
-    go_archive_sha=9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec
+    go_archive=go1.26.12.linux-amd64.tar.gz
+    go_archive_sha=625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f
     protoc_archive=protoc-35.1-linux-x86_64.zip
     protoc_archive_sha=6930ebf62bd4ea607b98fff052596c6ee564b9835b4ce172c75a3f53ae9d91b7
     root="$RUNNER_TEMP/stcvrc-source-built"
     ;;
   Windows)
     host=windows
-    go_archive=go1.26.11.windows-amd64.zip
-    go_archive_sha=71ae086f0137e665f855a811cc119152b6a783e0bbc1b906e709f46d80141eb0
+    go_archive=go1.26.12.windows-amd64.zip
+    go_archive_sha=9c7ccefaccc9865cc5493fb02f6eddc053d45acbc6e86f30ab6c400613d7fcf4
     protoc_archive=protoc-35.1-win64.zip
     protoc_archive_sha=5d3ff218d7d91eea95f7569bcb5a98f3030f8996d44151279d9772edcff76082
     root="$(cygpath -u "$RUNNER_TEMP")/stcvrc-source-built"
@@ -79,7 +79,7 @@ else
   tar -xzf "$root/$go_archive" -C "$root"
 fi
 export PATH="$root/go/bin:$PATH"
-test "$(go version)" = "go version go1.26.11 $host/amd64"
+test "$(go version)" = "go version go1.26.12 $host/amd64"
 export GOTOOLCHAIN=local GOENV=off GOWORK=off GOTELEMETRY=off
 export CGO_ENABLED=0 GOAMD64=v1 GOMAXPROCS=2
 GOPATH="$(native_path "$root/gopath")"
@@ -199,16 +199,36 @@ go mod edit -modfile=.ci-build.mod -replace=github.com/easytier/easytier/easytie
 gobwas_version="v1.5.0"
 dhcp_version="v0.0.0-20260719225207-c76316d4aa82"
 chacha_version="v0.1.6-0.20250812085457-7b981d42c3ba"
+x_net_version="v0.64.0"
 go mod edit -modfile=.ci-build.mod -require="github.com/gobwas/ws@$gobwas_version"
 go mod edit -modfile=.ci-build.mod -droprequire=github.com/gobwas/pool
 go mod edit -modfile=.ci-build.mod -require="github.com/insomniacslk/dhcp@$dhcp_version"
 go mod edit -modfile=.ci-build.mod -require="github.com/metacubex/chacha@$chacha_version"
+go mod edit -modfile=.ci-build.mod -require="golang.org/x/net@$x_net_version"
+go mod edit -modfile=.ci-build.mod \
+  -require="golang.org/x/crypto@v0.60.0" \
+  -require="golang.org/x/sync@v0.25.0" \
+  -require="golang.org/x/sys@v0.50.0" \
+  -require="golang.org/x/term@v0.48.0" \
+  -require="golang.org/x/text@v0.44.0" \
+  -require="golang.org/x/tools@v0.52.0" \
+  -require="golang.org/x/mod@v0.42.0" \
+  -require="golang.org/x/telemetry@v0.0.0-20261009151841-97e8ea77aa2a"
 GOFLAGS="-modfile=$(native_path "$core/.ci-build.mod")"
 export GOFLAGS
 go mod download \
   "github.com/gobwas/ws@$gobwas_version" \
   "github.com/insomniacslk/dhcp@$dhcp_version" \
-  "github.com/metacubex/chacha@$chacha_version"
+  "github.com/metacubex/chacha@$chacha_version" \
+  "golang.org/x/net@$x_net_version" \
+  "golang.org/x/crypto@v0.60.0" \
+  "golang.org/x/sys@v0.50.0" \
+  "golang.org/x/term@v0.48.0" \
+  "golang.org/x/text@v0.44.0" \
+  "golang.org/x/sync@v0.25.0" \
+  "golang.org/x/tools@v0.52.0" \
+  "golang.org/x/mod@v0.42.0" \
+  "golang.org/x/telemetry@v0.0.0-20261009151841-97e8ea77aa2a"
 GOFLAGS="-modfile=$(native_path "$core/.ci-build.mod") -mod=readonly -p=2"
 export GOFLAGS
 go mod verify
@@ -221,6 +241,15 @@ if grep -Fq "github.com/gobwas/pool " "$root/output/modules.txt"; then
 fi
 grep -Fqx "github.com/insomniacslk/dhcp $dhcp_version" "$root/output/modules.txt"
 grep -Fqx "github.com/metacubex/chacha $chacha_version" "$root/output/modules.txt"
+grep -Fqx 'golang.org/x/crypto v0.60.0' "$root/output/modules.txt"
+grep -Fqx 'golang.org/x/net v0.64.0' "$root/output/modules.txt"
+grep -Fqx 'golang.org/x/sync v0.25.0' "$root/output/modules.txt"
+grep -Fqx 'golang.org/x/sys v0.50.0' "$root/output/modules.txt"
+grep -Fqx 'golang.org/x/term v0.48.0' "$root/output/modules.txt"
+grep -Fqx 'golang.org/x/text v0.44.0' "$root/output/modules.txt"
+grep -Fqx 'golang.org/x/tools v0.52.0' "$root/output/modules.txt"
+grep -Fqx 'golang.org/x/mod v0.42.0' "$root/output/modules.txt"
+grep -Fqx 'golang.org/x/telemetry v0.0.0-20261009151841-97e8ea77aa2a' "$root/output/modules.txt"
 if grep -Fq 'github.com/gobwas/ws v1.4.0' "$root/output/modules.txt"; then
   printf 'Old vulnerable gobwas/ws remains in the candidate graph.\n' >&2
   exit 1
@@ -319,10 +348,22 @@ report = {
     "modfile_sha256": digest(modfile),
     "modsum_sha256": digest(modsum),
     "chacha_module": {"path": "github.com/metacubex/chacha", "version": "v0.1.6-0.20250812085457-7b981d42c3ba", "source_commit": "7b981d42c3baca5a004e7b0ecfb9b67ee20e583a"},
-    "selected_dependency_versions": {"github.com/gobwas/ws": "v1.5.0", "github.com/insomniacslk/dhcp": "v0.0.0-20260719225207-c76316d4aa82"},
+    "selected_dependency_versions": {
+        "github.com/gobwas/ws": "v1.5.0",
+        "github.com/insomniacslk/dhcp": "v0.0.0-20260719225207-c76316d4aa82",
+        "golang.org/x/crypto": "v0.60.0",
+        "golang.org/x/net": "v0.64.0",
+        "golang.org/x/sync": "v0.25.0",
+        "golang.org/x/sys": "v0.50.0",
+        "golang.org/x/term": "v0.48.0",
+        "golang.org/x/text": "v0.44.0",
+        "golang.org/x/tools": "v0.52.0",
+        "golang.org/x/mod": "v0.42.0",
+        "golang.org/x/telemetry": "v0.0.0-20261009151841-97e8ea77aa2a",
+    },
     "generated_easytier_files": {path: digest(easytier/path) for path in sorted(changed) if path != fixture_patch},
     "build_test_only_patches": {path: digest(easytier/path) for path in build_test_patches},
-    "go_version": "1.26.11",
+    "go_version": "1.26.12",
     "rust_version": "1.95.0",
     "protoc_version": "35.1",
     "protoc_gen_go_version": "1.36.11",

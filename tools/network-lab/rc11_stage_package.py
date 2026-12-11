@@ -15,6 +15,15 @@ CORE_SOURCE_COMMIT = "a884ad53a3999dd35acab979e0bb040c47f6dbc9"
 DEPENDENCIES = {
     "github.com/gobwas/ws": "v1.5.0",
     "github.com/insomniacslk/dhcp": "v0.0.0-20260719225207-c76316d4aa82",
+    "golang.org/x/crypto": "v0.60.0",
+    "golang.org/x/net": "v0.64.0",
+    "golang.org/x/sync": "v0.25.0",
+    "golang.org/x/sys": "v0.50.0",
+    "golang.org/x/term": "v0.48.0",
+    "golang.org/x/text": "v0.44.0",
+    "golang.org/x/tools": "v0.52.0",
+    "golang.org/x/mod": "v0.42.0",
+    "golang.org/x/telemetry": "v0.0.0-20261009151841-97e8ea77aa2a",
 }
 SOURCE_FILES = (
     "tools/network-lab/windows_idle_capture_operator.ps1",
