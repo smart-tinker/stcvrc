@@ -236,6 +236,26 @@ function Close-CvrWebSocketWithDeadline {
     }
 }
 
+function ConvertTo-CvrNativeProcessCreationFileTimeUtc {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][object]$CreationDate)
+
+    try {
+        if ($CreationDate -is [DateTime]) {
+            $createdUtc = ([DateTime]$CreationDate).ToUniversalTime()
+        } elseif ($CreationDate -is [string] -and -not [string]::IsNullOrWhiteSpace([string]$CreationDate)) {
+            $createdUtc = [Management.ManagementDateTimeConverter]::ToDateTime([string]$CreationDate).ToUniversalTime()
+        } else {
+            throw [InvalidDataException]::new('process-creation-date-invalid')
+        }
+        $fileTimeUtc = [long]$createdUtc.ToFileTimeUtc()
+        if ($fileTimeUtc -le 0) { throw [InvalidDataException]::new('process-creation-date-invalid') }
+        return $fileTimeUtc
+    } catch {
+        throw [InvalidDataException]::new('process-creation-date-invalid')
+    }
+}
+
 function Wait-CvrProcessWithDeadline {
     [CmdletBinding()]
     param(
@@ -370,6 +390,8 @@ namespace Stcvrc
     {
         private const uint CREATE_SUSPENDED = 0x00000004;
         private const uint CREATE_NO_WINDOW = 0x08000000;
+        private const uint STARTF_USESHOWWINDOW = 0x00000001;
+        private const ushort SW_SHOWNORMAL = 1;
         private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
         private const uint WAIT_OBJECT_0 = 0;
         private const uint TERMINATION_CODE = 0xE0000001;
@@ -402,7 +424,7 @@ namespace Stcvrc
             get { System.DateTime? value = ReadProcessTime(_process, true); return value.HasValue ? value.Value : System.DateTime.MinValue; }
         }
 
-        public static CvrJobProcess Start(string executablePath, string[] arguments, string workingDirectory, int cleanupTimeoutMilliseconds)
+        public static CvrJobProcess Start(string executablePath, string[] arguments, string workingDirectory, int cleanupTimeoutMilliseconds, bool visibleWindow = false)
         {
             if (cleanupTimeoutMilliseconds < 1 || cleanupTimeoutMilliseconds > 30000) throw new System.ArgumentOutOfRangeException("cleanupTimeoutMilliseconds");
             if (System.String.IsNullOrWhiteSpace(executablePath) || !System.IO.Path.IsPathRooted(executablePath))
@@ -432,9 +454,16 @@ namespace Stcvrc
                 System.Text.StringBuilder mutableCommandLine = new System.Text.StringBuilder(commandLine);
                 STARTUPINFO startup = new STARTUPINFO();
                 startup.cb = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(STARTUPINFO));
+                uint creationFlags = CREATE_SUSPENDED;
+                if (visibleWindow)
+                {
+                    startup.dwFlags = STARTF_USESHOWWINDOW;
+                    startup.wShowWindow = SW_SHOWNORMAL;
+                }
+                else creationFlags |= CREATE_NO_WINDOW;
                 PROCESS_INFORMATION info;
                 if (!CreateProcessW(fullPath, mutableCommandLine, System.IntPtr.Zero, System.IntPtr.Zero, false,
-                    CREATE_SUSPENDED | CREATE_NO_WINDOW, System.IntPtr.Zero, fullWorkingDirectory, ref startup, out info))
+                    creationFlags, System.IntPtr.Zero, fullWorkingDirectory, ref startup, out info))
                     throw new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error());
 
                 System.DateTime? startedUtc = ReadProcessTime(info.hProcess, false);
@@ -792,7 +821,7 @@ Initialize-CvrNativeProcessContainment
 
 function New-CvrNativeProcessException {
     param(
-        [Parameter(Mandatory)][ValidateSet('installer-2.5.8','installer-2.5.10','helper-2.5.8','helper-2.5.10','sc-stop','sc-delete','fixture-helper')][string]$Role,
+        [Parameter(Mandatory)][ValidateSet('installer-2.5.8','installer-2.5.10','helper-2.5.8','helper-2.5.10','gui-2.5.8','gui-2.5.10','fixture-server','sc-stop','sc-delete','fixture-helper')][string]$Role,
         [Parameter(Mandatory)][ValidateSet('identity-mismatch','launch-failed','operation-timeout','process-exit','job-query','tree-stop-unconfirmed','runner-stop-unconfirmed','deadline-expired','job-termination')][string]$Reason,
         [Parameter(Mandatory)][bool]$TreeStopped,
         [Parameter(Mandatory)][bool]$TimedOut,
@@ -823,14 +852,15 @@ function Get-CvrNativeRemainingMilliseconds {
 function Start-CvrNativeJobProcess {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)][ValidateSet('installer-2.5.8','installer-2.5.10','helper-2.5.8','helper-2.5.10','sc-stop','sc-delete','fixture-helper')][string]$Role,
+        [Parameter(Mandatory)][ValidateSet('installer-2.5.8','installer-2.5.10','helper-2.5.8','helper-2.5.10','gui-2.5.8','gui-2.5.10','fixture-server','sc-stop','sc-delete','fixture-helper')][string]$Role,
         [Parameter(Mandatory)][string]$FilePath,
         [Parameter(Mandatory)][string[]]$ArgumentList,
         [Parameter(Mandatory)][string]$WorkingDirectory,
         [string]$ExpectedSha256,
         [Parameter(Mandatory)][Diagnostics.Stopwatch]$DeadlineWatch,
         [Parameter(Mandatory)][ValidateRange(1,600000)][int]$DeadlineMilliseconds,
-        [Parameter(Mandatory)][ValidateRange(100,30000)][int]$CleanupTimeoutMilliseconds = 10000
+        [Parameter(Mandatory)][ValidateRange(100,30000)][int]$CleanupTimeoutMilliseconds = 10000,
+        [switch]$VisibleWindow
     )
     $remaining = Get-CvrNativeRemainingMilliseconds -DeadlineWatch $DeadlineWatch -DeadlineMilliseconds $DeadlineMilliseconds -PolicyMilliseconds $DeadlineMilliseconds
     if ($remaining -lt 1) {
@@ -857,7 +887,7 @@ function Start-CvrNativeJobProcess {
     $startWatch = [Diagnostics.Stopwatch]::StartNew()
     Write-Host "STCVRC_NATIVE_PROCESS role=$Role stage=start outcome=running timedOut=false treeStopped=false"
     try {
-        $job = [Stcvrc.CvrJobProcess]::Start($fullPath,[string[]]$ArgumentList,$fullWorkingDirectory,$CleanupTimeoutMilliseconds)
+        $job = [Stcvrc.CvrJobProcess]::Start($fullPath,[string[]]$ArgumentList,$fullWorkingDirectory,$CleanupTimeoutMilliseconds,[bool]$VisibleWindow.IsPresent)
         return [PSCustomObject]@{
             Role = $Role
             Job = $job
@@ -956,6 +986,55 @@ function Close-CvrNativeJobProcess {
     finally { $NativeProcess.Closed = $true }
 }
 
+function Stop-CvrNativeProcessTree {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][object]$NativeProcess,
+        [ValidateRange(1,120000)][int]$GraceWaitMilliseconds = 1000
+    )
+
+    $result = $null
+    $failure = $null
+    $confirmed = $false
+    try {
+        $result = Get-CvrNativeJobProcessSnapshot -NativeProcess $NativeProcess
+        if (-not [bool]$result.TreeStopped) {
+            # WaitForTree applies its bounded grace, then an explicit bounded job termination.
+            # Dispose/kill-on-close is never treated as proof of closure.
+            $result = $NativeProcess.Job.WaitForTree([int]$GraceWaitMilliseconds,[int]$NativeProcess.CleanupTimeoutMilliseconds)
+        }
+        $active = [uint64]$result.ActiveProcesses
+        $confirmed = ([bool]$result.TreeStopped -and [bool]$result.RootExited -and $active -eq 0)
+        if (-not $confirmed) {
+            $failure = New-CvrNativeProcessException -Role $NativeProcess.Role -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut ([bool]$result.TimedOut) -ExitCode $(if ($result.HasExitCode) { [int]$result.ExitCode } else { $null }) -ElapsedMilliseconds ([long]$NativeProcess.DeadlineWatch.ElapsedMilliseconds)
+        }
+    } catch {
+        $exception = $_.Exception
+        if ($exception -is [Stcvrc.CvrNativeProcessException] -and -not [bool]$exception.TreeStopped) { $failure = $exception }
+        else {
+            $failure = New-CvrNativeProcessException -Role $NativeProcess.Role -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false -ElapsedMilliseconds ([long]$NativeProcess.DeadlineWatch.ElapsedMilliseconds)
+        }
+        $confirmed = $false
+    }
+
+    if ($NativeProcess.StartWatch -and $NativeProcess.StartWatch.IsRunning) { $NativeProcess.StartWatch.Stop() }
+    if (-not $NativeProcess.Closed) {
+        try { Close-CvrNativeJobProcess -NativeProcess $NativeProcess }
+        catch {
+            if ($confirmed) {
+                $failure = New-CvrNativeProcessException -Role $NativeProcess.Role -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false -ElapsedMilliseconds ([long]$NativeProcess.DeadlineWatch.ElapsedMilliseconds)
+                $confirmed = $false
+            }
+        }
+    }
+    $rootExited = if ($result) { [bool]$result.RootExited } else { $false }
+    $activeText = if ($result) { [string]$result.ActiveProcesses } else { 'unknown' }
+    $timedOut = if ($result) { [bool]$result.TimedOut } else { $false }
+    $outcome = if ($confirmed) { 'PASS' } else { 'FAIL' }
+    $closure = if ($confirmed) { 'confirmed' } else { 'unconfirmed' }
+    Write-Host "STCVRC_NATIVE_TREE role=$($NativeProcess.Role) rootExited=$($rootExited.ToString().ToLowerInvariant()) activeProcesses=$activeText treeClosure=$closure timedOut=$($timedOut.ToString().ToLowerInvariant()) result=$outcome"
+    return [PSCustomObject]@{ confirmed=[bool]$confirmed; result=$result; exception=$failure }
+}
 
 function Invoke-CvrPinnedNativeHelper {
     [CmdletBinding()]

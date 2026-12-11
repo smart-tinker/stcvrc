@@ -367,9 +367,12 @@ function Invoke-CvrOverlayReinstallAction {
     $started = [DateTime]::UtcNow
     $guiPath = Join-Path $InstallDirectory 'clash-verge.exe'
     $gui = $null
+    $guiNative = $null
     $installerNative = $null
     $installerWatch = $null
     $overlayInterval = $null
+    $treeCleanupFailure = $null
+    $otherCleanupFailure = $null
     try {
         if (-not (Test-Path -LiteralPath $guiPath -PathType Leaf)) { throw 'Pinned CVR 2.5.10 GUI is missing before overlay.' }
         $expectedGuiSha = ([string]$env:CVR_2510_GUI_SHA256).ToLowerInvariant()
@@ -380,9 +383,11 @@ function Invoke-CvrOverlayReinstallAction {
 
         $overlayInterval = [PSCustomObject]@{ phase='overlay'; startUtc=$started; endUtc=[DateTime]::MaxValue }
         $script:overlayIntervals.Add($overlayInterval)
-        $gui = Start-Process -FilePath $guiPath -PassThru
+        $installerWatch = [Diagnostics.Stopwatch]::StartNew()
+        $guiNative = Start-CvrNativeJobProcess -Role 'gui-2.5.10' -FilePath $guiPath -ExpectedSha256 $expectedGuiSha -ArgumentList @() -WorkingDirectory (Get-Location).ProviderPath -DeadlineWatch $installerWatch -DeadlineMilliseconds 120000 -CleanupTimeoutMilliseconds 10000 -VisibleWindow
+        $gui = [Diagnostics.Process]::GetProcessById([int]$guiNative.Job.RootProcessId)
         if (-not (Get-Process -Id $gui.Id -ErrorAction SilentlyContinue)) { throw 'Pinned CVR GUI process exited before overlay started.' }
-        $guiRecord = Get-CimInstance Win32_Process -Filter "ProcessId = $($gui.Id)" -ErrorAction SilentlyContinue
+        $guiRecord = Get-CimInstance Win32_Process -Filter "ProcessId = $($gui.Id)" -OperationTimeoutSec 5 -ErrorAction Stop
         if (-not $guiRecord -or -not $guiRecord.ExecutablePath) { throw 'Could not verify the running CVR GUI executable path.' }
         $actualGuiPath = [IO.Path]::GetFullPath([string]$guiRecord.ExecutablePath).TrimEnd([char]92)
         $expectedGuiPath = [IO.Path]::GetFullPath($guiPath).TrimEnd([char]92)
@@ -391,7 +396,6 @@ function Invoke-CvrOverlayReinstallAction {
         $installerPath = [IO.Path]::GetFullPath([string]$installerPaths['2.5.10'])
         $release = @($manifest.releases | Where-Object { [string]$_.version -ceq '2.5.10' })
         if ($release.Count -ne 1) { throw (New-CvrNativeProcessException -Role 'installer-2.5.10' -Reason 'identity-mismatch' -TreeStopped $true -TimedOut $false) }
-        $installerWatch = [Diagnostics.Stopwatch]::StartNew()
         $installerNative = Start-CvrNativeJobProcess -Role 'installer-2.5.10' -FilePath $installerPath -ExpectedSha256 ([string]$release[0].assets.installer.sha256) -ArgumentList @('/S','/P','/UPDATE','/NS') -WorkingDirectory (Split-Path -Parent $installerPath) -DeadlineWatch $installerWatch -DeadlineMilliseconds 120000 -CleanupTimeoutMilliseconds 10000
         $guiExitedDuringOverlay = $false
         $nativeSnapshot = $null
@@ -419,45 +423,79 @@ function Invoke-CvrOverlayReinstallAction {
         }
         if (-not $guiExitedDuringOverlay) { throw 'Expected the pinned CVR GUI process to exit during overlay.' }
 
+        $guiClosure = Stop-CvrNativeProcessTree -NativeProcess $guiNative -GraceWaitMilliseconds 5000
+        if (-not $guiClosure.confirmed) {
+            if ($guiClosure.exception -is [Stcvrc.CvrNativeProcessException] -and -not [bool]$guiClosure.exception.TreeStopped) { throw $guiClosure.exception }
+            throw (New-CvrNativeProcessException -Role 'gui-2.5.10' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false)
+        }
         $verifiedDirectory = Get-InstalledCvrDirectory -ExpectedVersion '2.5.10'
         if ($verifiedDirectory -ne $InstallDirectory) { throw 'CVR 2.5.10 overlay changed the install directory.' }
         Assert-NoService
         Assert-NoCvrProcesses
-        Write-Host 'CVR 2.5.10 overlay completed while the pinned GUI process was running; app exited and installer identity remained valid.'
+        Write-Host 'CVR 2.5.10 overlay completed while the pinned GUI process was running; app exited during overlay and both owned process trees were closed.'
+    } catch {
+        if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) {
+            $script:nativeProcessTreeClosureUnconfirmed = $true
+            if (-not $script:nativeProcessTreeClosureFailure) { $script:nativeProcessTreeClosureFailure = $_.Exception }
+            throw $_.Exception
+        }
+        throw
     } finally {
-        if ($installerNative) {
-            try {
-                if (-not $installerNative.Completed) {
-                    $cleanup = Stop-CvrNativeJobProcess -NativeProcess $installerNative
-                    if (-not $cleanup.TreeStopped) {
-                        throw (New-CvrNativeProcessException -Role 'installer-2.5.10' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $true -ElapsedMilliseconds $installerWatch.ElapsedMilliseconds)
+        try {
+            if ($installerNative) {
+                try {
+                    if (-not $installerNative.Completed) {
+                        $cleanup = Stop-CvrNativeJobProcess -NativeProcess $installerNative
+                        if (-not $cleanup.TreeStopped) {
+                            throw (New-CvrNativeProcessException -Role 'installer-2.5.10' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $true -ElapsedMilliseconds $installerWatch.ElapsedMilliseconds)
+                        }
+                    }
+                } catch {
+                    if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) {
+                        if (-not $treeCleanupFailure) { $treeCleanupFailure = $_.Exception }
+                    } elseif (-not $otherCleanupFailure) { $otherCleanupFailure = $_.Exception }
+                } finally {
+                    try { Close-CvrNativeJobProcess -NativeProcess $installerNative }
+                    catch { if (-not $otherCleanupFailure) { $otherCleanupFailure = $_.Exception } }
+                }
+            }
+            if ($guiNative) {
+                try {
+                    if (-not $guiNative.Closed) {
+                        $guiCleanup = Stop-CvrNativeProcessTree -NativeProcess $guiNative -GraceWaitMilliseconds 5000
+                        if (-not [bool]$guiCleanup.confirmed) {
+                            if ($guiCleanup.exception -is [Stcvrc.CvrNativeProcessException] -and -not [bool]$guiCleanup.exception.TreeStopped) {
+                                if (-not $treeCleanupFailure) { $treeCleanupFailure = $guiCleanup.exception }
+                            } elseif (-not $treeCleanupFailure) {
+                                $treeCleanupFailure = New-CvrNativeProcessException -Role 'gui-2.5.10' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false
+                            }
+                        }
+                    }
+                } catch {
+                    if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) {
+                        if (-not $treeCleanupFailure) { $treeCleanupFailure = $_.Exception }
+                    } elseif (-not $otherCleanupFailure) { $otherCleanupFailure = $_.Exception }
+                } finally {
+                    if (-not $guiNative.Closed) {
+                        try { Close-CvrNativeJobProcess -NativeProcess $guiNative }
+                        catch { if (-not $otherCleanupFailure) { $otherCleanupFailure = $_.Exception } }
                     }
                 }
-            } catch {
-                if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) { throw $_.Exception }
-                throw
-            } finally {
-                try { Close-CvrNativeJobProcess -NativeProcess $installerNative } finally { $installerWatch.Stop() }
             }
+        } finally {
+            if ($gui) { try { $gui.Dispose() } catch { if (-not $otherCleanupFailure) { $otherCleanupFailure = $_.Exception } } }
+            if ($installerWatch) { $installerWatch.Stop() }
+            if ($overlayInterval) { $overlayInterval.endUtc = [DateTime]::UtcNow }
+            $script:phaseBoundaries.Add([PSCustomObject]@{ phase='overlay-reinstall'; startUtc=$started; endUtc=[DateTime]::UtcNow })
         }
-        if ($gui) {
-            try {
-                $gui.Refresh()
-                if (-not $gui.HasExited) {
-                    $record = Get-CimInstance Win32_Process -Filter "ProcessId = $($gui.Id)" -ErrorAction SilentlyContinue
-                    if ($record.ExecutablePath -and [IO.Path]::GetFullPath([string]$record.ExecutablePath).TrimEnd([char]92) -ieq [IO.Path]::GetFullPath($guiPath).TrimEnd([char]92)) {
-                        Stop-Process -Id $gui.Id -Force -ErrorAction SilentlyContinue
-                    }
-                }
-            } catch {
-                Write-Host "Could not stop overlay GUI process $($gui.Id): $($_.Exception.Message)" -ForegroundColor Red
-            }
+        if ($treeCleanupFailure) {
+            $script:nativeProcessTreeClosureUnconfirmed = $true
+            if (-not $script:nativeProcessTreeClosureFailure) { $script:nativeProcessTreeClosureFailure = $treeCleanupFailure }
+            throw $treeCleanupFailure
         }
-        if ($overlayInterval) { $overlayInterval.endUtc = [DateTime]::UtcNow }
-        $script:phaseBoundaries.Add([PSCustomObject]@{ phase='overlay-reinstall'; startUtc=$started; endUtc=[DateTime]::UtcNow })
+        if ($otherCleanupFailure) { throw $otherCleanupFailure }
     }
 }
-
 function Install-CandidateCore {
     param([string]$InstallDirectory, [string]$Phase, [ValidateSet('2.5.8','2.5.10')][string]$HelperVersion)
     $started = [DateTime]::UtcNow
@@ -485,6 +523,8 @@ function Install-CandidateCore {
     }
 }
 
+$script:nativeProcessTreeClosureUnconfirmed = $false
+$script:nativeProcessTreeClosureFailure = $null
 $script:nativeIntervals = [Collections.Generic.List[object]]::new()
 $script:overlayIntervals = [Collections.Generic.List[object]]::new()
 $script:phaseBoundaries = [Collections.Generic.List[object]]::new()
@@ -761,14 +801,13 @@ function Stop-CvrRunnerRuntime {
                 } else {
                     throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds)
                 }
-                $createdUtc = [Management.ManagementDateTimeConverter]::ToDateTime([string]$process.CreationDate).ToUniversalTime()
-                $createdFileTime = $createdUtc.ToFileTimeUtc()
+                $createdFileTime = ConvertTo-CvrNativeProcessCreationFileTimeUtc -CreationDate $process.CreationDate
                 if ($createdFileTime -le 0) { throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds) }
                 $rows.Add([PSCustomObject]@{ ProcessId=[int]$process.ProcessId; CreatedFileTime=[long]$createdFileTime; Path=$path; Kind=$kind })
             }
             $serviceProcessPresent = ($serviceProcesses.Count -eq 1)
             if (-not $service -and -not $rows.Count) {
-                Write-Host "STCVRC_RUNNER_STOP state=closed timedOut=$($timedOut.ToString().ToLowerInvariant()) operationMs=$([Math]::Min($watch.ElapsedMilliseconds,$operationBudgetMilliseconds)) proofMs=$watch.ElapsedMilliseconds result=PASS"
+                Write-Host "STCVRC_RUNNER_STOP state=closed timedOut=$($timedOut.ToString().ToLowerInvariant()) operationMs=$([Math]::Min($watch.ElapsedMilliseconds,$operationBudgetMilliseconds)) proofMs=$($watch.ElapsedMilliseconds) result=PASS"
                 return
             }
             $canMutate = ($watch.ElapsedMilliseconds -lt $operationBudgetMilliseconds)
@@ -856,7 +895,7 @@ function Stop-CvrRunnerRuntime {
         }
         $timedOut = ($timedOut -or $errorTimedOut -or $watch.ElapsedMilliseconds -ge $operationBudgetMilliseconds)
         if ($timedOut) { $script:nativeWaitTimedOut = $true }
-        Write-Host "STCVRC_RUNNER_STOP state=unconfirmed timedOut=$($timedOut.ToString().ToLowerInvariant()) operationMs=$([Math]::Min($watch.ElapsedMilliseconds,$operationBudgetMilliseconds)) proofMs=$watch.ElapsedMilliseconds result=FAIL"
+        Write-Host "STCVRC_RUNNER_STOP state=unconfirmed timedOut=$($timedOut.ToString().ToLowerInvariant()) operationMs=$([Math]::Min($watch.ElapsedMilliseconds,$operationBudgetMilliseconds)) proofMs=$($watch.ElapsedMilliseconds) result=FAIL"
         throw (New-CvrRunnerStopUnconfirmed -TimedOut:$timedOut -ElapsedMilliseconds $watch.ElapsedMilliseconds)
     } finally {
         $watch.Stop()
@@ -910,6 +949,11 @@ function New-CvrIdleTransactionCapture {
 
 function Restore-CvrIdleTransaction {
     param([Parameter(Mandatory)]$Capture)
+    if ($script:nativeProcessTreeClosureUnconfirmed) {
+        $failure = $script:nativeProcessTreeClosureFailure
+        if ($failure -is [Stcvrc.CvrNativeProcessException] -and -not [bool]$failure.TreeStopped) { throw $failure }
+        throw (New-CvrNativeProcessException -Role 'fixture-server' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false)
+    }
     if ($Capture.coreShouldBeRunning -isnot [bool] -or $Capture.coreShouldBeRunning) {
         throw 'Captured idle intent is not the strict false Boolean.'
     }
@@ -968,7 +1012,11 @@ function Invoke-NativePhase {
             & $nativeScript -Phase $Phase -ExpectedProgramFilesCoreSha256 $ExpectedProgramFilesCoreSha -ExpectedServiceCoreSha256 $ExpectedServiceCoreSha
         }
     } catch {
-        if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) { throw $_.Exception }
+        if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) {
+            $script:nativeProcessTreeClosureUnconfirmed = $true
+            if (-not $script:nativeProcessTreeClosureFailure) { $script:nativeProcessTreeClosureFailure = $_.Exception }
+            throw $_.Exception
+        }
         $failure = $_.Exception.Message
         $script:nativeFailures.Add("$Phase`: $failure")
         Write-Host "Native $Phase phase failed; continuing the bounded recovery sequence: $failure" -ForegroundColor Red
@@ -1201,7 +1249,11 @@ foreach ($event in $coreEvents) {
 }
 if ($script:nativeFailures.Count) { $summary += '- Native/process-start acceptance: FAIL.'; $summary += $script:nativeFailures | ForEach-Object { "- Failure: $_" } }
 else { $summary += '- Native/process-start acceptance: PASS.' }
-if ($script:legacyStateFixture) { Remove-CvrSyntheticLegacyPreimage -Fixture $script:legacyStateFixture }
+if ($script:nativeProcessTreeClosureUnconfirmed) {
+    Write-Host 'STCVRC_NATIVE_TRANSACTION_CLEANUP outcome=suppressed reason=process-tree-unconfirmed'
+} elseif ($script:legacyStateFixture) {
+    Remove-CvrSyntheticLegacyPreimage -Fixture $script:legacyStateFixture
+}
 if ($transactionFailure) { $summary += "- Candidate update/recovery transaction: FAIL — $transactionFailure" } else { $summary += '- Candidate update/recovery transaction: PASS.' }
 if ($idleRestoreFailure) { $summary += "- Captured idle baseline restore: FAIL — $idleRestoreFailure" } else { $summary += '- Captured idle baseline restore: PASS.' }
 Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summary

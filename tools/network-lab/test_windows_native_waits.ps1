@@ -793,4 +793,290 @@ if(-not $stopPass106 -or -not $helperPass106 -or -not $ownedCleanup106 -or $issu
 }
 Write-Host 'Bounded service stop and pinned recovery helper operations passed.'
 
+# Issue 117: exercise the real Win32_Process DateTime and process-identity path on an owned fixture.
+$pass117 = $false
+$cleanup117 = $true
+$timestampType117 = 'unknown'
+$wrongReject117 = $false
+$correctRequest117 = $false
+$identityDelta117 = [long]::MaxValue
+$probePid117 = 0
+$probeCreationTicks117 = [long]0
+$probeJob117 = $null
+$probeWatch117 = [Diagnostics.Stopwatch]::StartNew()
+$powerShell117 = [IO.Path]::GetFullPath((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'))
+$powerShellSha117 = (Get-FileHash -LiteralPath $powerShell117 -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+try {
+    $probeJob117 = Start-CvrNativeJobProcess -Role 'fixture-helper' -FilePath $powerShell117 -ExpectedSha256 $powerShellSha117 -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60') -WorkingDirectory (Split-Path -Parent $powerShell117) -DeadlineWatch $probeWatch117 -DeadlineMilliseconds 60000 -CleanupTimeoutMilliseconds 10000
+    $probePid117 = [int]$probeJob117.Job.RootProcessId
+    $probeCreationTicks117 = [long]$probeJob117.Job.StartedUtc.ToFileTimeUtc()
+    $rows117 = @(Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$probePid117" -OperationTimeoutSec 5 -ErrorAction Stop)
+    if ($rows117.Count -ne 1 -or [int]$rows117[0].ProcessId -ne $probePid117 -or
+        [string]$rows117[0].Name -ine 'powershell.exe' -or
+        [IO.Path]::GetFullPath([string]$rows117[0].ExecutablePath) -ine $powerShell117) {
+        throw 'live-process-identity'
+    }
+    $timestampType117 = $rows117[0].CreationDate.GetType().Name
+    if ($rows117[0].CreationDate -isnot [DateTime]) { throw 'cim-creation-date-not-datetime' }
+    $converted117 = ConvertTo-CvrNativeProcessCreationFileTimeUtc -CreationDate $rows117[0].CreationDate
+    $dmtf117 = [Management.ManagementDateTimeConverter]::ToDmtfDateTime([DateTime]$rows117[0].CreationDate)
+    $convertedDmtf117 = ConvertTo-CvrNativeProcessCreationFileTimeUtc -CreationDate $dmtf117
+    $identityDelta117 = [Math]::Abs([long]$converted117 - $probeCreationTicks117)
+    if ($identityDelta117 -gt 10 -or [Math]::Abs([long]$convertedDmtf117 - $probeCreationTicks117) -gt 10) {
+        throw 'cim-creation-date-does-not-match-job-start'
+    }
+    $wrong117 = [Stcvrc.CvrJobProcess]::RequestTerminateExisting($probePid117,([long]$converted117 + 100),$powerShell117)
+    $wrongSnapshot117 = Get-CvrNativeJobProcessSnapshot -NativeProcess $probeJob117
+    $wrongReject117 = ([string]$wrong117.Outcome -ceq 'identity-mismatch' -and
+        -not [bool]$wrongSnapshot117.RootExited -and [uint64]$wrongSnapshot117.ActiveProcesses -eq 1)
+    $right117 = [Stcvrc.CvrJobProcess]::RequestTerminateExisting($probePid117,[long]$converted117,$powerShell117)
+    $correctRequest117 = ([string]$right117.Outcome -ceq 'request-sent')
+    $wait117 = $probeJob117.Job.WaitForTree(5000,10000)
+    $pass117 = ($timestampType117 -ceq 'DateTime' -and $wrongReject117 -and $correctRequest117 -and
+        [bool]$wait117.TreeStopped -and [bool]$wait117.RootExited -and [uint64]$wait117.ActiveProcesses -eq 0)
+} catch {
+    Write-Host "STCVRC_CASE issue=117 case=cim-datetime exceptionType=$($_.Exception.GetType().Name) result=RED"
+} finally {
+    if ($probeJob117) {
+        try {
+            $snapshot117 = Get-CvrNativeJobProcessSnapshot -NativeProcess $probeJob117
+            if (-not [bool]$snapshot117.TreeStopped) {
+                $null = Stop-CvrNativeJobProcess -NativeProcess $probeJob117
+            }
+            $final117 = Get-CvrNativeJobProcessSnapshot -NativeProcess $probeJob117
+            $cleanup117 = ([bool]$final117.TreeStopped -and [bool]$final117.RootExited -and [uint64]$final117.ActiveProcesses -eq 0)
+        } catch { $cleanup117 = $false }
+        try { Close-CvrNativeJobProcess -NativeProcess $probeJob117 } catch { $cleanup117 = $false }
+    }
+    $probeWatch117.Stop()
+    if ($probePid117 -gt 0 -and -not $cleanup117) {
+        $cleanup117 = -not (Test-CvrNativeWaitProcessIdentity -ProcessId $probePid117 -StartTimeUtcTicks ([long]$probeJob117.Job.StartedUtc.Ticks))
+    }
+}
+$pass117 = $pass117 -and $cleanup117
+Write-Host ("STCVRC_CASE issue=117 case=cim-datetime timestampType=$timestampType117 wrongIdentityRejected=$wrongReject117 correctIdentityRequest=$correctRequest117 creationDeltaTicks=$identityDelta117 treeCleanup=$cleanup117 result=$(if($pass117){'PASS'}else{'RED'})")
+if (-not $pass117) { throw 'Expected behavior RED: live CIM DateTime identity must match the owned Job Object process.' }
+
+# Issue 116: cleanup writes require both owned process trees to be proven closed.
+$acceptanceSource116 = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'windows_native_acceptance.ps1'),[Text.UTF8Encoding]::new($false,$true))
+$tokens116=$null;$parseErrors116=$null
+$ast116=[System.Management.Automation.Language.Parser]::ParseInput($acceptanceSource116,[ref]$tokens116,[ref]$parseErrors116)
+if ($parseErrors116.Count -gt 0) { throw 'Native acceptance source did not parse for the cleanup gate fixture.' }
+foreach ($functionName116 in @('Set-CvrNativeProcessTreeClosureFailure','Invoke-CvrNativeTargetCleanup')) {
+    $functionAst116=$ast116.Find({param($node)$node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $functionName116},$true)
+    if (-not $functionAst116) { throw "Native cleanup gate function is missing: $functionName116" }
+    Invoke-Expression $functionAst116.Extent.Text
+}
+$originalFunctions116=@{}
+foreach ($functionName116 in @('Add-Failure','Stop-CvrRunnerRuntime','Start-Sleep','Remove-Item','Get-NetRoute','Remove-NetRoute')) {
+    $originalFunctions116[$functionName116]=Get-Command -Name $functionName116 -CommandType Function -ErrorAction SilentlyContinue
+}
+$oldState116=@{
+    closureUnconfirmed=$script:nativeProcessTreeClosureUnconfirmed
+    closureFailure=$script:nativeProcessTreeClosureFailure
+    subscriptionPath=$script:subscriptionDnsStatePath
+    fixtureKeyHash=$script:fixtureSshKeyHash
+    fixtureKeyAlias=$script:fixtureSshKeyAlias
+    serviceData=$serviceData
+}
+$cleanupCaseFailures116=[Collections.Generic.List[string]]::new()
+$cleanupCounters116=[PSCustomObject]@{serviceStop=0;removeItem=0;routeRead=0;routeRemove=0;failure=0}
+function Add-Failure { param([string]$Message) $cleanupCounters116.failure++ }
+function Stop-CvrRunnerRuntime { $cleanupCounters116.serviceStop++ }
+function Start-Sleep { param([int]$Seconds,[int]$Milliseconds) }
+function Remove-Item {
+    param([string]$LiteralPath,[switch]$Force,[string]$Path,[switch]$Confirm,[string]$ErrorAction)
+    $cleanupCounters116.removeItem++
+    Microsoft.PowerShell.Management\Remove-Item -LiteralPath $LiteralPath -Force -ErrorAction Stop
+}
+function Get-NetRoute {
+    param([string]$AddressFamily,[string]$DestinationPrefix,[string]$ErrorAction)
+    $cleanupCounters116.routeRead++
+    return [PSCustomObject]@{DestinationPrefix='198.18.0.0/16';InterfaceIndex=1;NextHop='0.0.0.0';RouteMetric=1}
+}
+function Remove-NetRoute {
+    param([object]$InputObject,[switch]$Confirm,[string]$ErrorAction)
+    $cleanupCounters116.routeRemove++
+}
+function New-CvrNativeCleanupFixtureJob116 {
+    param([string]$Role,[bool]$Unconfirmed)
+    $snapshot=[PSCustomObject]@{TreeStopped=(-not $Unconfirmed);RootExited=$true;ActiveProcesses=$(if($Unconfirmed){[uint32]::MaxValue}else{[uint32]0});TimedOut=$Unconfirmed;HasExitCode=$true;ExitCode=0}
+    $waitResult=[PSCustomObject]@{TreeStopped=(-not $Unconfirmed);RootExited=$true;ActiveProcesses=$(if($Unconfirmed){[uint32]::MaxValue}else{[uint32]0});TimedOut=$Unconfirmed;HasExitCode=$true;ExitCode=0}
+    $job=[PSCustomObject]@{Snapshot=$snapshot;WaitResult=$waitResult;WaitCalls=0;DisposeCalls=0}
+    Add-Member -InputObject $job -MemberType ScriptMethod -Name GetSnapshot -Value { return $this.Snapshot }
+    Add-Member -InputObject $job -MemberType ScriptMethod -Name WaitForTree -Value { param([int]$waitMilliseconds,[int]$cleanupMilliseconds) $this.WaitCalls++; return $this.WaitResult }
+    Add-Member -InputObject $job -MemberType ScriptMethod -Name TerminateAndWait -Value { param([int]$cleanupMilliseconds) return $this.WaitResult }
+    Add-Member -InputObject $job -MemberType ScriptMethod -Name Dispose -Value { $this.DisposeCalls++ }
+    return [PSCustomObject]@{Role=$Role;Job=$job;DeadlineWatch=[Diagnostics.Stopwatch]::StartNew();StartWatch=$null;Closed=$false;CleanupTimeoutMilliseconds=1000}
+}
+$nativeCleanup116Pass=$true
+$cleanupRoot116=$null
+try {
+    if ([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) { throw 'fixture-temp-unavailable' }
+    $cleanupRoot116=Join-Path $env:RUNNER_TEMP ('stcvrc-native-cleanup-' + [Guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($cleanupRoot116)
+    $script:serviceData=$cleanupRoot116
+    $script:fixtureSshKeyHash=$null;$script:fixtureSshKeyAlias=$null
+    $script:subscriptionDnsStatePath=Join-Path $cleanupRoot116 'subscription-dns-state.txt'
+    [IO.File]::WriteAllText($script:subscriptionDnsStatePath,'synthetic')
+    foreach ($badRole116 in @('fixture-server','gui-2.5.8')) {
+        $serverBad116=($badRole116 -ceq 'fixture-server')
+        $script:serverNativeJob=New-CvrNativeCleanupFixtureJob116 -Role 'fixture-server' -Unconfirmed $serverBad116
+        $script:guiNativeJob=New-CvrNativeCleanupFixtureJob116 -Role 'gui-2.5.8' -Unconfirmed (-not $serverBad116)
+        $script:nativeProcessTreeClosureUnconfirmed=$false;$script:nativeProcessTreeClosureFailure=$null
+        $cleanupCounters116.serviceStop=0;$cleanupCounters116.removeItem=0;$cleanupCounters116.routeRead=0;$cleanupCounters116.routeRemove=0;$cleanupCounters116.failure=0
+        Invoke-CvrNativeTargetCleanup
+        $casePass116=($script:nativeProcessTreeClosureUnconfirmed -and
+            $script:nativeProcessTreeClosureFailure -is [Stcvrc.CvrNativeProcessException] -and
+            -not [bool]$script:nativeProcessTreeClosureFailure.TreeStopped -and
+            $cleanupCounters116.serviceStop -eq 0 -and $cleanupCounters116.removeItem -eq 0 -and
+            $cleanupCounters116.routeRead -eq 0 -and $cleanupCounters116.routeRemove -eq 0 -and
+            (Test-Path -LiteralPath $script:subscriptionDnsStatePath -PathType Leaf) -and
+            $script:serverNativeJob.Closed -and $script:guiNativeJob.Closed)
+        Write-Host ("STCVRC_CASE issue=116 case=$badRole116-unconfirmed noDependentWrites=$($cleanupCounters116.serviceStop -eq 0 -and $cleanupCounters116.removeItem -eq 0 -and $cleanupCounters116.routeRemove -eq 0) typedLatch=$([bool]($script:nativeProcessTreeClosureFailure -is [Stcvrc.CvrNativeProcessException])) result=$(if($casePass116){'PASS'}else{'RED'})")
+        if (-not $casePass116) { $cleanupCaseFailures116.Add($badRole116) }
+        $script:serverNativeJob.DeadlineWatch.Stop();$script:guiNativeJob.DeadlineWatch.Stop()
+    }
+
+    $script:serverNativeJob=New-CvrNativeCleanupFixtureJob116 -Role 'fixture-server' -Unconfirmed $false
+    $script:guiNativeJob=New-CvrNativeCleanupFixtureJob116 -Role 'gui-2.5.8' -Unconfirmed $false
+    $script:nativeProcessTreeClosureUnconfirmed=$false;$script:nativeProcessTreeClosureFailure=$null
+    $cleanupCounters116.serviceStop=0;$cleanupCounters116.removeItem=0;$cleanupCounters116.routeRead=0;$cleanupCounters116.routeRemove=0;$cleanupCounters116.failure=0
+    Invoke-CvrNativeTargetCleanup
+    $positivePass116=(-not $script:nativeProcessTreeClosureUnconfirmed -and
+        $cleanupCounters116.serviceStop -eq 1 -and $cleanupCounters116.removeItem -eq 1 -and
+        $cleanupCounters116.routeRead -eq 1 -and $cleanupCounters116.routeRemove -eq 1 -and
+        -not (Test-Path -LiteralPath $script:subscriptionDnsStatePath -PathType Leaf))
+    Write-Host ("STCVRC_CASE issue=116 case=both-trees-confirmed gatesOpen=$positivePass116 serviceStop=$($cleanupCounters116.serviceStop) fileRemove=$($cleanupCounters116.removeItem) routeRemove=$($cleanupCounters116.routeRemove) result=$(if($positivePass116){'PASS'}else{'RED'})")
+    if (-not $positivePass116) { $cleanupCaseFailures116.Add('positive') }
+    $script:serverNativeJob.DeadlineWatch.Stop();$script:guiNativeJob.DeadlineWatch.Stop()
+} catch {
+    $cleanupCaseFailures116.Add('fixture-exception')
+    Write-Host "STCVRC_CASE issue=116 case=cleanup-gate exceptionType=$($_.Exception.GetType().Name) result=RED"
+} finally {
+    if ($cleanupRoot116 -and [IO.Directory]::Exists($cleanupRoot116)) {
+        Microsoft.PowerShell.Management\Remove-Item -LiteralPath $cleanupRoot116 -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $script:nativeProcessTreeClosureUnconfirmed=$oldState116.closureUnconfirmed
+    $script:nativeProcessTreeClosureFailure=$oldState116.closureFailure
+    $script:subscriptionDnsStatePath=$oldState116.subscriptionPath
+    $script:fixtureSshKeyHash=$oldState116.fixtureKeyHash
+    $script:fixtureSshKeyAlias=$oldState116.fixtureKeyAlias
+    $script:serviceData=$oldState116.serviceData
+    foreach ($functionName116 in $originalFunctions116.Keys) {
+        if ($originalFunctions116[$functionName116]) {
+            Set-Item -Path ("Function:\"+$functionName116) -Value $originalFunctions116[$functionName116].ScriptBlock
+        } else {
+            Microsoft.PowerShell.Management\Remove-Item -Path ("Function:\"+$functionName116) -ErrorAction SilentlyContinue
+        }
+    }
+}
+if ($cleanupCaseFailures116.Count) { throw 'Expected behavior RED: native cleanup must close both owned trees before runtime/file/route writes.' }
+
+# Issue 116: preserve an unconfirmed child tree across the native-phase transaction boundary.
+$transactionBoundary116Pass = $false
+$transactionBoundary116Result = $null
+$transactionBoundary116Root = $null
+$transactionBoundary116Counters = [PSCustomObject]@{stop=0;installer=0;coreRestore=0;legacyRestore=0;serviceInstall=0;verify=0}
+$transactionFunctions116 = @{}
+$transactionNames116 = @('Assert-CvrIdleBaseline','Stop-CvrRunnerRuntime','Invoke-CvrInstaller','Restore-CvrCorePairPreimage','Restore-CvrLegacyState','Install-CvrIdleService')
+$transactionNames116 += @('Invoke-CvrIdleTransaction','Invoke-NativePhase','Restore-CvrIdleTransaction')
+$transactionInstallerPath116 = Join-Path $PSScriptRoot 'windows_install_update.ps1'
+$transactionHelperPath116 = Join-Path $PSScriptRoot 'windows_idle_transaction.ps1'
+$transactionInstallerText116 = [IO.File]::ReadAllText($transactionInstallerPath116,[Text.UTF8Encoding]::new($false,$true))
+$transactionHelperText116 = [IO.File]::ReadAllText($transactionHelperPath116,[Text.UTF8Encoding]::new($false,$true))
+$transactionInstallerAstTokens116=$null;$transactionInstallerAstErrors116=$null
+$transactionInstallerAst116=[System.Management.Automation.Language.Parser]::ParseInput($transactionInstallerText116,[ref]$transactionInstallerAstTokens116,[ref]$transactionInstallerAstErrors116)
+$transactionHelperAstTokens116=$null;$transactionHelperAstErrors116=$null
+$transactionHelperAst116=[System.Management.Automation.Language.Parser]::ParseInput($transactionHelperText116,[ref]$transactionHelperAstTokens116,[ref]$transactionHelperAstErrors116)
+if ($transactionInstallerAstErrors116.Count -gt 0 -or $transactionHelperAstErrors116.Count -gt 0) { throw 'Native transaction sources did not parse for closure-latch fixture.' }
+foreach ($functionName116 in @('Invoke-NativePhase','Restore-CvrIdleTransaction')) {
+    $functionAst116=$transactionInstallerAst116.Find({param($node)$node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $functionName116},$true)
+    if (-not $functionAst116) { throw "Native transaction function is missing: $functionName116" }
+    Invoke-Expression $functionAst116.Extent.Text
+}
+$transactionWrapperAst116=$transactionHelperAst116.Find({param($node)$node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Invoke-CvrIdleTransaction'},$true)
+if (-not $transactionWrapperAst116) { throw 'Shared idle transaction function is missing for closure-latch fixture.' }
+Invoke-Expression $transactionWrapperAst116.Extent.Text
+foreach ($functionName116 in $transactionNames116) {
+    if ($functionName116 -in @('Invoke-CvrIdleTransaction','Invoke-NativePhase','Restore-CvrIdleTransaction')) { continue }
+    $transactionFunctions116[$functionName116]=Get-Command -Name $functionName116 -CommandType Function -ErrorAction SilentlyContinue
+}
+function Assert-CvrIdleBaseline { param([bool]$CoreShouldBeRunning) return $true }
+function Stop-CvrRunnerRuntime { $transactionBoundary116Counters.stop++ }
+function Invoke-CvrInstaller { param([string]$Version,[string[]]$Arguments) $transactionBoundary116Counters.installer++; throw 'unexpected-installer-write' }
+function Restore-CvrCorePairPreimage { param($Preimage,[string]$HelperVersion) $transactionBoundary116Counters.coreRestore++; throw 'unexpected-core-write' }
+function Restore-CvrLegacyState { param($State) $transactionBoundary116Counters.legacyRestore++; throw 'unexpected-legacy-write' }
+function Install-CvrIdleService { param($Version,$InstallDirectory,$ProgramFilesEntry,$CoreEntry,$CoreShouldBeRunning) $transactionBoundary116Counters.serviceInstall++; throw 'unexpected-service-write' }
+try {
+    if ([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) { throw 'transaction-fixture-temp-unavailable' }
+    $transactionBoundary116Root=Join-Path $env:RUNNER_TEMP ('stcvrc-transaction-closure-' + [Guid]::NewGuid().ToString('N'))
+    $transactionInstall116=Join-Path $transactionBoundary116Root 'install'
+    $transactionServiceCoreDir116=Join-Path $transactionBoundary116Root 'service\cores'
+    [void][IO.Directory]::CreateDirectory($transactionInstall116)
+    [void][IO.Directory]::CreateDirectory($transactionServiceCoreDir116)
+    $syntheticCore116=[Text.Encoding]::ASCII.GetBytes('synthetic-closure-boundary')
+    $programCore116=Join-Path $transactionInstall116 'verge-mihomo.exe'
+    $serviceCore116=Join-Path $transactionServiceCoreDir116 'verge-mihomo.exe'
+    [IO.File]::WriteAllBytes($programCore116,$syntheticCore116)
+    [IO.File]::WriteAllBytes($serviceCore116,$syntheticCore116)
+    $syntheticCoreSha116=(Get-FileHash -LiteralPath $programCore116 -Algorithm SHA256).Hash.ToLowerInvariant()
+    $script:serviceData=Join-Path $transactionBoundary116Root 'service'
+    $script:nativeScript={
+        param([string]$Phase,[string]$ExpectedProgramFilesCoreSha256,[string]$ExpectedServiceCoreSha256,[string]$RecoveryServiceCorePreimagePath)
+        throw (New-CvrNativeProcessException -Role 'fixture-server' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false)
+    }
+    $script:nativeIntervals=[Collections.Generic.List[object]]::new()
+    $script:phaseBoundaries=[Collections.Generic.List[object]]::new()
+    $script:nativeFailures=[Collections.Generic.List[string]]::new()
+    $script:nativeProcessTreeClosureUnconfirmed=$false
+    $script:nativeProcessTreeClosureFailure=$null
+    $captureScript116={
+        return [PSCustomObject]@{
+            coreShouldBeRunning=[bool]$false
+            idleObservation=@{CoreShouldBeRunning=[bool]$false}
+            installDirectory=$transactionInstall116
+            guiSha256='0'*64
+            corePair=[PSCustomObject]@{}
+            legacyState=[PSCustomObject]@{}
+        }
+    }.GetNewClosure()
+    $actionScript116={
+        param($capture)
+        Invoke-NativePhase -Phase 'seed' -InstallDirectory $transactionInstall116 -ExpectedProgramFilesCoreSha $syntheticCoreSha116 -ExpectedServiceCoreSha $syntheticCoreSha116
+    }.GetNewClosure()
+    $restoreScript116={ param($capture) Restore-CvrIdleTransaction -Capture $capture }.GetNewClosure()
+    $verifyScript116={ param($capture,$restored) $transactionBoundary116Counters.verify++; return $true }.GetNewClosure()
+    $transactionBoundary116Result=Invoke-CvrIdleTransaction -CaptureScript $captureScript116 -ActionScript $actionScript116 -RestoreScript $restoreScript116 -VerifyScript $verifyScript116
+    $closureFailure116=$script:nativeProcessTreeClosureFailure
+    $transactionBoundary116Pass=(
+        $script:nativeProcessTreeClosureUnconfirmed -and
+        $closureFailure116 -is [Stcvrc.CvrNativeProcessException] -and
+        -not [bool]$closureFailure116.TreeStopped -and
+        [string]$closureFailure116.Reason -ceq 'tree-stop-unconfirmed' -and
+        -not [string]::IsNullOrWhiteSpace([string]$transactionBoundary116Result.ActionFailure) -and
+        -not [string]::IsNullOrWhiteSpace([string]$transactionBoundary116Result.RestoreFailure) -and
+        $transactionBoundary116Counters.stop -eq 0 -and $transactionBoundary116Counters.installer -eq 0 -and
+        $transactionBoundary116Counters.coreRestore -eq 0 -and $transactionBoundary116Counters.legacyRestore -eq 0 -and
+        $transactionBoundary116Counters.serviceInstall -eq 0 -and $transactionBoundary116Counters.verify -eq 0
+    )
+} catch {
+    Write-Host "STCVRC_CASE issue=116 case=transaction-boundary exceptionType=$($_.Exception.GetType().Name) result=RED"
+    $transactionBoundary116Pass=$false
+} finally {
+    if ($transactionBoundary116Root -and [IO.Directory]::Exists($transactionBoundary116Root)) {
+        Microsoft.PowerShell.Management\Remove-Item -LiteralPath $transactionBoundary116Root -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    foreach ($functionName116 in $transactionNames116) {
+        if ($functionName116 -in @('Invoke-CvrIdleTransaction','Invoke-NativePhase','Restore-CvrIdleTransaction')) { continue }
+        if ($transactionFunctions116[$functionName116]) {
+            Set-Item -Path ("Function:\"+$functionName116) -Value $transactionFunctions116[$functionName116].ScriptBlock
+        } else {
+            Microsoft.PowerShell.Management\Remove-Item -Path ("Function:\"+$functionName116) -ErrorAction SilentlyContinue
+        }
+    }
+}
+Write-Host ("STCVRC_CASE issue=116 case=transaction-boundary typedLatch=$($script:nativeProcessTreeClosureUnconfirmed) noRollbackWrites=$($transactionBoundary116Counters.stop -eq 0 -and $transactionBoundary116Counters.installer -eq 0 -and $transactionBoundary116Counters.coreRestore -eq 0 -and $transactionBoundary116Counters.legacyRestore -eq 0 -and $transactionBoundary116Counters.serviceInstall -eq 0) actionFailure=$([bool]$transactionBoundary116Result.ActionFailure) restoreFailure=$([bool]$transactionBoundary116Result.RestoreFailure) result=$(if($transactionBoundary116Pass){'PASS'}else{'RED'})")
+if (-not $transactionBoundary116Pass) { throw 'Expected behavior RED: unconfirmed native child closure must latch across the idle transaction and suppress restore writes.' }
+
 Write-Host 'Native CDP deadlines, process cleanup state, and sanitized phase diagnostics passed.'
