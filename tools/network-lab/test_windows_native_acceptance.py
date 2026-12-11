@@ -608,7 +608,7 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         )[0]
         self.assertLess(
             polling.index("Get-CvrNativeJobProcessSnapshot"),
-            polling.index("$gui.HasExited"),
+            polling.index("$guiNative.Job.RootHasExited -and $nativeSnapshot.RootExited"),
         )
         self.assertIn("120000 - [int]$installerWatch.ElapsedMilliseconds", polling)
         self.assertIn("[Math]::Min(50,$remainingMilliseconds)", polling)
@@ -990,6 +990,9 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         self.assertIsNotNone(server_code_match)
         self.assertNotIn("$gui.ExitTime", source)
         server_code = server_code_match.group(1)
+        server_conhost = source.split("function Test-CvrNativeServerConhostRow", 1)[1].split(
+            "\nfunction Assert-CvrNativeServerJobIdentity", 1
+        )[0]
         server_identity = source.split("function Assert-CvrNativeServerJobIdentity", 1)[1].split(
             "foreach ($path in @($script:serverStdoutPath", 1
         )[0]
@@ -1017,8 +1020,6 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
                 self.assertIn(assertion, server_code)
         for assertion in (
             "$Receipt.serverPid -ne $rootPid",
-            "function Test-CvrNativeServerConhostRow",
-            "ParentProcessId -ne [uint32]$RootProcessId",
             "Test-CvrNativeServerConhostRow -Process $diagChild",
             "Get-CimInstance -ClassName Win32_Process -Filter \"ProcessId=$rootPid\"",
             "$rows[0].CreationDate -isnot [DateTime]",
@@ -1027,6 +1028,17 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         ):
             with self.subTest(assertion=assertion):
                 self.assertIn(assertion, server_identity)
+        for assertion in (
+            "ParentProcessId -ne [uint32]$RootProcessId",
+            "GetFullPath($ExpectedConhostPath)",
+            "OrdinalIgnoreCase.Equals($actual,$expected)",
+            "ReparsePoint",
+            "$Process.CreationDate -isnot [DateTime]",
+            "ConvertTo-CvrNativeProcessCreationFileTimeUtc -CreationDate $Process.CreationDate",
+            "([long]$created -ge ([long]$RootStartedFileTimeUtc-10))",
+        ):
+            with self.subTest(assertion=assertion):
+                self.assertIn(assertion, server_conhost)
         for assertion in (
             "ConvertTo-CvrNativeProcessCreationFileTimeUtc",
             "if ($CreationDate -is [DateTime])",
