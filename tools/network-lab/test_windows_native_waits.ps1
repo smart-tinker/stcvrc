@@ -899,10 +899,13 @@ foreach($name117 in $installNames117){
     $installFns117[$name117]=$node117.Extent.Text
 }
 $priorFunctions117=@{}
-foreach($name117 in $installNames117){$priorFunctions117[$name117]=Get-Command -Name $name117 -CommandType Function -ErrorAction SilentlyContinue}
-$priorCimFunction117=Get-Command -Name Get-CimInstance -CommandType Function -ErrorAction SilentlyContinue
-$priorNativeInvoke117=Get-Command -Name Invoke-CvrNativeJobProcess -CommandType Function -ErrorAction SilentlyContinue
-if($priorCimFunction117){throw 'Issue 117 runner-stop fixture found an unexpected Get-CimInstance function shadow.'}
+$priorFunctionNames117=@($installNames117)+@('Get-CimInstance','Invoke-CvrNativeJobProcess')
+foreach($name117 in $priorFunctionNames117){
+    $priorCommand117=Get-Command -Name $name117 -CommandType Function -ErrorAction SilentlyContinue
+    $priorFunctions117[$name117]=[PSCustomObject]@{Present=($null -ne $priorCommand117);ScriptBlock=$null}
+    if($priorCommand117){$priorFunctions117[$name117].ScriptBlock=$priorCommand117.ScriptBlock}
+}
+if($priorFunctions117['Get-CimInstance'].Present){throw 'Issue 117 runner-stop fixture found an unexpected Get-CimInstance function shadow.'}
 $vars117=@{
     serviceData=$script:serviceData;coreSha=$script:coreSha;allowedInstallDirs=$script:allowedInstallDirs
     stockProgramFilesCore=$script:stockProgramFilesCore;idleCorePair=$script:idleCorePair
@@ -1006,11 +1009,20 @@ try{
     $runnerStopDiagnosticsPass117=($runnerStopDiagnosticsFailures117.Count -eq 0 -and $script:runnerStopNativeCalls117 -eq 0)
 }finally{
     Microsoft.PowerShell.Management\Remove-Item -Path Function:\Get-CimInstance,Function:\Invoke-CvrNativeJobProcess,Function:\Invoke-CvrRunnerStopDiagnostic117,Function:\Get-CvrRunnerStopSnapshot,Function:\New-CvrRunnerStopUnconfirmed,Function:\Stop-CvrRunnerRuntime -ErrorAction SilentlyContinue
-    foreach($name117 in $installNames117){
-        if($priorFunctions117[$name117]){Set-Item -Path ("Function:\"+$name117) -Value $priorFunctions117[$name117].ScriptBlock}
+    $restoreMissing117=0;$restoreStale117=0;$restoreUnexpected117=0
+    foreach($name117 in $priorFunctionNames117){
+        $prior117=$priorFunctions117[$name117]
+        try{
+            if($prior117.Present){Set-Item -Path ("Function:\"+$name117) -Value $prior117.ScriptBlock}
+            else{Microsoft.PowerShell.Management\Remove-Item -Path ("Function:\"+$name117) -ErrorAction SilentlyContinue}
+        }catch{$restoreStale117++}
+        $restored117=Get-Command -Name $name117 -CommandType Function -ErrorAction SilentlyContinue
+        if($prior117.Present){if(-not $restored117){$restoreMissing117++}elseif(-not [object]::ReferenceEquals($restored117.ScriptBlock,$prior117.ScriptBlock)){$restoreStale117++}}
+        elseif($restored117){$restoreUnexpected117++}
     }
-    if($priorCimFunction117){Set-Item Function:\Get-CimInstance -Value $priorCimFunction117.ScriptBlock}
-    if($priorNativeInvoke117){Set-Item Function:\Invoke-CvrNativeJobProcess -Value $priorNativeInvoke117.ScriptBlock}
+    $functionsRestored117=($restoreMissing117 -eq 0 -and $restoreStale117 -eq 0 -and $restoreUnexpected117 -eq 0)
+    Write-Host ("STCVRC_CASE issue=117 case=function-scope-restore missing=$restoreMissing117 stale=$restoreStale117 unexpected=$restoreUnexpected117 result=$(if($functionsRestored117){'PASS'}else{'RED'})")
+    if(-not $functionsRestored117){$runnerStopDiagnosticsPass117=$false}
     foreach($name117 in $envNames117){[Environment]::SetEnvironmentVariable($name117,$env117[$name117],'Process')}
     foreach($name117 in @('serviceData','coreSha','allowedInstallDirs','stockProgramFilesCore','idleCorePair')){if($vars117.ContainsKey($name117)){Set-Variable -Scope Script -Name $name117 -Value $vars117[$name117] -Force}}
     if([IO.Directory]::Exists($root117)){Microsoft.PowerShell.Management\Remove-Item -LiteralPath $root117 -Recurse -Force -ErrorAction Stop}
@@ -1295,7 +1307,11 @@ $legacyAst123=[System.Management.Automation.Language.Parser]::ParseInput($legacy
 if($legacyErrors123.Count){throw 'Issue 123 legacy source did not parse.'}
 $functionNames123=@('Invoke-CvrStateTransaction','Test-CvrLegacyTransactionStopUnconfirmed','Get-CvrLegacyState','Get-CvrCorePairPreimage','Stop-CvrRunnerRuntime','Restore-CvrLegacyState','Restore-CvrCorePairPreimage','Stop-CvrNativeJobProcess','Stop-CvrNativeProcessTree','Close-CvrNativeJobProcess')
 $priorFunctions123=@{}
-foreach($name123 in $functionNames123){$priorFunctions123[$name123]=Get-Command $name123 -CommandType Function -ErrorAction SilentlyContinue}
+foreach($name123 in $functionNames123){
+    $priorCommand123=Get-Command -Name $name123 -CommandType Function -ErrorAction SilentlyContinue
+    $priorFunctions123[$name123]=[PSCustomObject]@{Present=($null -ne $priorCommand123);ScriptBlock=$null}
+    if($priorCommand123){$priorFunctions123[$name123].ScriptBlock=$priorCommand123.ScriptBlock}
+}
 $priorVars123=@{}
 foreach($name123 in @('legacyStateFixture','nativeProcessTreeClosureUnconfirmed','nativeProcessTreeClosureFailure','phaseBoundaries','overlay123','installerNative123','guiNative123','overlayAction123','bodyTyped123','laterTyped123')){$priorVars123[$name123]=Get-Variable $name123 -Scope Script -ErrorAction SilentlyContinue}
 try{
@@ -1348,7 +1364,20 @@ try{
         if(-not $casePass123){$all123=$false}
     }
 }catch{$all123=$false;Write-Host "STCVRC_CASE issue=123 scenario=fixture exceptionType=$($_.Exception.GetType().Name) result=RED"}finally{
-    foreach($name123 in $functionNames123){if($priorFunctions123[$name123]){Set-Item -Path ("Function:"+[char]92+$name123) -Value $priorFunctions123[$name123].ScriptBlock}else{Microsoft.PowerShell.Management\Remove-Item -Path ("Function:"+[char]92+$name123) -ErrorAction SilentlyContinue}}
+    $restoreMissing123=0;$restoreStale123=0;$restoreUnexpected123=0
+    foreach($name123 in $functionNames123){
+        $prior123=$priorFunctions123[$name123]
+        try{
+            if($prior123.Present){Set-Item -Path ("Function:"+[char]92+$name123) -Value $prior123.ScriptBlock}
+            else{Microsoft.PowerShell.Management\Remove-Item -Path ("Function:"+[char]92+$name123) -ErrorAction SilentlyContinue}
+        }catch{$restoreStale123++}
+        $restored123=Get-Command -Name $name123 -CommandType Function -ErrorAction SilentlyContinue
+        if($prior123.Present){if(-not $restored123){$restoreMissing123++}elseif(-not [object]::ReferenceEquals($restored123.ScriptBlock,$prior123.ScriptBlock)){$restoreStale123++}}
+        elseif($restored123){$restoreUnexpected123++}
+    }
+    $functionsRestored123=($restoreMissing123 -eq 0 -and $restoreStale123 -eq 0 -and $restoreUnexpected123 -eq 0)
+    Write-Host ("STCVRC_CASE issue=123 scenario=function-scope-restore missing=$restoreMissing123 stale=$restoreStale123 unexpected=$restoreUnexpected123 result=$(if($functionsRestored123){'PASS'}else{'RED'})")
+    if(-not $functionsRestored123){$all123=$false}
     foreach($name123 in $priorVars123.Keys){if($priorVars123[$name123]){Set-Variable -Scope Script -Name $name123 -Value $priorVars123[$name123].Value -Force}else{Remove-Variable -Scope Script -Name $name123 -ErrorAction SilentlyContinue}}
 }
 if(-not $all123){throw 'Expected behavior RED: overlay finalizer must preserve the first typed closure failure and suppress rollback writes.'}
@@ -1371,19 +1400,21 @@ $emptyNative125 = $null
 $emptyResult125 = $null
 $emptySnapshot125 = $null
 $emptyError125 = $null
+$emptyExceptionType125 = 'none'
+$emptyCleanupExceptionType125 = 'none'
 $emptyCleanup125 = $true
 try {
     $emptyNative125 = Start-CvrNativeJobProcess -Role 'fixture-helper' -FilePath $whoamiPath125 -ExpectedSha256 $whoamiSha125 -ArgumentList ([string[]]@()) -WorkingDirectory $fixtureSystem32_125 -DeadlineWatch $emptyWatch125 -DeadlineMilliseconds 600000 -CleanupTimeoutMilliseconds 3000
     $emptyResult125 = Complete-CvrNativeJobProcess -NativeProcess $emptyNative125 -OperationTimeoutMilliseconds 15000
     $emptySnapshot125 = Get-CvrNativeJobProcessSnapshot -NativeProcess $emptyNative125
-} catch { $emptyError125 = $_.Exception }
+} catch { $emptyError125 = $_.Exception; $emptyExceptionType125 = $_.Exception.GetType().Name }
 finally {
     if ($emptyNative125) {
         if (-not $emptyNative125.Completed) {
-            try { $cleanup125 = Stop-CvrNativeJobProcess -NativeProcess $emptyNative125; if (-not $cleanup125.TreeStopped) { $emptyCleanup125 = $false } }
-            catch { $emptyCleanup125 = $false }
+            try { $cleanup125 = Stop-CvrNativeJobProcess -NativeProcess $emptyNative125; if (-not $cleanup125.TreeStopped) { $emptyCleanup125 = $false; $emptyCleanupExceptionType125 = 'tree-unconfirmed' } }
+            catch { $emptyCleanup125 = $false; $emptyCleanupExceptionType125 = $_.Exception.GetType().Name }
         }
-        try { Close-CvrNativeJobProcess -NativeProcess $emptyNative125 } catch { $emptyCleanup125 = $false }
+        try { Close-CvrNativeJobProcess -NativeProcess $emptyNative125 } catch { $emptyCleanup125 = $false; $emptyCleanupExceptionType125 = $_.Exception.GetType().Name }
     }
     $emptyWatch125.Stop()
 }
@@ -1395,7 +1426,7 @@ $emptyCompleted125 = (
     [bool]$emptySnapshot125.TreeStopped -and [bool]$emptySnapshot125.RootExited -and [uint64]$emptySnapshot125.ActiveProcesses -eq 0 -and
     $argumentStillMandatory125 -and $emptyCollectionAllowed125 -and $emptyCleanup125
 )
-Write-Host "STCVRC_CASE issue=125 case=empty-argument-vector mandatory=$argumentStillMandatory125 allowEmpty=$emptyCollectionAllowed125 treeStopped=$([bool]($emptyResult125 -and $emptyResult125.TreeStopped)) rootExited=$([bool]($emptyResult125 -and $emptyResult125.RootExited)) activeZero=$([bool]($emptySnapshot125 -and [uint64]$emptySnapshot125.ActiveProcesses -eq 0)) cleanup=$emptyCleanup125 result=$(if($emptyCompleted125){'PASS'}else{'RED'})"
+Write-Host "STCVRC_CASE issue=125 case=empty-argument-vector mandatory=$argumentStillMandatory125 allowEmpty=$emptyCollectionAllowed125 treeStopped=$([bool]($emptyResult125 -and $emptyResult125.TreeStopped)) rootExited=$([bool]($emptyResult125 -and $emptyResult125.RootExited)) activeZero=$([bool]($emptySnapshot125 -and [uint64]$emptySnapshot125.ActiveProcesses -eq 0)) cleanup=$emptyCleanup125 exceptionType=$emptyExceptionType125 cleanupExceptionType=$emptyCleanupExceptionType125 result=$(if($emptyCompleted125){'PASS'}else{'RED'})"
 if (-not $emptyCompleted125) { $issue125126Failures.Add('empty-argument-vector') }
 
 # Missing/incorrect executable identity still rejects before the launch marker.
@@ -1413,7 +1444,7 @@ $wrongHashRejected125 = (
     [bool]$wrongHashError125.TreeStopped -and -not [bool]$wrongHashError125.TimedOut -and
     $wrongHashStartMarkers125 -eq 0
 )
-Write-Host "STCVRC_CASE issue=125 case=wrong-hash rejected=$wrongHashRejected125 launchMarkerCount=$wrongHashStartMarkers125 result=$(if($wrongHashRejected125){'PASS'}else{'RED'})"
+Write-Host "STCVRC_CASE issue=125 case=wrong-hash rejected=$wrongHashRejected125 exceptionType=$(if($wrongHashError125){$wrongHashError125.GetType().Name}else{'none'}) launchMarkerCount=$wrongHashStartMarkers125 result=$(if($wrongHashRejected125){'PASS'}else{'RED'})"
 if (-not $wrongHashRejected125) { $issue125126Failures.Add('wrong-hash') }
 
 # A 600 s phase remains valid while the real Complete call enforces its 1.2 s operation cap.
@@ -1431,13 +1462,15 @@ $phaseTimeout126 = (
     [bool]$phaseError126.TreeStopped -and [bool]$phaseError126.TimedOut -and
     $script:nativeWaitTimedOut -and $phaseElapsed126 -ge 700 -and $phaseElapsed126 -le 12000
 )
-Write-Host "STCVRC_CASE issue=126 case=long-phase operationTimeout=true phaseDeadlineMs=600000 timedOut=$([bool]($phaseError126 -and $phaseError126.TimedOut)) treeStopped=$([bool]($phaseError126 -and $phaseError126.TreeStopped)) elapsedMs=$phaseElapsed126 result=$(if($phaseTimeout126){'PASS'}else{'RED'})"
+Write-Host "STCVRC_CASE issue=126 case=long-phase operationTimeout=true phaseDeadlineMs=600000 timedOut=$([bool]($phaseError126 -and $phaseError126.TimedOut)) treeStopped=$([bool]($phaseError126 -and $phaseError126.TreeStopped)) exceptionType=$(if($phaseError126){$phaseError126.GetType().Name}else{'none'}) elapsedMs=$phaseElapsed126 result=$(if($phaseTimeout126){'PASS'}else{'RED'})"
 if (-not $phaseTimeout126) { $issue125126Failures.Add('long-phase-cap') }
 
 # Tighten only the fixture's absolute deadline after a contained child is running; Complete must use the same Stopwatch and remaining budget.
 $nearWatch126 = [Diagnostics.Stopwatch]::StartNew()
 $nearNative126 = $null
 $nearError126 = $null
+$nearExceptionType126 = 'none'
+$nearCleanupExceptionType126 = 'none'
 $nearCleanup126 = $true
 $nearRemaining126 = -1
 $nearSameWatch126 = $false
@@ -1449,15 +1482,15 @@ try {
     $nearSameWatch126 = [object]::ReferenceEquals($nearNative126.DeadlineWatch,$nearWatch126)
     $nearRemaining126 = Get-CvrNativeRemainingMilliseconds -DeadlineWatch $nearWatch126 -DeadlineMilliseconds $nearNative126.DeadlineMilliseconds -PolicyMilliseconds 120000
     try { $null = Complete-CvrNativeJobProcess -NativeProcess $nearNative126 -OperationTimeoutMilliseconds 120000 }
-    catch { $nearError126 = $_.Exception }
-} catch { if (-not $nearError126) { $nearError126 = $_.Exception } }
+    catch { $nearError126 = $_.Exception; $nearExceptionType126 = $_.Exception.GetType().Name }
+} catch { if (-not $nearError126) { $nearError126 = $_.Exception; $nearExceptionType126 = $_.Exception.GetType().Name } }
 finally {
     if ($nearNative126) {
         if (-not $nearNative126.Completed) {
-            try { $nearCleanupResult126 = Stop-CvrNativeJobProcess -NativeProcess $nearNative126; if (-not $nearCleanupResult126.TreeStopped) { $nearCleanup126 = $false } }
-            catch { $nearCleanup126 = $false }
+            try { $nearCleanupResult126 = Stop-CvrNativeJobProcess -NativeProcess $nearNative126; if (-not $nearCleanupResult126.TreeStopped) { $nearCleanup126 = $false; $nearCleanupExceptionType126 = 'tree-unconfirmed' } }
+            catch { $nearCleanup126 = $false; $nearCleanupExceptionType126 = $_.Exception.GetType().Name }
         }
-        try { Close-CvrNativeJobProcess -NativeProcess $nearNative126 } catch { $nearCleanup126 = $false }
+        try { Close-CvrNativeJobProcess -NativeProcess $nearNative126 } catch { $nearCleanup126 = $false; $nearCleanupExceptionType126 = $_.Exception.GetType().Name }
     }
     $nearElapsed126 = [long]$nearWatch126.ElapsedMilliseconds
     $nearWatch126.Stop()
@@ -1470,7 +1503,7 @@ $nearTimeout126 = (
     $nearRemaining126 -ge 1000 -and $nearRemaining126 -le 1400 -and
     $nearElapsed126 -le 12000 -and $nearCleanup126
 )
-Write-Host "STCVRC_CASE issue=126 case=near-expiry sameStopwatch=$nearSameWatch126 remainingMs=$nearRemaining126 timedOut=$([bool]($nearError126 -and $nearError126.TimedOut)) treeStopped=$([bool]($nearError126 -and $nearError126.TreeStopped)) elapsedMs=$nearElapsed126 cleanup=$nearCleanup126 result=$(if($nearTimeout126){'PASS'}else{'RED'})"
+Write-Host "STCVRC_CASE issue=126 case=near-expiry sameStopwatch=$nearSameWatch126 remainingMs=$nearRemaining126 timedOut=$([bool]($nearError126 -and $nearError126.TimedOut)) treeStopped=$([bool]($nearError126 -and $nearError126.TreeStopped)) exceptionType=$nearExceptionType126 cleanupExceptionType=$nearCleanupExceptionType126 elapsedMs=$nearElapsed126 cleanup=$nearCleanup126 result=$(if($nearTimeout126){'PASS'}else{'RED'})"
 if (-not $nearTimeout126) { $issue125126Failures.Add('near-expiry') }
 
 # An expired absolute deadline refuses before identity work or process launch.
@@ -1489,7 +1522,7 @@ $expiredBeforeLaunch126 = (
     [bool]$expiredError126.TreeStopped -and [bool]$expiredError126.TimedOut -and
     $expiredMarkers126 -eq 0
 )
-Write-Host "STCVRC_CASE issue=126 case=expired-before-launch refused=$expiredBeforeLaunch126 launchMarkerCount=$expiredMarkers126 result=$(if($expiredBeforeLaunch126){'PASS'}else{'RED'})"
+Write-Host "STCVRC_CASE issue=126 case=expired-before-launch refused=$expiredBeforeLaunch126 exceptionType=$(if($expiredError126){$expiredError126.GetType().Name}else{'none'}) launchMarkerCount=$expiredMarkers126 result=$(if($expiredBeforeLaunch126){'PASS'}else{'RED'})"
 if (-not $expiredBeforeLaunch126) { $issue125126Failures.Add('expired-before-launch') }
 
 if ($issue125126Failures.Count) { throw 'Expected behavior RED: native empty arguments or separated phase/operation deadlines remain incomplete.' }
