@@ -32,6 +32,7 @@ SOURCE_FILES = (
     "tools/network-lab/windows_idle_transaction.ps1",
     "tools/network-lab/windows_idle_preflight_package_writer.ps1",
     "tools/network-lab/windows_idle_preflight.ps1",
+    "tools/network-lab/windows_native_waits.ps1",
 )
 CORE_PATH = "payload/verge-mihomo.exe"
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
