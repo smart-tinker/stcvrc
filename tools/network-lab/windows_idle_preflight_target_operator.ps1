@@ -245,6 +245,11 @@ function Invoke-CvrIdleStoppedMutation {
     Invoke-CvrIdleCallback -Callback $MutationScript -FunctionContext $CallbackFunctions -Arguments $MutationArguments
 }
 
+function Assert-CvrIdleRecoveryFailurePropagates {
+    param([Parameter(Mandatory)][System.Exception]$Failure)
+    if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $Failure) { throw $Failure }
+}
+
 function Invoke-CvrIdleRecoveryInstallerAttempt {
     param(
         [Parameter(Mandatory)][scriptblock]$InstallerScript,
@@ -252,7 +257,7 @@ function Invoke-CvrIdleRecoveryInstallerAttempt {
     )
     try { return & $InstallerScript } catch {
         $installerError = $_.Exception.GetBaseException()
-        if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $installerError) { throw $installerError }
+        Assert-CvrIdleRecoveryFailurePropagates -Failure $installerError
         $RestoreErrors.Add('installer:' + $installerError.GetType().Name)
     }
 }
@@ -554,6 +559,7 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
                 } catch {
                     $preimageError = $_.Exception.GetBaseException()
                     Write-Host ('Idle preimage result=restore-preimage-core-pair status=failure error_type={0} hresult=0x{1}' -f $preimageError.GetType().Name,([int]$preimageError.HResult).ToString('X8'))
+                    Assert-CvrIdleRecoveryFailurePropagates -Failure $preimageError
                     $restoreErrors.Add('core-pair-preimage:' + $preimageError.GetType().Name)
                 }
                 Write-Host 'Idle preimage stage=restore-preimage-legacy-state'
@@ -659,7 +665,11 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
                     $null = Restore-CvrIdleFilePreimage -Entry $capture.rollbackState.serviceExe -Role 'service-exe' -ExpectedPath ([string]$capture.pinnedFiles.serviceExe258) -ExpectedLocalRoot $localRoot -ExpectedDirectory $expectedServiceExecutableDirectory -ExpectedSha256 ([string]$context.ExpectedPins.serviceExe258)
                 } catch { $restoreErrors.Add('service-exe-final:' + $_.Exception.GetBaseException().GetType().Name) }
                 $restoreProgressState.RestoreStep = 'restore-final-core-pair-preimage'
-                try { $null = Restore-CvrCorePairPreimage -Preimage $capture.corePair -HelperVersion '2.5.8' } catch { $restoreErrors.Add('core-pair-final:' + $_.Exception.GetBaseException().GetType().Name) }
+                try { $null = Restore-CvrCorePairPreimage -Preimage $capture.corePair -HelperVersion '2.5.8' } catch {
+                    $preimageError = $_.Exception.GetBaseException()
+                    Assert-CvrIdleRecoveryFailurePropagates -Failure $preimageError
+                    $restoreErrors.Add('core-pair-final:' + $preimageError.GetType().Name)
+                }
                 $restoreProgressState.RestoreStep = 'restore-final-legacy-preimage'
                 try { $null = Restore-CvrLegacyState -State $capture.legacyState } catch {
                     $legacyFinalError = $_.Exception.GetBaseException()
@@ -687,6 +697,7 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
                         $null = Install-CvrIdleService -Version '2.5.8' -InstallDirectory $installDirectory -ProgramFilesEntry $capture.corePair.programFiles -CoreEntry $capture.corePair.service -CoreShouldBeRunning $false
                     } catch {
                         $idleServiceError = $_.Exception.GetBaseException()
+                        Assert-CvrIdleRecoveryFailurePropagates -Failure $idleServiceError
                         $helperExit = [regex]::Match([string]$idleServiceError.Message, '^Pinned CVR 2\.5\.8 idle-service helper exited (-?[0-9]{1,10})\.$')
                         if ($helperExit.Success) {
                             $restoreErrors.Add(('idle-service-final:helper-exit={0}' -f $helperExit.Groups[1].Value))

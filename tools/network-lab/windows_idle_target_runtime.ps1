@@ -119,21 +119,19 @@ function Invoke-CvrInstallerAction {
     param([ValidateSet('2.5.8','2.5.10')][string]$Version,[string[]]$Arguments)
     Assert-CvrRuntimeMutationAllowed
     $started = [DateTime]::UtcNow
-    $process = $null
     try {
         $role = "installer-$Version"
-        $process = Start-CvrRuntimeJob -Role $role -InstallerArguments $Arguments
-        $null = Complete-CvrRuntimeJob -Process $process
+        $null = Invoke-CvrRuntimeJob -Role $role -InstallerArguments $Arguments
         Assert-CvrRuntimeMutationAllowed
         $directory = Get-InstalledCvrDirectory -ExpectedVersion $Version
         Assert-NoService
         Assert-NoCvrProcesses
         return $directory
     } finally {
-        try { Close-CvrRuntimeJob -Process $process }
-        finally { $script:phaseBoundaries.Add([PSCustomObject]@{ phase="installer-$Version"; startUtc=$started; endUtc=[DateTime]::UtcNow }) }
+        $script:phaseBoundaries.Add([PSCustomObject]@{ phase="installer-$Version"; startUtc=$started; endUtc=[DateTime]::UtcNow })
     }
 }
+
 function Get-CvrServiceInstallHelper {
     param([ValidateSet('2.5.8','2.5.10')][string]$Version)
     if ($script:idleTargetRuntime) {
@@ -301,56 +299,62 @@ function Invoke-CvrOverlayReinstallAction {
     $guiJob = $null
     $installerJob = $null
     $overlayInterval = $null
+    $actionFailure = $null
+    $cleanupFailures = [Collections.Generic.List[System.Exception]]::new()
     try {
-        if (-not (Test-Path -LiteralPath $guiPath -PathType Leaf)) { throw 'Pinned CVR 2.5.10 GUI is missing before overlay.' }
-        $expectedGuiSha = if ($script:idleTargetRuntime) { [string]$script:idleTargetRuntime.CandidateGuiSha256 } else { [string]$env:CVR_2510_GUI_SHA256 }
-        $expectedGuiSha = $expectedGuiSha.ToLowerInvariant()
-        $actualGuiSha = (Get-FileHash -LiteralPath $guiPath -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($expectedGuiSha.Length -ne 64 -or $expectedGuiSha -notmatch '^[0-9a-f]+$' -or $actualGuiSha -ne $expectedGuiSha) {
-            throw 'Pinned CVR 2.5.10 GUI SHA256 mismatch before overlay.'
-        }
-
-        $overlayInterval = [PSCustomObject]@{ phase='overlay'; startUtc=$started; endUtc=[DateTime]::MaxValue }
-        $script:overlayIntervals.Add($overlayInterval)
-        $guiJob = Start-CvrRuntimeJob -Role 'overlay-gui-2.5.10'
-        $guiBefore = Get-CvrNativeJobProcessSnapshot -NativeProcess $guiJob
-        if ($guiBefore.RootExited) { throw 'Pinned CVR GUI process exited before overlay started.' }
-
-        $installerJob = Start-CvrRuntimeJob -Role 'installer-2.5.10' -InstallerArguments @('/S','/P','/UPDATE','/NS')
-        $installerResult = Complete-CvrRuntimeJob -Process $installerJob
-        $guiAfter = Get-CvrNativeJobProcessSnapshot -NativeProcess $guiJob
-        if (-not $guiAfter.RootExited) { throw 'Expected the pinned CVR GUI process to exit during overlay.' }
-        $guiExitUtc = $guiAfter.RootExitUtc
-        if ($guiExitUtc -eq [DateTime]::MinValue -or
-            $guiExitUtc -lt $installerResult.StartedUtc -or
-            $guiExitUtc -ge $installerResult.RootExitUtc) {
-            throw 'Expected the pinned CVR GUI process to exit while the overlay installer was running.'
-        }
-        $guiResult = Complete-CvrRuntimeJob -Process $guiJob
-        if (-not $guiResult.TreeStopped) {
-            Set-CvrRuntimeStopUnconfirmed
-            throw 'Pinned CVR GUI process tree stop was not proven after overlay.'
-        }
-        if ($guiResult.TimedOut -or $guiResult.FailureReason -cne 'none') {
-            throw 'Pinned CVR GUI descendants did not finish within the fixed overlay cleanup bound.'
-        }
-
-        $verifiedDirectory = Get-InstalledCvrDirectory -ExpectedVersion '2.5.10'
-        if ($verifiedDirectory -ne $InstallDirectory) { throw 'CVR 2.5.10 overlay changed the install directory.' }
-        Assert-NoService
-        Assert-NoCvrProcesses
-        Write-Host 'CVR 2.5.10 overlay completed while the pinned GUI process was running; app exited and installer identity remained valid.'
-    } finally {
         try {
-            Close-CvrRuntimeJob -Process $installerJob
-        } finally {
-            try {
-                Close-CvrRuntimeJob -Process $guiJob
-            } finally {
-                if ($overlayInterval) { $overlayInterval.endUtc = [DateTime]::UtcNow }
-                $script:phaseBoundaries.Add([PSCustomObject]@{ phase='overlay-reinstall'; startUtc=$started; endUtc=[DateTime]::UtcNow })
+            if (-not (Test-Path -LiteralPath $guiPath -PathType Leaf)) { throw 'Pinned CVR 2.5.10 GUI is missing before overlay.' }
+            $expectedGuiSha = if ($script:idleTargetRuntime) { [string]$script:idleTargetRuntime.CandidateGuiSha256 } else { [string]$env:CVR_2510_GUI_SHA256 }
+            $expectedGuiSha = $expectedGuiSha.ToLowerInvariant()
+            $actualGuiSha = (Get-FileHash -LiteralPath $guiPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($expectedGuiSha.Length -ne 64 -or $expectedGuiSha -notmatch '^[0-9a-f]+$' -or $actualGuiSha -ne $expectedGuiSha) {
+                throw 'Pinned CVR 2.5.10 GUI SHA256 mismatch before overlay.'
+            }
+
+            $overlayInterval = [PSCustomObject]@{ phase='overlay'; startUtc=$started; endUtc=[DateTime]::MaxValue }
+            $script:overlayIntervals.Add($overlayInterval)
+            $guiJob = Start-CvrRuntimeJob -Role 'overlay-gui-2.5.10'
+            $guiBefore = Get-CvrNativeJobProcessSnapshot -NativeProcess $guiJob
+            if ($guiBefore.RootExited) { throw 'Pinned CVR GUI process exited before overlay started.' }
+
+            $installerJob = Start-CvrRuntimeJob -Role 'installer-2.5.10' -InstallerArguments @('/S','/P','/UPDATE','/NS')
+            $installerResult = Complete-CvrRuntimeJob -Process $installerJob
+            $guiAfter = Get-CvrNativeJobProcessSnapshot -NativeProcess $guiJob
+            if (-not $guiAfter.RootExited) { throw 'Expected the pinned CVR GUI process to exit during overlay.' }
+            $guiExitUtc = $guiAfter.RootExitUtc
+            if ($guiExitUtc -eq [DateTime]::MinValue -or
+                $guiExitUtc -lt $installerResult.StartedUtc -or
+                $guiExitUtc -ge $installerResult.RootExitUtc) {
+                throw 'Expected the pinned CVR GUI process to exit while the overlay installer was running.'
+            }
+            $guiResult = Complete-CvrRuntimeJob -Process $guiJob
+            if (-not $guiResult.TreeStopped) {
+                Set-CvrRuntimeStopUnconfirmed
+                throw 'Pinned CVR GUI process tree stop was not proven after overlay.'
+            }
+            if ($guiResult.TimedOut -or $guiResult.FailureReason -cne 'none') {
+                throw 'Pinned CVR GUI descendants did not finish within the fixed overlay cleanup bound.'
+            }
+
+            $verifiedDirectory = Get-InstalledCvrDirectory -ExpectedVersion '2.5.10'
+            if ($verifiedDirectory -ne $InstallDirectory) { throw 'CVR 2.5.10 overlay changed the install directory.' }
+            Assert-NoService
+            Assert-NoCvrProcesses
+            Write-Host 'CVR 2.5.10 overlay completed while the pinned GUI process was running; app exited and installer identity remained valid.'
+        } catch {
+            $actionFailure = $_.Exception
+        }
+
+        foreach ($ownedProcess in @($installerJob,$guiJob)) {
+            if ($ownedProcess) {
+                try { Close-CvrRuntimeJob -Process $ownedProcess }
+                catch { $cleanupFailures.Add($_.Exception) }
             }
         }
+        Resolve-CvrRuntimeJobFailure -ActionFailure $actionFailure -CleanupFailures $cleanupFailures
+    } finally {
+        if ($overlayInterval) { $overlayInterval.endUtc = [DateTime]::UtcNow }
+        $script:phaseBoundaries.Add([PSCustomObject]@{ phase='overlay-reinstall'; startUtc=$started; endUtc=[DateTime]::UtcNow })
     }
 }
 function Install-CandidateCore {
@@ -989,6 +993,21 @@ function Close-CvrRuntimeJob {
     Close-CvrNativeJobProcess -NativeProcess $Process
 }
 
+function Resolve-CvrRuntimeJobFailure {
+    param(
+        [AllowNull()][System.Exception]$ActionFailure,
+        [AllowEmptyCollection()][Collections.Generic.List[System.Exception]]$CleanupFailures
+    )
+    if ($ActionFailure -and (Test-CvrNativeJobStopUnconfirmed -ErrorValue $ActionFailure)) { throw $ActionFailure }
+    foreach ($cleanupFailure in $CleanupFailures) {
+        if ($cleanupFailure -and (Test-CvrNativeJobStopUnconfirmed -ErrorValue $cleanupFailure)) { throw $cleanupFailure }
+    }
+    if ($ActionFailure) { throw $ActionFailure }
+    foreach ($cleanupFailure in $CleanupFailures) {
+        if ($cleanupFailure) { throw $cleanupFailure }
+    }
+}
+
 function Invoke-CvrRuntimeJob {
     param(
         [Parameter(Mandatory)][ValidateSet('installer-2.5.8','installer-2.5.10','helper-2.5.8-core','helper-2.5.8-service','helper-2.5.10-core','helper-2.5.10-service','sc-stop','sc-delete')][string]$Role,
@@ -999,7 +1018,7 @@ function Invoke-CvrRuntimeJob {
     $process = $null
     $result = $null
     $actionFailure = $null
-    $cleanupFailure = $null
+    $cleanupFailures = [Collections.Generic.List[System.Exception]]::new()
     try {
         $process = Start-CvrRuntimeJob -Role $Role -InstallerArguments $InstallerArguments -CorePath $CorePath -CoreSha256 $CoreSha256
         $result = Complete-CvrRuntimeJob -Process $process
@@ -1008,12 +1027,9 @@ function Invoke-CvrRuntimeJob {
     }
     if ($process) {
         try { Close-CvrRuntimeJob -Process $process }
-        catch { $cleanupFailure = $_.Exception }
+        catch { $cleanupFailures.Add($_.Exception) }
     }
-    if ($actionFailure -and (Test-CvrNativeJobStopUnconfirmed -ErrorValue $actionFailure)) { throw $actionFailure }
-    if ($cleanupFailure -and (Test-CvrNativeJobStopUnconfirmed -ErrorValue $cleanupFailure)) { throw $cleanupFailure }
-    if ($actionFailure) { throw $actionFailure }
-    if ($cleanupFailure) { throw $cleanupFailure }
+    Resolve-CvrRuntimeJobFailure -ActionFailure $actionFailure -CleanupFailures $cleanupFailures
     return $result
 }
 
