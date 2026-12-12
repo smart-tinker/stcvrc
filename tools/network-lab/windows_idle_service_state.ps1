@@ -32,6 +32,62 @@ function Read-CvrIdleServiceJsonState {
     return [PSCustomObject]@{ Status='Ready'; Value=$value }
 }
 
+function Get-CvrIdleServiceExactProperty {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory=$true)][ValidateNotNull()][object]$Object,
+        [Parameter(Mandatory=$true)][ValidateNotNullOrEmpty()][string]$Name
+    )
+    $matches = @($Object.PSObject.Properties | Where-Object { $_.Name -ceq $Name })
+    if ($matches.Count -ne 1) { return $null }
+    return $matches[0]
+}
+
+function Test-CvrIdleServiceU64 {
+    [CmdletBinding()]
+    param([Parameter(Mandatory=$true)][object]$Value)
+    if ($Value -is [uint64]) { return $true }
+    if (($Value -is [int]) -or ($Value -is [long])) { return ([long]$Value -ge 0) }
+    return $false
+}
+
+function Assert-CvrIdleServiceWriterConfig {
+    [CmdletBinding()]
+    param([Parameter(Mandatory=$true)][object]$Value)
+    if ($Value -isnot [System.Management.Automation.PSCustomObject]) {
+        throw 'Idle service saved intent is invalid.'
+    }
+    $directory = Get-CvrIdleServiceExactProperty -Object $Value -Name 'directory'
+    $maxLogSize = Get-CvrIdleServiceExactProperty -Object $Value -Name 'max_log_size'
+    $maxLogFiles = Get-CvrIdleServiceExactProperty -Object $Value -Name 'max_log_files'
+    if ($null -eq $directory -or $directory.Value -isnot [string] -or
+        $null -eq $maxLogSize -or -not (Test-CvrIdleServiceU64 -Value $maxLogSize.Value) -or
+        $null -eq $maxLogFiles -or -not (Test-CvrIdleServiceU64 -Value $maxLogFiles.Value)) {
+        throw 'Idle service saved intent is invalid.'
+    }
+}
+
+function Assert-CvrIdleServiceClashConfig {
+    [CmdletBinding()]
+    param([Parameter(Mandatory=$true)][object]$Value)
+    if ($Value -isnot [System.Management.Automation.PSCustomObject]) {
+        throw 'Idle service saved intent is invalid.'
+    }
+    $coreConfig = Get-CvrIdleServiceExactProperty -Object $Value -Name 'core_config'
+    $logConfig = Get-CvrIdleServiceExactProperty -Object $Value -Name 'log_config'
+    if ($null -eq $coreConfig -or $coreConfig.Value -isnot [System.Management.Automation.PSCustomObject] -or
+        $null -eq $logConfig -or $logConfig.Value -isnot [System.Management.Automation.PSCustomObject]) {
+        throw 'Idle service saved intent is invalid.'
+    }
+    foreach ($name in @('core_path','core_ipc_path','config_path','config_dir')) {
+        $property = Get-CvrIdleServiceExactProperty -Object $coreConfig.Value -Name $name
+        if ($null -eq $property -or $property.Value -isnot [string]) {
+            throw 'Idle service saved intent is invalid.'
+        }
+    }
+    Assert-CvrIdleServiceWriterConfig -Value $logConfig.Value
+}
+
 function Assert-CvrIdleServiceDesiredState {
     [CmdletBinding()]
     param(
@@ -46,33 +102,32 @@ function Assert-CvrIdleServiceDesiredState {
     $activeOwnerPresent = $activeOwnerState.Status -ceq 'Ready'
     if ($activeOwnerPresent) {
         $owner = $activeOwnerState.Value
-        $keyProperty = $owner.PSObject.Properties['owner_key']
-        $identityProperty = $owner.PSObject.Properties['identity']
-        $appDataRootProperty = $owner.PSObject.Properties['app_data_root']
+        $keyProperty = Get-CvrIdleServiceExactProperty -Object $owner -Name 'owner_key'
+        $identityProperty = Get-CvrIdleServiceExactProperty -Object $owner -Name 'identity'
+        $appDataRootProperty = Get-CvrIdleServiceExactProperty -Object $owner -Name 'app_data_root'
         if ($null -eq $keyProperty -or $keyProperty.Value -isnot [string] -or
-            $null -eq $identityProperty -or $null -eq $identityProperty.Value -or
-            $null -eq $appDataRootProperty -or $appDataRootProperty.Value -isnot [string] -or
-            [string]::IsNullOrWhiteSpace([string]$appDataRootProperty.Value)) {
+            $null -eq $identityProperty -or $identityProperty.Value -isnot [System.Management.Automation.PSCustomObject] -or
+            $null -eq $appDataRootProperty -or $appDataRootProperty.Value -isnot [string]) {
             throw 'Idle service active owner is invalid.'
         }
-        $windowsProperty = $identityProperty.Value.PSObject.Properties['Windows']
-        if ($null -eq $windowsProperty -or $null -eq $windowsProperty.Value) { throw 'Idle service active owner is invalid.' }
-        $sidProperty = $windowsProperty.Value.PSObject.Properties['sid']
-        if ($null -eq $sidProperty -or $sidProperty.Value -isnot [string] -or
-            [string]::IsNullOrWhiteSpace([string]$sidProperty.Value)) {
+        $identityProperties = @($identityProperty.Value.PSObject.Properties)
+        if ($identityProperties.Count -ne 1 -or $identityProperties[0].Name -cne 'Windows') {
             throw 'Idle service active owner is invalid.'
         }
-        $generationProperty = $owner.PSObject.Properties['generation']
-        if ($null -ne $generationProperty) {
-            $generation = $generationProperty.Value
-            if (($generation -isnot [int]) -and ($generation -isnot [long]) -and ($generation -isnot [uint64])) {
-                throw 'Idle service active owner is invalid.'
-            }
-            if (($generation -isnot [uint64]) -and [long]$generation -lt 0) {
-                throw 'Idle service active owner is invalid.'
-            }
+        $windowsProperty = Get-CvrIdleServiceExactProperty -Object $identityProperty.Value -Name 'Windows'
+        if ($null -eq $windowsProperty -or $windowsProperty.Value -isnot [System.Management.Automation.PSCustomObject]) {
+            throw 'Idle service active owner is invalid.'
         }
-        $sessionTokenHashProperty = $owner.PSObject.Properties['session_token_hash']
+        $sidProperty = Get-CvrIdleServiceExactProperty -Object $windowsProperty.Value -Name 'sid'
+        if ($null -eq $sidProperty -or $sidProperty.Value -isnot [string]) {
+            throw 'Idle service active owner is invalid.'
+        }
+        $ownerGenerationProperty = Get-CvrIdleServiceExactProperty -Object $owner -Name 'generation'
+        if ($null -ne $ownerGenerationProperty -and
+            -not (Test-CvrIdleServiceU64 -Value $ownerGenerationProperty.Value)) {
+            throw 'Idle service active owner is invalid.'
+        }
+        $sessionTokenHashProperty = Get-CvrIdleServiceExactProperty -Object $owner -Name 'session_token_hash'
         if ($null -ne $sessionTokenHashProperty -and $sessionTokenHashProperty.Value -isnot [string]) {
             throw 'Idle service active owner is invalid.'
         }
@@ -86,9 +141,21 @@ function Assert-CvrIdleServiceDesiredState {
     if ($desiredState.Status -ceq 'Unreadable') { throw 'Idle service saved intent is unreadable.' }
     if ($desiredState.Status -ceq 'Invalid') { throw 'Idle service saved intent is invalid.' }
     if ($desiredState.Status -ceq 'Ready') {
-        $intentProperty = $desiredState.Value.PSObject.Properties['core_should_be_running']
-        if ($null -eq $intentProperty -or $intentProperty.Value -isnot [bool]) {
+        $intentProperty = Get-CvrIdleServiceExactProperty -Object $desiredState.Value -Name 'core_should_be_running'
+        $generationProperty = Get-CvrIdleServiceExactProperty -Object $desiredState.Value -Name 'generation'
+        $updatedAtProperty = Get-CvrIdleServiceExactProperty -Object $desiredState.Value -Name 'updated_at'
+        if ($null -eq $intentProperty -or $intentProperty.Value -isnot [bool] -or
+            $null -eq $generationProperty -or -not (Test-CvrIdleServiceU64 -Value $generationProperty.Value) -or
+            $null -eq $updatedAtProperty -or -not (Test-CvrIdleServiceU64 -Value $updatedAtProperty.Value)) {
             throw 'Idle service saved intent is invalid.'
+        }
+        $lastClashConfigProperty = Get-CvrIdleServiceExactProperty -Object $desiredState.Value -Name 'last_clash_config'
+        if ($null -ne $lastClashConfigProperty -and $null -ne $lastClashConfigProperty.Value) {
+            Assert-CvrIdleServiceClashConfig -Value $lastClashConfigProperty.Value
+        }
+        $lastWriterConfigProperty = Get-CvrIdleServiceExactProperty -Object $desiredState.Value -Name 'last_writer_config'
+        if ($null -ne $lastWriterConfigProperty -and $null -ne $lastWriterConfigProperty.Value) {
+            Assert-CvrIdleServiceWriterConfig -Value $lastWriterConfigProperty.Value
         }
         if ([bool]$intentProperty.Value) { throw 'Idle service saved intent requests a running core.' }
     }

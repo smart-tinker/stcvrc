@@ -129,6 +129,51 @@ function Get-CvrFixtureFailureType {
         default { return 'other' }
     }
 }
+function New-CvrFixtureWriterConfig {
+    return [ordered]@{ directory='synthetic-logs'; max_log_size=[long]32; max_log_files=[long]4 }
+}
+function New-CvrFixtureClashConfig {
+    return [ordered]@{
+        core_config=[ordered]@{ core_path='synthetic-core'; core_ipc_path='synthetic-ipc'; config_path='synthetic-config'; config_dir='synthetic-config-dir' }
+        log_config=(New-CvrFixtureWriterConfig)
+    }
+}
+function New-CvrFixtureDesiredDocument {
+    return [ordered]@{
+        core_should_be_running=$false
+        last_clash_config=$null
+        last_writer_config=$null
+        generation=[long]1
+        updated_at=[long]1
+    }
+}
+function New-CvrFixtureOwnerDocument {
+    param([string]$Sid)
+    return [ordered]@{
+        owner_key=(Get-CvrIdleServiceOwnerKey -Sid $Sid)
+        identity=[ordered]@{ Windows=[ordered]@{ sid=$Sid } }
+        app_data_root='synthetic-appdata'
+        generation=[long]1
+        session_token_hash=''
+    }
+}
+function Write-CvrFixtureOwnerDocument {
+    param([object]$Owner)
+    [IO.File]::WriteAllText((Join-Path $script:serviceData 'active-owner.json'), (ConvertTo-Json -InputObject $Owner -Depth 16 -Compress), [System.Text.UTF8Encoding]::new($false))
+}
+function Write-CvrFixtureDesiredDocument {
+    param([object]$Desired)
+    $key = Get-CvrIdleServiceOwnerKey -Sid $script:fixtureSid
+    $ownerDirectory = Join-Path (Join-Path $script:serviceData 'users') $key
+    $null = New-Item -ItemType Directory -Path $ownerDirectory -Force
+    [IO.File]::WriteAllText((Join-Path $ownerDirectory 'desired-state.json'), (ConvertTo-Json -InputObject $Desired -Depth 16 -Compress), [System.Text.UTF8Encoding]::new($false))
+}
+function Write-CvrFixtureDesiredState {
+    param([bool]$ShouldRun)
+    $desired = New-CvrFixtureDesiredDocument
+    $desired['core_should_be_running'] = $ShouldRun
+    Write-CvrFixtureDesiredDocument -Desired $desired
+}
 function Reset-CvrFixtureState {
     foreach ($entry in @(Get-ChildItem -LiteralPath $script:serviceData -Force -ErrorAction SilentlyContinue)) {
         Remove-Item -LiteralPath $entry.FullName -Recurse -Force -ErrorAction Stop
@@ -139,45 +184,6 @@ function Reset-CvrFixtureState {
     $script:serviceReads = 0
     $script:baselineCalls = 0
     $script:helperMode = 'boundary'
-}
-function Write-CvrFixtureOwner {
-    param(
-        [string]$Sid,
-        [switch]$BadGeneration,
-        [switch]$BadSessionToken,
-        [switch]$OmitDefaultedFields
-    )
-    $key = Get-CvrIdleServiceOwnerKey -Sid $Sid
-    $owner = [ordered]@{
-        owner_key=$key
-        identity=[ordered]@{ Windows=[ordered]@{ sid=$Sid } }
-        app_data_root='synthetic-appdata'
-    }
-    if (-not $OmitDefaultedFields) {
-        $owner['generation'] = [long]1
-        $owner['session_token_hash'] = ''
-    }
-    if ($BadGeneration) { $owner['generation'] = 'not-a-number' }
-    if ($BadSessionToken) { $owner['session_token_hash'] = [long]1 }
-    [IO.File]::WriteAllText((Join-Path $script:serviceData 'active-owner.json'), (ConvertTo-Json -InputObject $owner -Depth 8 -Compress), [System.Text.UTF8Encoding]::new($false))
-}
-function Write-CvrFixtureDesiredDocument {
-    param([bool]$IncludeIntent,[object]$IntentValue)
-    $key = Get-CvrIdleServiceOwnerKey -Sid $script:fixtureSid
-    $ownerDirectory = Join-Path (Join-Path $script:serviceData 'users') $key
-    $null = New-Item -ItemType Directory -Path $ownerDirectory -Force
-    $desired = [ordered]@{
-        last_clash_config=$null
-        last_writer_config=$null
-        generation=[long]1
-        updated_at=[long]1
-    }
-    if ($IncludeIntent) { $desired['core_should_be_running'] = $IntentValue }
-    [IO.File]::WriteAllText((Join-Path $ownerDirectory 'desired-state.json'), (ConvertTo-Json -InputObject $desired -Depth 8 -Compress), [System.Text.UTF8Encoding]::new($false))
-}
-function Write-CvrFixtureDesiredState {
-    param([bool]$ShouldRun)
-    Write-CvrFixtureDesiredDocument -IncludeIntent $true -IntentValue $ShouldRun
 }
 function Invoke-CvrFixtureInstall {
     $failure = $null
@@ -196,7 +202,7 @@ function Assert-CvrFixtureBoundary {
 }
 function Assert-CvrFixtureBlocked {
     param([string]$Case,[string]$ExpectedMessage,[object]$Failure)
-    if ($script:helperCalls -ne 0 -or $script:serviceReads -ne 1 -or
+    if ($script:helperCalls -ne 0 -or $script:serviceReads -ne 1 -or $script:baselineCalls -ne 0 -or
         -not $Failure -or $Failure.Exception.Message -cne $ExpectedMessage) {
         $line = if ($Failure) { [int]$Failure.InvocationInfo.ScriptLineNumber } else { 0 }
         throw "Synthetic $Case failed; helperCalls=$($script:helperCalls) serviceReads=$($script:serviceReads) baselineCalls=$($script:baselineCalls) type=$(Get-CvrFixtureFailureType -Failure $Failure) line=$line stage=before-helper."
@@ -216,39 +222,61 @@ try {
 
     Reset-CvrFixtureState
     $failure = Invoke-CvrFixtureInstall
-    Assert-CvrFixtureBoundary -Case 'missing-default-false' -Failure $failure
+    Assert-CvrFixtureBoundary -Case 'missing-files-default-false' -Failure $failure
 
     Reset-CvrFixtureState
     Write-CvrFixtureDesiredState -ShouldRun $true
     $failure = Invoke-CvrFixtureInstall
-    Assert-CvrFixtureBlocked -Case 'expected-owner-positive-without-active-owner' -ExpectedMessage 'Idle service saved intent requests a running core.' -Failure $failure
+    Assert-CvrFixtureBlocked -Case 'ownerless-positive-intent' -ExpectedMessage 'Idle service saved intent requests a running core.' -Failure $failure
 
     Reset-CvrFixtureState
-    Write-CvrFixtureOwner -Sid $script:fixtureSid
+    $owner = New-CvrFixtureOwnerDocument -Sid $script:fixtureSid
+    Write-CvrFixtureOwnerDocument -Owner $owner
     Write-CvrFixtureDesiredState -ShouldRun $true
     $failure = Invoke-CvrFixtureInstall
-    Assert-CvrFixtureBlocked -Case 'matching-active-owner-positive-red-input' -ExpectedMessage 'Idle service saved intent requests a running core.' -Failure $failure
+    Assert-CvrFixtureBlocked -Case 'matching-owner-positive-red-input' -ExpectedMessage 'Idle service saved intent requests a running core.' -Failure $failure
 
     Reset-CvrFixtureState
-    Write-CvrFixtureOwner -Sid $script:fixtureSid -OmitDefaultedFields
-    Write-CvrFixtureDesiredState -ShouldRun $false
+    $owner = New-CvrFixtureOwnerDocument -Sid $script:fixtureSid
+    $owner.Remove('generation')
+    $owner.Remove('session_token_hash')
+    Write-CvrFixtureOwnerDocument -Owner $owner
+    $desired = New-CvrFixtureDesiredDocument
+    $desired.Remove('last_clash_config')
+    $desired.Remove('last_writer_config')
+    Write-CvrFixtureDesiredDocument -Desired $desired
     $failure = Invoke-CvrFixtureInstall
-    Assert-CvrFixtureBoundary -Case 'active-owner-defaulted-owner-fields-and-explicit-false' -Failure $failure
+    Assert-CvrFixtureBoundary -Case 'explicit-false-with-defaulted-optional-fields' -Failure $failure
 
     Reset-CvrFixtureState
-    Write-CvrFixtureOwner -Sid $script:fixtureSid -BadGeneration
-    Write-CvrFixtureDesiredState -ShouldRun $false
+    $owner = New-CvrFixtureOwnerDocument -Sid $script:fixtureSid
+    Write-CvrFixtureOwnerDocument -Owner $owner
+    $desired = New-CvrFixtureDesiredDocument
+    $desired['last_clash_config'] = New-CvrFixtureClashConfig
+    $desired['last_writer_config'] = New-CvrFixtureWriterConfig
+    Write-CvrFixtureDesiredDocument -Desired $desired
     $failure = Invoke-CvrFixtureInstall
-    Assert-CvrFixtureBlocked -Case 'active-owner-generation-wrong-type' -ExpectedMessage 'Idle service active owner is invalid.' -Failure $failure
+    Assert-CvrFixtureBoundary -Case 'explicit-false-with-valid-config-objects' -Failure $failure
+
+    $ownerNegativeCases = @(
+        [PSCustomObject]@{ Name='owner-generation-wrong-type'; Mutate={ param($item) $item['generation']='1' } }
+        [PSCustomObject]@{ Name='owner-token-wrong-type'; Mutate={ param($item) $item['session_token_hash']=[long]1 } }
+        [PSCustomObject]@{ Name='owner-identity-extra-variant'; Mutate={ param($item) $item['identity']=[ordered]@{ Windows=[ordered]@{ sid=$script:fixtureSid }; Unix=[ordered]@{ uid=[long]1; gid=[long]1 } } } }
+    )
+    foreach ($case in $ownerNegativeCases) {
+        Reset-CvrFixtureState
+        $owner = New-CvrFixtureOwnerDocument -Sid $script:fixtureSid
+        $mutate = $case.Mutate
+        $null = & $mutate $owner
+        Write-CvrFixtureOwnerDocument -Owner $owner
+        Write-CvrFixtureDesiredState -ShouldRun $false
+        $failure = Invoke-CvrFixtureInstall
+        Assert-CvrFixtureBlocked -Case $case.Name -ExpectedMessage 'Idle service active owner is invalid.' -Failure $failure
+    }
 
     Reset-CvrFixtureState
-    Write-CvrFixtureOwner -Sid $script:fixtureSid -BadSessionToken
-    Write-CvrFixtureDesiredState -ShouldRun $false
-    $failure = Invoke-CvrFixtureInstall
-    Assert-CvrFixtureBlocked -Case 'active-owner-session-token-wrong-type' -ExpectedMessage 'Idle service active owner is invalid.' -Failure $failure
-
-    Reset-CvrFixtureState
-    Write-CvrFixtureOwner -Sid 'S-1-5-21-1029384756-5647382910-6677889900-1002'
+    $foreignOwner = New-CvrFixtureOwnerDocument -Sid 'S-1-5-21-1029384756-5647382910-6677889900-1002'
+    Write-CvrFixtureOwnerDocument -Owner $foreignOwner
     $failure = Invoke-CvrFixtureInstall
     Assert-CvrFixtureBlocked -Case 'unknown-active-owner' -ExpectedMessage 'Idle service active owner does not match the runner.' -Failure $failure
 
@@ -257,15 +285,29 @@ try {
     $failure = Invoke-CvrFixtureInstall
     Assert-CvrFixtureBlocked -Case 'unreadable-active-owner' -ExpectedMessage 'Idle service active owner is unreadable.' -Failure $failure
 
-    Reset-CvrFixtureState
-    Write-CvrFixtureDesiredDocument -IncludeIntent $false -IntentValue $null
-    $failure = Invoke-CvrFixtureInstall
-    Assert-CvrFixtureBlocked -Case 'existing-desired-state-missing-required-boolean' -ExpectedMessage 'Idle service saved intent is invalid.' -Failure $failure
-
-    Reset-CvrFixtureState
-    Write-CvrFixtureDesiredDocument -IncludeIntent $true -IntentValue 'false'
-    $failure = Invoke-CvrFixtureInstall
-    Assert-CvrFixtureBlocked -Case 'existing-desired-state-boolean-wrong-type' -ExpectedMessage 'Idle service saved intent is invalid.' -Failure $failure
+    $desiredNegativeCases = @(
+        [PSCustomObject]@{ Name='desired-missing-core-boolean'; Mutate={ param($item) $item.Remove('core_should_be_running') } }
+        [PSCustomObject]@{ Name='desired-core-boolean-wrong-type'; Mutate={ param($item) $item['core_should_be_running']='false' } }
+        [PSCustomObject]@{ Name='desired-generation-missing'; Mutate={ param($item) $item.Remove('generation') } }
+        [PSCustomObject]@{ Name='desired-generation-wrong-type'; Mutate={ param($item) $item['generation']='1' } }
+        [PSCustomObject]@{ Name='desired-updated-at-missing'; Mutate={ param($item) $item.Remove('updated_at') } }
+        [PSCustomObject]@{ Name='desired-updated-at-wrong-type'; Mutate={ param($item) $item['updated_at']='1' } }
+        [PSCustomObject]@{ Name='desired-last-clash-scalar'; Mutate={ param($item) $item['last_clash_config']='invalid' } }
+        [PSCustomObject]@{ Name='desired-last-writer-scalar'; Mutate={ param($item) $item['last_writer_config']=[long]1 } }
+        [PSCustomObject]@{ Name='desired-clash-core-field-missing'; Mutate={ param($item) $config=New-CvrFixtureClashConfig; $core=$config['core_config']; $core.Remove('config_path'); $item['last_clash_config']=$config } }
+        [PSCustomObject]@{ Name='desired-clash-writer-invalid'; Mutate={ param($item) $config=New-CvrFixtureClashConfig; $config['log_config']['max_log_size']='32'; $item['last_clash_config']=$config } }
+        [PSCustomObject]@{ Name='desired-writer-field-missing'; Mutate={ param($item) $writer=New-CvrFixtureWriterConfig; $writer.Remove('max_log_files'); $item['last_writer_config']=$writer } }
+        [PSCustomObject]@{ Name='desired-writer-field-wrong-type'; Mutate={ param($item) $writer=New-CvrFixtureWriterConfig; $writer['max_log_files']='4'; $item['last_writer_config']=$writer } }
+    )
+    foreach ($case in $desiredNegativeCases) {
+        Reset-CvrFixtureState
+        $desired = New-CvrFixtureDesiredDocument
+        $mutate = $case.Mutate
+        $null = & $mutate $desired
+        Write-CvrFixtureDesiredDocument -Desired $desired
+        $failure = Invoke-CvrFixtureInstall
+        Assert-CvrFixtureBlocked -Case $case.Name -ExpectedMessage 'Idle service saved intent is invalid.' -Failure $failure
+    }
 
     Reset-CvrFixtureState
     $script:helperMode = 'write-positive'
@@ -276,7 +318,7 @@ try {
         throw "Synthetic post-helper-positive-intent failed; helperCalls=$($script:helperCalls) serviceReads=$($script:serviceReads) baselineCalls=$($script:baselineCalls) type=$(Get-CvrFixtureFailureType -Failure $failure) line=$line stage=post-helper."
     }
 
-    Write-Output 'PASS: missing files retain the pinned false default; positive or malformed intent and unknown owners are refused before the helper; explicit false passes; post-helper replay is rejected.'
+    Write-Output 'PASS: pinned idle state schema is validated, missing files retain the false default, malformed or positive intent is refused before the helper, valid false intent reaches only the safe helper boundary, and post-helper replay is rejected.'
 } finally {
     if (Test-Path -LiteralPath $fixtureRoot) {
         Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction Stop
