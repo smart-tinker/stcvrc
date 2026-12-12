@@ -283,6 +283,7 @@ try {
     $recoveryIpcBytes = [IO.File]::ReadAllBytes($script:recoveryIpcArchivePath)
     $updateIpcBytes = [IO.File]::ReadAllBytes($script:updateIpcArchivePath)
     $coreSha = (Get-FileHash -LiteralPath $corePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $wasmSha = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
     $recoverySha = (Get-FileHash -LiteralPath $recoveryPath -Algorithm SHA256).Hash.ToLowerInvariant()
     $updateSha = (Get-FileHash -LiteralPath $updatePath -Algorithm SHA256).Hash.ToLowerInvariant()
     $recoveryIpcSha = Get-StageBytesSha256 $recoveryIpcBytes
@@ -300,9 +301,19 @@ try {
         recipe_commit = $sourceSha
         version = '1.19.33-STCVRC-rc.11'
         core_source_commit = 'a884ad53a3999dd35acab979e0bb040c47f6dbc9'
+        wasm_sha256 = $wasmSha
         selected_dependency_versions = @{
             'github.com/gobwas/ws' = 'v1.5.0'
             'github.com/insomniacslk/dhcp' = 'v0.0.0-20260719225207-c76316d4aa82'
+            'golang.org/x/crypto' = 'v0.60.0'
+            'golang.org/x/net' = 'v0.64.0'
+            'golang.org/x/sync' = 'v0.25.0'
+            'golang.org/x/sys' = 'v0.50.0'
+            'golang.org/x/term' = 'v0.48.0'
+            'golang.org/x/text' = 'v0.44.0'
+            'golang.org/x/tools' = 'v0.52.0'
+            'golang.org/x/mod' = 'v0.42.0'
+            'golang.org/x/telemetry' = 'v0.0.0-20261009151841-97e8ea77aa2a'
         }
         artifacts = @(@{
             name = 'verge-mihomo.exe'
@@ -318,7 +329,7 @@ try {
             repository = 'clash-verge-rev/clash-verge-service-ipc'
             path = 'licenses/clash-verge-service-ipc/LICENSE'
             sourcePath = 'LICENSE'
-            sourceCommit = ('3' * 40)
+            sourceCommit = '3ed29700b093190b5e7addcaa892e77f172af544'
             sourceSha256 = $sourceLicenseSha
             archiveSha256 = $licenseSha
         }
@@ -326,7 +337,7 @@ try {
             @{
                 version = '2.5.8'; tag = 'v2.5.8'; releaseId = 258; serviceInstallHelperSha256 = $recoveryHelperSha
                 serviceInstallHelperProvenance = @{
-                    repository='clash-verge-rev/clash-verge-service-ipc'; tag='v2.7.6'; sourceCommit=('1' * 40)
+                    repository='clash-verge-rev/clash-verge-service-ipc'; tag='v2.7.6'; sourceCommit='b2a7427d6681c8d3780ab83a73f4dc21da2f22d6'
                     asset=@{ id=276; name='clash-verge-service-ipc-v2.7.6-x86_64-pc-windows-msvc.zip'; size=$recoveryIpcBytes.Length; sha256=$recoveryIpcSha; url='https://github.com/clash-verge-rev/clash-verge-service-ipc/releases/download/v2.7.6/clash-verge-service-ipc-v2.7.6-x86_64-pc-windows-msvc.zip' }
                     helper=@{ file='clash-verge-service-install.exe'; size=$recoveryHelperBytes.Length; sha256=$recoveryHelperSha }; licenseSha256=$licenseSha
                 }
@@ -335,7 +346,7 @@ try {
             @{
                 version = '2.5.10'; tag = 'v2.5.10'; releaseId = 2510; serviceInstallHelperSha256 = $updateHelperSha
                 serviceInstallHelperProvenance = @{
-                    repository='clash-verge-rev/clash-verge-service-ipc'; tag='v2.7.7'; sourceCommit=('3' * 40)
+                    repository='clash-verge-rev/clash-verge-service-ipc'; tag='v2.7.7'; sourceCommit='3ed29700b093190b5e7addcaa892e77f172af544'
                     asset=@{ id=277; name='clash-verge-service-ipc-v2.7.7-x86_64-pc-windows-msvc.zip'; size=$updateIpcBytes.Length; sha256=$updateIpcSha; url='https://github.com/clash-verge-rev/clash-verge-service-ipc/releases/download/v2.7.7/clash-verge-service-ipc-v2.7.7-x86_64-pc-windows-msvc.zip' }
                     helper=@{ file='clash-verge-service-install.exe'; size=$updateHelperBytes.Length; sha256=$updateHelperSha }; licenseSha256=$licenseSha
                 }
@@ -383,7 +394,61 @@ try {
     $goodOutput = Join-Path $tempRoot 'RC11-WINDOWS-STAGE.zip'
     $goodRecord = Join-Path $tempRoot 'RC11-WINDOWS-STAGE.json'
     $packed = Invoke-StagePack $packager $syntheticSource $sourceSha $buildPath $inputsPath $corePath $coreSha $recoveryPath $updatePath $goodOutput $goodRecord -CaseId 'positive-package' -TimeoutMilliseconds 30000
-    Assert-StageTest ($packed.ExitCode -eq 0) ('Valid synthetic RC11 package was rejected: ' + ($packed.Output -join ' '))
+    Assert-StagePackSucceeded $packed 'positive-package'
+    $outputErrorPackager = Join-Path $tempRoot 'output-error-child.py'
+    $privateOutputMarker = 'STCVRC_SYNTHETIC_PRIVATE_PATH'
+    $outputErrorCode = @(
+        'import sys'
+        'marker = "STCVRC_SYNTHETIC_PRIVATE_PATH"'
+        'print(marker, flush=True)'
+        'print(marker, file=sys.stderr, flush=True)'
+        'raise SystemExit(1)'
+        ''
+    )
+    [IO.File]::WriteAllText($outputErrorPackager, ([string]::Join([string][char]10, $outputErrorCode)), [Text.UTF8Encoding]::new($false))
+    $outputErrorResult = Invoke-StagePack $outputErrorPackager $syntheticSource $sourceSha $buildPath $inputsPath $corePath $coreSha $recoveryPath $updatePath $timeoutOutputPath $timeoutRecordPath -CaseId 'synthetic-output-error' -TimeoutMilliseconds 30000
+    Assert-StageTest ($outputErrorResult.StdOut.Contains($privateOutputMarker) -and $outputErrorResult.StdErr.Contains($privateOutputMarker)) 'Synthetic error fixture did not exercise both child output streams.'
+    $capturedOutputFailure = $null
+    try { Assert-StagePackSucceeded $outputErrorResult 'synthetic-output-error' } catch { $capturedOutputFailure = $_.Exception.Message }
+    Assert-StageTest ($capturedOutputFailure -ceq 'synthetic-output-error package was rejected.') 'Synthetic child failure did not produce a sanitized result.'
+
+    $pipeDrainPackager = Join-Path $tempRoot 'pipe-drain-child.py'
+    $pipeDrainCode = @(
+        'import subprocess'
+        'import sys'
+        'subprocess.Popen([sys.executable, "-c", "import time; time.sleep(8)"], stdout=sys.stdout, stderr=sys.stderr)'
+        'print("synthetic child launched", flush=True)'
+        ''
+    )
+    [IO.File]::WriteAllText($pipeDrainPackager, ([string]::Join([string][char]10, $pipeDrainCode)), [Text.UTF8Encoding]::new($false))
+    $pipeDrainCapture = [Collections.Generic.List[object]]::new()
+    $pipeDrainFailure = $null
+    $pipeDrainWatch = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        Invoke-StagePack $pipeDrainPackager $syntheticSource $sourceSha $buildPath $inputsPath $corePath $coreSha $recoveryPath $updatePath $timeoutOutputPath $timeoutRecordPath -CaseId 'synthetic-pipe-drain' -TimeoutMilliseconds 250 6>&1 |
+            ForEach-Object { $pipeDrainCapture.Add($_) }
+    } catch {
+        $pipeDrainFailure = $_.Exception.Message
+    }
+    $pipeDrainElapsedMilliseconds = [long]$pipeDrainWatch.ElapsedMilliseconds
+    while ($pipeDrainWatch.ElapsedMilliseconds -lt 8500) { Start-Sleep -Milliseconds 50 }
+    $pipeDrainMessages = @($pipeDrainCapture | ForEach-Object {
+        if ($_ -is [System.Management.Automation.InformationRecord]) { [string]$_.MessageData }
+        else { [string]$_ }
+    })
+    $pipeDrainDiagnostics = @($pipeDrainMessages | Where-Object { $_ -match '^STCVRC_STAGE_PACK ' })
+    $pipeDrainMatch = if ($pipeDrainDiagnostics.Count -eq 1) {
+        [regex]::Match($pipeDrainDiagnostics[0], '^STCVRC_STAGE_PACK case=synthetic-pipe-drain outcome=timeout timeoutPhase=output-drain elapsedMs=(\d+) waitLimitMs=250 childStarted=true childExited=true cleanupWaitMs=(\d+) stdoutDrain=pending stderrDrain=pending$')
+    } else { [regex]::Match('', '(?!)') }
+    if (
+        $pipeDrainFailure -cne 'Python stage packager output streams did not drain within cleanup bound.' -or
+        -not $pipeDrainMatch.Success -or
+        $pipeDrainElapsedMilliseconds -ge 7000 -or
+        [long]$pipeDrainMatch.Groups[2].Value -gt 5500
+    ) {
+        $fixtureBehaviorFailures.Add('synthetic-pipe-drain')
+    }
+
     $record = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($goodRecord, [Text.UTF8Encoding]::new($false, $true))) -ErrorAction Stop
     Assert-StageTest ($record.schemaVersion -eq 1 -and $record.releaseTag -ceq 'stcvrc-1.19.33-rc.11' -and $record.sourceCommit -ceq $sourceSha) 'External stage record did not bind RC11 and its exact source.'
     Assert-StageTest ($record.sourceManifest.path -ceq 'source-manifest.json' -and $record.sourceManifest.sha256 -match '^[0-9a-f]{64}$') 'External stage manifest pin is malformed.'
@@ -393,7 +458,7 @@ try {
     Assert-StageTest ($record.inputManifestSha256 -ceq (Get-FileHash -LiteralPath $inputsPath -Algorithm SHA256).Hash.ToLowerInvariant()) 'External stage record does not bind the input manifest.'
     Assert-StageTest (@($record.sourceFiles).Count -eq $sourceNames.Count) 'External stage record omitted an allowlisted source file.'
     Assert-StageTest (@($record.cvrServiceInstallHelpers).Count -eq 2) 'External stage record omitted provenance for both Service IPC helpers.'
-    Assert-StageTest ($record.cvrServiceInstallHelpers[0].serviceIpc.sourceCommit -ceq ('1' * 40) -and $record.cvrServiceInstallHelpers[0].installer.sha256 -ceq $recoverySha) 'Recovery helper source and installer pins do not agree.'
+    Assert-StageTest ($record.cvrServiceInstallHelpers[0].serviceIpc.sourceCommit -ceq 'b2a7427d6681c8d3780ab83a73f4dc21da2f22d6' -and $record.cvrServiceInstallHelpers[0].installer.sha256 -ceq $recoverySha) 'Recovery helper source and installer pins do not agree.'
     Assert-StageTest ($record.cvrServiceInstallHelpers[1].sha256 -ceq $updateHelperSha -and $record.cvrServiceInstallHelpers[1].serviceIpc.asset.sha256 -ceq $updateIpcSha) 'Update helper is not tied to its pinned Service IPC asset.'
     $recoveryServiceSha = Get-StageBytesSha256 $recoveryServiceBytes
     $updateServiceSha = Get-StageBytesSha256 $updateServiceBytes
@@ -646,7 +711,7 @@ try {
     [IO.File]::WriteAllText($badIdentityInputsPath, (ConvertTo-Json -InputObject $badIdentityInputs -Depth 10), [Text.UTF8Encoding]::new($false))
     $badIdentityOutput = Join-Path (Join-Path $tempRoot 'reject-source-identity') 'RC11-WINDOWS-STAGE.zip'
     $badIdentityRecord = Join-Path (Join-Path $tempRoot 'reject-source-identity') 'record.json'
-    Assert-PackageRejected $packager $syntheticSource $sourceSha $buildPath $inputsPath $corePath $coreSha $recoveryPath $updatePath $badIdentityOutput $badIdentityRecord 'mismatched Service IPC version/tag identity' 'reject-source-identity' 'Service IPC source identity mismatch'
+    Assert-PackageRejected $packager $syntheticSource $sourceSha $buildPath $badIdentityInputsPath $corePath $coreSha $recoveryPath $updatePath $badIdentityOutput $badIdentityRecord 'mismatched Service IPC version/tag identity' 'reject-source-identity' 'Service IPC source identity mismatch'
 
     $badLicenseInputsPath = Join-Path $tempRoot 'wrong-service-ipc-source-license.json'
     $badLicenseInputs = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($inputsPath, [Text.UTF8Encoding]::new($false, $true))) -ErrorAction Stop
@@ -657,10 +722,15 @@ try {
     Assert-PackageRejected $packager $syntheticSource $sourceSha $buildPath $badLicenseInputsPath $corePath $coreSha $recoveryPath $updatePath $wrongLicenseZip $wrongLicenseRecord 'wrong Service IPC source LICENSE digest' 'reject-license-digest' 'Service IPC LICENSE differs from the pinned source'
 
     $sourceTamperPath = Join-Path $syntheticSource 'tools\network-lab\windows_idle_preflight.ps1'
-    [IO.File]::AppendAllText($sourceTamperPath, 'uncommitted source bytes', [Text.UTF8Encoding]::new($false))
-    $sourceTamperZip = Join-Path (Join-Path $tempRoot 'reject-source-bytes') 'RC11-WINDOWS-STAGE.zip'
-    $sourceTamperRecord = Join-Path (Join-Path $tempRoot 'reject-source-bytes') 'record.json'
-    Assert-PackageRejected $packager $syntheticSource $sourceSha $buildPath $inputsPath $corePath $coreSha $recoveryPath $updatePath $sourceTamperZip $sourceTamperRecord 'source bytes differing from exact commit' 'reject-source-bytes' 'stage source differs from its exact Git blob: tools/network-lab/windows_idle_preflight.ps1'
+    $sourceTamperOriginalBytes = [IO.File]::ReadAllBytes($sourceTamperPath)
+    try {
+        [IO.File]::AppendAllText($sourceTamperPath, 'uncommitted source bytes', [Text.UTF8Encoding]::new($false))
+        $sourceTamperZip = Join-Path (Join-Path $tempRoot 'reject-source-bytes') 'RC11-WINDOWS-STAGE.zip'
+        $sourceTamperRecord = Join-Path (Join-Path $tempRoot 'reject-source-bytes') 'record.json'
+        Assert-PackageRejected $packager $syntheticSource $sourceSha $buildPath $inputsPath $corePath $coreSha $recoveryPath $updatePath $sourceTamperZip $sourceTamperRecord 'source bytes differing from exact commit' 'reject-source-bytes' 'stage source differs from its exact Git blob: tools/network-lab/windows_idle_preflight.ps1'
+    } finally {
+        [IO.File]::WriteAllBytes($sourceTamperPath, $sourceTamperOriginalBytes)
+    }
 
     $badInstaller = Join-Path $tempRoot 'tampered-recovery.exe'
     [IO.File]::WriteAllBytes($badInstaller, [byte[]]@(1, 2, 3, 4))
@@ -669,6 +739,10 @@ try {
     Assert-PackageRejected $packager $syntheticSource $sourceSha $buildPath $inputsPath $corePath $coreSha $badInstaller $updatePath $wrongInstallerZip $wrongInstallerRecord 'recovery installer mismatch' 'reject-recovery-installer' 'CVR 2.5.8 installer bytes do not match the release pin'
 
     if ($fixtureBehaviorFailures.Count -gt 0) { throw ('RC11 stage behavior checks failed: ' + (@($fixtureBehaviorFailures | Sort-Object -Unique) -join ',')) }
+    $manifestAssemblyTest = Join-Path $SourceRoot 'tools\network-lab\test_rc11_manifest_assembly.py'
+    $pythonPath = (Get-Command python.exe -ErrorAction Stop).Source
+    & $pythonPath $manifestAssemblyTest --source-root $SourceRoot --synthetic-source $syntheticSource --source-sha $sourceSha --build-path $buildPath --inputs-path $inputsPath --core-path $corePath --stage-archive $goodOutput --stage-record $goodRecord --core-sha $coreSha --wasm-sha $wasmSha
+    if ($LASTEXITCODE -ne 0) { throw 'Synthetic RC11 release manifest behavior was not verified.' }
     Write-Host 'RC11 stage package, external pins, Windows protection, wrong-digest, tamper and identity negatives passed.'
 } finally {
     Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction Stop

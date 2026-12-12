@@ -1175,6 +1175,7 @@ jobs:
           out="$root/output"
           tag=stcvrc-1.19.33-rc.11
           repo=smart-tinker/stcvrc
+          # STCVRC_RC11_MANIFEST_GENERATOR_BEGIN
           python - "$root" "$recipe" "$tag" <<'PY'
           import ast, hashlib, json, os, re, shutil, sys, zipfile
           from pathlib import Path
@@ -1363,6 +1364,7 @@ jobs:
           assets.append("RC-MANIFEST.json")
           (out / "SHA256SUMS").write_bytes("".join(f"{digest(out/name)}  {name}\n" for name in sorted(assets)).encode("utf-8"))
           PY
+          # STCVRC_RC11_MANIFEST_GENERATOR_END
           notes="$out/RC-NOTES.md"
           cat > "$notes" <<'EOF'
           Unpublished STCVRC 1.19.33 RC11, for stock CVR 2.5.10 with pinned 2.5.8 recovery inputs.
