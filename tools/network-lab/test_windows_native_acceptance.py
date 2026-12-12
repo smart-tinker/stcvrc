@@ -1165,30 +1165,43 @@ Write-Output (Get-CvrNativeGuiWindowTimeoutDiagnostic -ProcessAlive 'false' -Ses
             self.skipTest("Windows PowerShell 5.1 is unavailable.")
 
         source = NATIVE_SMOKE.read_text(encoding="utf-8")
-
-        def function_body(name):
-            return re.search(
-                rf"(?ms)^function {re.escape(name)} \{{\n.*?^\}}",
-                source,
-            )
-
-        initialize_match = function_body("Initialize-CvrNativeGuiWindowProbe")
-        observation_match = function_body("Get-CvrNativeGuiWindowObservation")
-        diagnostic_match = function_body("Get-CvrNativeGuiWindowTimeoutDiagnostic")
-        wait_match = function_body("Wait-CvrNativeGuiWindowReady")
-        for match in (initialize_match, observation_match, diagnostic_match, wait_match):
-            self.assertIsNotNone(match)
-
         self.assertIn("$deadline=[DateTime]::UtcNow.AddSeconds(40)", source)
-        self.assertIn("Wait-CvrNativeGuiWindowReady -Process $gui", source)
+        self.assertIn("Initialize-CvrNativeGuiWindowProbe\n    $deadline=[DateTime]::UtcNow.AddSeconds(40)\n    $null=Wait-CvrNativeGuiWindowReady -Process $gui", source)
 
-        command = "\n".join(
-            match.group(0)
-            for match in (initialize_match, observation_match, diagnostic_match, wait_match)
-        ) + r"""
+        command = r"""
 $ErrorActionPreference = 'Stop'
+$tokens = $null
+$parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    $env:STCVRC_GUI_WINDOW_FIXTURE_SOURCE,
+    [ref]$tokens,
+    [ref]$parseErrors
+)
+if ($parseErrors.Count) { throw 'Production native acceptance script did not parse on Windows PowerShell 5.1.' }
+$requiredFunctions = @(
+    'Initialize-CvrNativeGuiWindowProbe',
+    'Update-CvrNativeGuiWindowProbeInitialization',
+    'Get-CvrNativeGuiWindowObservation',
+    'Get-CvrNativeGuiWindowTimeoutDiagnostic',
+    'Wait-CvrNativeGuiWindowReady'
+)
+$functionAsts = @($ast.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst]
+}, $true))
+foreach ($name in $requiredFunctions) {
+    $definition = @($functionAsts | Where-Object { $_.Name -eq $name })
+    if ($definition.Count -ne 1) { throw "Production function AST was not unique: $name" }
+    Invoke-Expression $definition[0].Extent.Text
+}
+
 Initialize-CvrNativeGuiWindowProbe
-if (-not $script:nativeGuiWindowProbeAvailable) { throw 'Synthetic window probe was unavailable.' }
+$probeInitDeadline = [DateTime]::UtcNow.AddSeconds(10)
+while (-not $script:nativeGuiWindowProbeAvailable -and [DateTime]::UtcNow -lt $probeInitDeadline) {
+    [void](Update-CvrNativeGuiWindowProbeInitialization)
+    if (-not $script:nativeGuiWindowProbeAvailable) { Start-Sleep -Milliseconds 50 }
+}
+if (-not $script:nativeGuiWindowProbeAvailable) { throw 'Synthetic GUI probe did not initialize.' }
 
 Add-Type -TypeDefinition @'
 using System;
@@ -1320,12 +1333,15 @@ try {
     $process.Dispose()
 }
 """
+        fixture_env = os.environ.copy()
+        fixture_env["STCVRC_GUI_WINDOW_FIXTURE_SOURCE"] = str(NATIVE_SMOKE)
         result = subprocess.run(
             [powershell51, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
             capture_output=True,
             text=True,
             check=False,
-            timeout=15,
+            timeout=20,
+            env=fixture_env,
         )
         self.assertEqual(result.returncode, 0, "Windows PowerShell 5.1 native window fixture failed.")
         self.assertEqual(result.stderr, "")

@@ -115,13 +115,26 @@ $script:fixtureSshKeyAlias = $null
 function Add-Failure { param([string]$Message) $failures.Add($Message); Write-Host "ASSERTION FAILED: $Message" -ForegroundColor Red }
 
 function Initialize-CvrNativeGuiWindowProbe {
-    $script:nativeGuiWindowProbeAvailable = $false
-    if ('Stcvrc.CvrGuiWindowProbe' -as [type]) {
+    if ($script:nativeGuiWindowProbePowerShell) {
+        [void](Update-CvrNativeGuiWindowProbeInitialization)
+        if ($script:nativeGuiWindowProbeAvailable -or $script:nativeGuiWindowProbePowerShell) { return }
+    }
+    if ($script:nativeGuiWindowProbeType) {
         $script:nativeGuiWindowProbeAvailable = $true
         return
     }
-    try {
-        Add-Type -TypeDefinition @'
+    foreach ($assembly in [AppDomain]::CurrentDomain.GetAssemblies()) {
+        try {
+            $script:nativeGuiWindowProbeType = $assembly.GetType('Stcvrc.CvrGuiWindowProbe', $false)
+            if ($script:nativeGuiWindowProbeType) { break }
+        } catch {}
+    }
+    if ($script:nativeGuiWindowProbeType) {
+        $script:nativeGuiWindowProbeAvailable = $true
+        return
+    }
+
+    $nativeSource = @'
 using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -253,12 +266,49 @@ namespace Stcvrc
             return result;
         }
     }
-}
-'@ -ErrorAction Stop
-        $script:nativeGuiWindowProbeAvailable = $null -ne ('Stcvrc.CvrGuiWindowProbe' -as [type])
+    }
+'@
+    $powerShell = $null
+    try {
+        $powerShell = [System.Management.Automation.PowerShell]::Create()
+        $null = $powerShell.AddCommand('Add-Type').AddParameter('TypeDefinition', $nativeSource).AddParameter('ErrorAction', 'Stop')
+        $script:nativeGuiWindowProbePowerShell = $powerShell
+        $script:nativeGuiWindowProbeAsync = $powerShell.BeginInvoke()
     } catch {
+        if ($powerShell) { try { $powerShell.Dispose() } catch {} }
+        $script:nativeGuiWindowProbePowerShell = $null
+        $script:nativeGuiWindowProbeAsync = $null
+        $script:nativeGuiWindowProbeType = $null
         $script:nativeGuiWindowProbeAvailable = $false
     }
+}
+
+function Update-CvrNativeGuiWindowProbeInitialization {
+    if ($script:nativeGuiWindowProbeAvailable) { return $true }
+    $powerShell = $script:nativeGuiWindowProbePowerShell
+    $async = $script:nativeGuiWindowProbeAsync
+    if (-not $powerShell -or -not $async -or -not $async.IsCompleted) { return $false }
+
+    $script:nativeGuiWindowProbeAvailable = $false
+    try {
+        $null = $powerShell.EndInvoke($async)
+        if ($powerShell.HadErrors -or $powerShell.Streams.Error.Count -gt 0) { throw 'GUI window probe initialization failed.' }
+        foreach ($assembly in [AppDomain]::CurrentDomain.GetAssemblies()) {
+            try {
+                $script:nativeGuiWindowProbeType = $assembly.GetType('Stcvrc.CvrGuiWindowProbe', $false)
+                if ($script:nativeGuiWindowProbeType) { break }
+            } catch {}
+        }
+        $script:nativeGuiWindowProbeAvailable = $null -ne $script:nativeGuiWindowProbeType
+    } catch {
+        $script:nativeGuiWindowProbeType = $null
+        $script:nativeGuiWindowProbeAvailable = $false
+    } finally {
+        try { $powerShell.Dispose() } catch {}
+        $script:nativeGuiWindowProbePowerShell = $null
+        $script:nativeGuiWindowProbeAsync = $null
+    }
+    return $script:nativeGuiWindowProbeAvailable
 }
 
 function Get-CvrNativeGuiWindowObservation {
@@ -371,6 +421,7 @@ function Wait-CvrNativeGuiWindowReady {
     $windowProbeTask = $null
 
     while ([DateTime]::UtcNow -lt $DeadlineUtc) {
+        [void](Update-CvrNativeGuiWindowProbeInitialization)
         $Process.Refresh()
         if ($Process.HasExited) { throw 'Installed CVR GUI exited during startup.' }
         $mainWindowHandle = [IntPtr]$Process.MainWindowHandle
@@ -404,12 +455,13 @@ function Wait-CvrNativeGuiWindowReady {
 
             if ($diagnosticSessionMatch -eq 'same' -and $ExpectedProcessStartTimeUtcTicks -gt 0) {
                 try {
-                    $windowProbeTask = [Stcvrc.CvrGuiWindowProbe]::ObserveAsync(
+                    $observeMethod = $script:nativeGuiWindowProbeType.GetMethod('ObserveAsync')
+                    $windowProbeTask = $observeMethod.Invoke($null, [object[]]@(
                         [int]$Process.Id,
                         $ExpectedProcessStartTimeUtcTicks,
                         $diagnosticMainWindowHandle,
                         ($diagnosticHandlePresent -eq 'true')
-                    )
+                    ))
                 } catch {
                     $windowProbeTask = $null
                 }
@@ -2341,7 +2393,6 @@ try {
         Install-CvrRecoveryService -CorePreimagePath $RecoveryServiceCorePreimagePath
     }
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=$devtoolsPort"
-    Initialize-CvrNativeGuiWindowProbe
     $guiRole = "gui-$expectedVersion"
     $guiWatch = [Diagnostics.Stopwatch]::StartNew()
     $script:guiNativeJob = Start-CvrNativeJobProcess -Role $guiRole -FilePath $guiPath -ExpectedSha256 $expectedGuiSha -ArgumentList @() -WorkingDirectory (Get-Location).ProviderPath -DeadlineWatch $guiWatch -DeadlineMilliseconds 600000 -CleanupTimeoutMilliseconds 10000 -VisibleWindow
@@ -2352,8 +2403,9 @@ try {
         $gui.Refresh()
         if (-not $gui.HasExited) { $script:guiProcessStartTimeUtcTicks = [long]$gui.StartTime.ToUniversalTime().Ticks }
     } catch {}
-$deadline=[DateTime]::UtcNow.AddSeconds(40)
-$null=Wait-CvrNativeGuiWindowReady -Process $gui -ExpectedProcessStartTimeUtcTicks ([long]$script:guiProcessStartTimeUtcTicks) -DeadlineUtc $deadline
+    Initialize-CvrNativeGuiWindowProbe
+    $deadline=[DateTime]::UtcNow.AddSeconds(40)
+    $null=Wait-CvrNativeGuiWindowReady -Process $gui -ExpectedProcessStartTimeUtcTicks ([long]$script:guiProcessStartTimeUtcTicks) -DeadlineUtc $deadline
     Write-Host "Native GUI window shown: $($gui.MainWindowTitle); pid=$($gui.Id)."
     $target=$null; $deadline=[DateTime]::UtcNow.AddSeconds(35)
     while ([DateTime]::UtcNow -lt $deadline) {
