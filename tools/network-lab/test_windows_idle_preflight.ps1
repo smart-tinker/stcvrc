@@ -2114,7 +2114,14 @@ exit ([int]$operatorExitCode)
             }
         }
         if (-not $callbackFunctions.Contains('Assert-CvrIdleTargetCapture')) { throw 'Stage callback context omitted capture assertion.' }
-        return Invoke-CvrIdlePreflightTargetTransaction @Transaction
+        $operatorTransaction = @{}
+        foreach ($transactionKey in $Transaction.Keys) {
+            if ([string]$transactionKey -cne 'CallbackFunctionOverrides' -and
+                [string]$transactionKey -cne 'CallbackState') {
+                $operatorTransaction[[string]$transactionKey] = $Transaction[$transactionKey]
+            }
+        }
+        return Invoke-CvrIdlePreflightTargetTransaction @operatorTransaction
     }
     $captureAssertFunction = 'Function:\Assert-CvrIdleTargetCapture'
     if (-not (Test-Path -LiteralPath $captureAssertFunction)) { throw 'Scope fixture could not find the shared capture assertion.' }
