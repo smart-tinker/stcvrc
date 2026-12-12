@@ -1165,54 +1165,31 @@ Write-Output (Get-CvrNativeGuiWindowTimeoutDiagnostic -ProcessAlive 'false' -Ses
             self.skipTest("Windows PowerShell 5.1 is unavailable.")
 
         source = NATIVE_SMOKE.read_text(encoding="utf-8")
-        initialize_match = re.search(
-            r"(?ms)^function Initialize-CvrNativeGuiWindowProbe \{\n.*?^\}",
-            source,
-        )
-        observation_match = re.search(
-            r"(?ms)^function Get-CvrNativeGuiWindowObservation \{\n.*?^\}",
-            source,
-        )
-        diagnostic_match = re.search(
-            r"(?ms)^function Get-CvrNativeGuiWindowTimeoutDiagnostic \{\n.*?^\}",
-            source,
-        )
-        self.assertIsNotNone(initialize_match)
-        self.assertIsNotNone(observation_match)
-        self.assertIsNotNone(diagnostic_match)
-        self.assertIn("!IsWindowVisible(window)", observation_match.group(0))
-        self.assertIn("GetWindow(window, GW_OWNER) != IntPtr.Zero", observation_match.group(0))
-        self.assertNotIn("Add-Type -TypeDefinition", observation_match.group(0))
-        self.assertIn(
-            "if (GetWindowThreadProcessId(window, out windowProcessId) == 0)",
-            observation_match.group(0),
-        )
-        self.assertIn(
-            "if (GetWindowThreadProcessId(window, out windowProcessId) == 0)\n                        {\n                            callbackFailed = true;\n                            return true;",
-            observation_match.group(0),
-        )
-        self.assertIn("$deadline=[DateTime]::UtcNow.AddSeconds(40)", source)
-        self.assertIn(
-            "if ($gui.MainWindowHandle -ne [IntPtr]::Zero -and -not [string]::IsNullOrWhiteSpace($gui.MainWindowTitle))",
-            source,
-        )
-        loop_start = source.index("$diagnosticCaptureAt=$deadline.AddSeconds(-2)")
-        timeout_start = source.index("if (-not $windowReady) {", loop_start)
-        timeout_end = source.index('\n    Write-Host "Native GUI window shown', timeout_start)
-        loop = source[loop_start:timeout_start]
-        timeout = source[timeout_start:timeout_end]
-        self.assertIn("Get-CvrNativeGuiWindowObservation", loop)
-        self.assertNotIn("Get-CvrNativeGuiWindowObservation", timeout)
-        self.assertNotIn("Add-Type", timeout)
-        self.assertIn("throw 'Installed CVR GUI did not expose a native window on windows-2022.'", timeout)
-        self.assertLess(
-            source.index("Initialize-CvrNativeGuiWindowProbe\n    $guiRole"),
-            source.index("$windowWatch=[Diagnostics.Stopwatch]::StartNew()"),
-        )
 
-        command = initialize_match.group(0) + "\n" + observation_match.group(0) + "\n" + diagnostic_match.group(0) + r"""
+        def function_body(name):
+            return re.search(
+                rf"(?ms)^function {re.escape(name)} \{{\n.*?^\}}",
+                source,
+            )
+
+        initialize_match = function_body("Initialize-CvrNativeGuiWindowProbe")
+        observation_match = function_body("Get-CvrNativeGuiWindowObservation")
+        diagnostic_match = function_body("Get-CvrNativeGuiWindowTimeoutDiagnostic")
+        wait_match = function_body("Wait-CvrNativeGuiWindowReady")
+        for match in (initialize_match, observation_match, diagnostic_match, wait_match):
+            self.assertIsNotNone(match)
+
+        self.assertIn("$deadline=[DateTime]::UtcNow.AddSeconds(40)", source)
+        self.assertIn("Wait-CvrNativeGuiWindowReady -Process $gui", source)
+
+        command = "\n".join(
+            match.group(0)
+            for match in (initialize_match, observation_match, diagnostic_match, wait_match)
+        ) + r"""
 $ErrorActionPreference = 'Stop'
 Initialize-CvrNativeGuiWindowProbe
+if (-not $script:nativeGuiWindowProbeAvailable) { throw 'Synthetic window probe was unavailable.' }
+
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -1241,7 +1218,7 @@ namespace Stcvrc
         [DllImport("user32.dll")]
         private static extern bool ShowWindow(IntPtr window, int command);
 
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", SetLastError = true)]
         private static extern bool DestroyWindow(IntPtr window);
 
         public static IntPtr CreateHiddenOwnerlessWindow(uint expectedProcessId)
@@ -1305,56 +1282,38 @@ try {
     $process.Refresh()
     if ($process.HasExited) { throw 'Synthetic process was not live.' }
     $processStartTicks = [long]$process.StartTime.ToUniversalTime().Ticks
-    $capturedHandle = $process.MainWindowHandle
-    $capturedTitlePresent = -not [string]::IsNullOrWhiteSpace($process.MainWindowTitle)
-    if ($capturedHandle -ne [IntPtr]::Zero -or $capturedTitlePresent) {
-        throw 'Synthetic PowerShell process did not start without a native window.'
+
+    $processView = [PSCustomObject]@{
+        Id = [int]$PID
+        SessionId = [int]$process.SessionId
+        HasExited = $false
+        MainWindowHandle = [IntPtr]::Zero
+        MainWindowTitle = ''
+    }
+    $processView | Add-Member -MemberType ScriptMethod -Name Refresh -Value {}
+
+    function Invoke-TimeoutFixture {
+        param([string]$CaseName, [long]$ExpectedStartTicks)
+        try {
+            Wait-CvrNativeGuiWindowReady -Process $processView -ExpectedProcessStartTimeUtcTicks $ExpectedStartTicks -DeadlineUtc ([DateTime]::UtcNow.AddMilliseconds(900))
+            throw "Synthetic $CaseName fixture unexpectedly reached GUI readiness."
+        } catch {
+            if ($_.Exception.Message -ne 'Installed CVR GUI did not expose a native window on windows-2022.') {
+                throw
+            }
+        }
+        Write-Output ('STCVRC_GUI_FIXTURE case={0} complete' -f $CaseName)
     }
 
-    $noWindow = Get-CvrNativeGuiWindowObservation -ProcessId ([int]$PID) -ExpectedProcessStartTimeUtcTicks $processStartTicks -MainWindowHandle $capturedHandle -HandlePresent 'false'
-    if ($noWindow.ProcessIdentity -cne 'same' -or $noWindow.Lookup -cne 'ok' -or
-        $noWindow.TopLevelWindowPresent -cne 'false' -or $noWindow.HandleMatch -cne 'false') {
-        throw 'Synthetic no-window observation was not deterministic.'
-    }
+    Invoke-TimeoutFixture -CaseName 'no-window' -ExpectedStartTicks $processStartTicks
 
     $hiddenWindow = [Stcvrc.CvrGuiWindowFixtureNative]::CreateHiddenOwnerlessWindow([uint32]$PID)
-    $hiddenObservation = Get-CvrNativeGuiWindowObservation -ProcessId ([int]$PID) -ExpectedProcessStartTimeUtcTicks $processStartTicks -MainWindowHandle $capturedHandle -HandlePresent 'false'
-    if ($hiddenObservation.ProcessIdentity -cne 'same' -or $hiddenObservation.Lookup -cne 'ok' -or
-        $hiddenObservation.TopLevelWindowPresent -cne 'false' -or $hiddenObservation.HandleMatch -cne 'false') {
-        throw 'Synthetic hidden-window observation was not deterministic.'
-    }
+    Invoke-TimeoutFixture -CaseName 'hidden-window' -ExpectedStartTicks $processStartTicks
 
     $syntheticWindow = [Stcvrc.CvrGuiWindowFixtureNative]::CreateVisibleOwnerlessWindow([uint32]$PID)
-    $windowMismatch = Get-CvrNativeGuiWindowObservation -ProcessId ([int]$PID) -ExpectedProcessStartTimeUtcTicks $processStartTicks -MainWindowHandle $capturedHandle -HandlePresent 'false'
-    if ($windowMismatch.ProcessIdentity -cne 'same' -or $windowMismatch.Lookup -cne 'ok' -or
-        $windowMismatch.TopLevelWindowPresent -cne 'true' -or $windowMismatch.HandleMatch -cne 'false') {
-        throw 'Synthetic independent-window mismatch observation was not deterministic.'
-    }
+    Invoke-TimeoutFixture -CaseName 'handle-snapshot-mismatch' -ExpectedStartTicks $processStartTicks
 
-    $identityMismatch = Get-CvrNativeGuiWindowObservation -ProcessId ([int]$PID) -ExpectedProcessStartTimeUtcTicks ([long]($processStartTicks + 1)) -MainWindowHandle $capturedHandle -HandlePresent 'false'
-    if ($identityMismatch.ProcessIdentity -cne 'unknown' -or $identityMismatch.Lookup -cne 'unknown' -or
-        $identityMismatch.TopLevelWindowPresent -cne 'unknown' -or $identityMismatch.HandleMatch -cne 'unknown') {
-        throw 'Mismatched process creation time was not rejected as unknown.'
-    }
-
-    $process.Refresh()
-    if ($process.HasExited -or [long]$process.StartTime.ToUniversalTime().Ticks -ne $processStartTicks) {
-        throw 'Synthetic process identity changed during the window observation.'
-    }
-
-    Write-Output ('STCVRC_GUI_FIXTURE case=no-window processIdentity={0} lookup={1} topLevelWindowPresent={2} handleMatch={3}' -f $noWindow.ProcessIdentity, $noWindow.Lookup, $noWindow.TopLevelWindowPresent, $noWindow.HandleMatch)
-    Write-Output ('STCVRC_GUI_FIXTURE case=hidden-window processIdentity={0} lookup={1} topLevelWindowPresent={2} handleMatch={3}' -f $hiddenObservation.ProcessIdentity, $hiddenObservation.Lookup, $hiddenObservation.TopLevelWindowPresent, $hiddenObservation.HandleMatch)
-    Write-Output ('STCVRC_GUI_FIXTURE case=handle-snapshot-mismatch processIdentity={0} lookup={1} topLevelWindowPresent={2} handleMatch={3}' -f $windowMismatch.ProcessIdentity, $windowMismatch.Lookup, $windowMismatch.TopLevelWindowPresent, $windowMismatch.HandleMatch)
-
-    $diagnosticWatch = [Diagnostics.Stopwatch]::StartNew()
-    $diagnosticElapsedMilliseconds = $diagnosticWatch.ElapsedMilliseconds
-    $noWindowDiagnostic = Get-CvrNativeGuiWindowTimeoutDiagnostic -ProcessAlive 'true' -SessionMatch 'same' -HandlePresent 'false' -TitlePresent 'false' -WindowObservation $noWindow -ElapsedMilliseconds $diagnosticElapsedMilliseconds
-    $hiddenDiagnostic = Get-CvrNativeGuiWindowTimeoutDiagnostic -ProcessAlive 'true' -SessionMatch 'same' -HandlePresent 'false' -TitlePresent 'false' -WindowObservation $hiddenObservation -ElapsedMilliseconds $diagnosticElapsedMilliseconds
-    $mismatchDiagnostic = Get-CvrNativeGuiWindowTimeoutDiagnostic -ProcessAlive 'true' -SessionMatch 'same' -HandlePresent 'false' -TitlePresent 'false' -WindowObservation $windowMismatch -ElapsedMilliseconds $diagnosticElapsedMilliseconds
-    Write-Output ('STCVRC_GUI_FIXTURE case=starttime-mismatch processIdentity={0} lookup={1} topLevelWindowPresent={2} handleMatch={3}' -f $identityMismatch.ProcessIdentity, $identityMismatch.Lookup, $identityMismatch.TopLevelWindowPresent, $identityMismatch.HandleMatch)
-    Write-Output ('STCVRC_GUI_DIAGNOSTIC case=no-window value={0}' -f $noWindowDiagnostic)
-    Write-Output ('STCVRC_GUI_DIAGNOSTIC case=hidden-window value={0}' -f $hiddenDiagnostic)
-    Write-Output ('STCVRC_GUI_DIAGNOSTIC case=handle-snapshot-mismatch value={0}' -f $mismatchDiagnostic)
+    Invoke-TimeoutFixture -CaseName 'starttime-mismatch' -ExpectedStartTicks ([long]($processStartTicks + 1))
 } finally {
     [Stcvrc.CvrGuiWindowFixtureNative]::DestroySyntheticWindow($hiddenWindow)
     [Stcvrc.CvrGuiWindowFixtureNative]::DestroySyntheticWindow($syntheticWindow)
@@ -1370,46 +1329,37 @@ try {
         )
         self.assertEqual(result.returncode, 0, "Windows PowerShell 5.1 native window fixture failed.")
         self.assertEqual(result.stderr, "")
-        self.assertIn(
-            "STCVRC_GUI_FIXTURE case=no-window processIdentity=same lookup=ok topLevelWindowPresent=false handleMatch=false",
-            result.stdout,
-        )
-        self.assertIn(
-            "STCVRC_GUI_FIXTURE case=hidden-window processIdentity=same lookup=ok topLevelWindowPresent=false handleMatch=false",
-            result.stdout,
-        )
-        self.assertIn(
-            "STCVRC_GUI_FIXTURE case=handle-snapshot-mismatch processIdentity=same lookup=ok topLevelWindowPresent=true handleMatch=false",
-            result.stdout,
-        )
-        self.assertIn(
-            "STCVRC_GUI_FIXTURE case=starttime-mismatch processIdentity=unknown lookup=unknown topLevelWindowPresent=unknown handleMatch=unknown",
-            result.stdout,
-        )
+        self.assertEqual(result.stdout.count("STCVRC_GUI_FIXTURE case="), 4)
+
         diagnostic_lines = [
-            line.split(" value=", 1)[1]
+            line
             for line in result.stdout.splitlines()
-            if line.startswith("STCVRC_GUI_DIAGNOSTIC ")
+            if line.startswith("STCVRC_GUI_WINDOW_READY ")
         ]
-        self.assertEqual(len(diagnostic_lines), 3)
+        self.assertEqual(len(diagnostic_lines), 4)
+        normalized = [re.sub(r" elapsedMs=\d+$", "", line) for line in diagnostic_lines]
         self.assertEqual(
-            diagnostic_lines[0],
-            diagnostic_lines[1],
+            normalized[0],
+            normalized[1],
             "hidden windows must remain an unavailable-window observation",
         )
         for diagnostic_line in diagnostic_lines:
-            self.assertRegex(diagnostic_line, r" elapsedMs=\\d+$")
-        self.assertNotEqual(
-            diagnostic_lines[0],
-            diagnostic_lines[2],
-            "different live Win32 window observations collapsed to one timeout diagnostic",
-        )
+            elapsed_match = re.search(r" elapsedMs=(\d+)$", diagnostic_line)
+            self.assertIsNotNone(elapsed_match)
+            self.assertGreater(int(elapsed_match.group(1)), 0)
+            self.assertLess(int(elapsed_match.group(1)), 3000)
+
+        self.assertIn("processAlive=true sessionMatch=same", diagnostic_lines[0])
         self.assertIn("topLevelWindowPresent=false", diagnostic_lines[0])
         self.assertIn("reason=window-unavailable", diagnostic_lines[0])
         self.assertIn("topLevelWindowPresent=true", diagnostic_lines[2])
         self.assertIn("mainHandleMatch=false", diagnostic_lines[2])
+        self.assertIn("windowLookup=ok", diagnostic_lines[2])
         self.assertIn("reason=unknown", diagnostic_lines[2])
         self.assertNotIn("window-lookup-error", diagnostic_lines[2])
+        self.assertIn("topLevelWindowPresent=unknown", diagnostic_lines[3])
+        self.assertIn("processIdentity=unknown", diagnostic_lines[3])
+        self.assertIn("reason=unknown", diagnostic_lines[3])
 
 
 
