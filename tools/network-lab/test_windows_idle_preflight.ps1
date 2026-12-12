@@ -2,6 +2,30 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'windows_core_preimage_paths.ps1')
 . (Join-Path $PSScriptRoot 'windows_idle_baseline_guard.ps1')
 . (Join-Path $PSScriptRoot 'windows_legacy_state_transaction.ps1')
+$nativeWaitsPath = Join-Path $PSScriptRoot 'windows_native_waits.ps1'
+if (Test-Path -LiteralPath $nativeWaitsPath -PathType Leaf) {
+    . $nativeWaitsPath
+}
+if (-not ('Stcvrc.CvrNativeProcessException' -as [type])) {
+    Add-Type -TypeDefinition @'
+namespace Stcvrc {
+    public sealed class CvrNativeProcessException : System.Exception {
+        public string Role { get; private set; }
+        public string Reason { get; private set; }
+        public bool TreeStopped { get; private set; }
+        public bool TimedOut { get; private set; }
+        public bool HasExitCode { get; private set; }
+        public int ExitCode { get; private set; }
+        public long ElapsedMilliseconds { get; private set; }
+        public CvrNativeProcessException(string role, string reason, bool treeStopped, bool timedOut, bool hasExitCode, int exitCode, long elapsedMilliseconds)
+            : base("Native process " + role + " ended with " + reason + ".") {
+            Role = role; Reason = reason; TreeStopped = treeStopped; TimedOut = timedOut;
+            HasExitCode = hasExitCode; ExitCode = exitCode; ElapsedMilliseconds = elapsedMilliseconds;
+        }
+    }
+}
+'@ -ErrorAction Stop
+}
 . (Join-Path $PSScriptRoot 'windows_idle_transaction.ps1')
 . (Join-Path $PSScriptRoot 'windows_idle_capture_operator.ps1')
 
@@ -2368,6 +2392,77 @@ exit ([int]$operatorExitCode)
     $null = & $restoreAction $stopCleanupContext $null
     Assert-PreflightTestSnapshot $handoffSnapshot $handoffTargets
     Assert-CvrLegacyState -Expected $legacyFixture.state -Phase 'stop-failure fixture cleanup'
+
+    $script:typedStopActionCalls = 0
+    $script:typedStopRestoreCalls = 0
+    $script:typedStopVerifyCalls = 0
+    $script:typedStopActionSnapshot = $null
+    $typedStopRestoreMarker = Join-Path $fixtureRoot 'unexpected-typed-stop-restore'
+    $typedStopVerifyMarker = Join-Path $fixtureRoot 'unexpected-typed-stop-verify'
+    $typedStopArguments = @{}
+    foreach ($key in $transactionArguments.Keys) { $typedStopArguments[$key] = $transactionArguments[$key] }
+    $typedStopArguments.ActionScript = {
+        param($context)
+        $script:typedStopActionCalls++
+        $script:syntheticCandidateRunning = $true
+        [IO.File]::WriteAllBytes($guiPath, $candidateGuiBytes)
+        Add-PreflightTestAclDrift -Path $guiPath
+        $script:typedStopActionSnapshot = Get-PreflightTestSnapshot -Paths $handoffTargets
+        throw ([Stcvrc.CvrNativeProcessException]::new('fixture-server', 'tree-stop-unconfirmed', $false, $false, $false, 0, [long]1))
+    }
+    $typedStopArguments.RestoreScript = {
+        param($context, $actionResult)
+        $script:typedStopRestoreCalls++
+        [IO.File]::WriteAllText($typedStopRestoreMarker, 'unexpected restore write')
+        return 'unexpected-restore'
+    }
+    $typedStopArguments.VerifyScript = {
+        param($context, $restoreResult, $actionResult)
+        $script:typedStopVerifyCalls++
+        [IO.File]::WriteAllText($typedStopVerifyMarker, 'unexpected verify write')
+        return [bool]$true
+    }
+    $typedStop = Invoke-PreflightTransactionInStageScope -Transaction $typedStopArguments -StagedNetworkLabRoot $networkLabStageRoot
+    $typedStopAfter = Get-PreflightTestSnapshot -Paths $handoffTargets
+    $typedStopStatePreserved = $true
+    foreach ($path in $handoffTargets) {
+        if ($script:typedStopActionSnapshot[$path].Sha256 -cne $typedStopAfter[$path].Sha256 -or
+            $script:typedStopActionSnapshot[$path].Sddl -cne $typedStopAfter[$path].Sddl) {
+            $typedStopStatePreserved = $false
+        }
+    }
+    $typedStopRestoreMarkerExists = Test-Path -LiteralPath $typedStopRestoreMarker
+    $typedStopVerifyMarkerExists = Test-Path -LiteralPath $typedStopVerifyMarker
+    $typedStopSentinelChanged = (
+        $script:typedStopActionSnapshot[$guiPath].Sha256 -cne $handoffSnapshot[$guiPath].Sha256 -and
+        $script:typedStopActionSnapshot[$guiPath].Sddl -cne $handoffSnapshot[$guiPath].Sddl
+    )
+    $typedStopSummary = 'status={0} actionType={1} actionPhase={2} restoreCalls={3} verifyCalls={4} restoreMarker={5} verifyMarker={6} sentinelChanged={7} statePreserved={8}' -f $typedStop.status, $typedStop.actionErrorType, $typedStop.actionFailurePhase, $script:typedStopRestoreCalls, $script:typedStopVerifyCalls, $typedStopRestoreMarkerExists, $typedStopVerifyMarkerExists, $typedStopSentinelChanged, $typedStopStatePreserved
+    Write-Host ('Typed process-stop gate fixture: ' + $typedStopSummary)
+    try {
+        Assert-PreflightTest (
+            $typedStop.status -ceq 'RESTORE_FAILED' -and
+            $typedStop.actionErrorType -ceq 'CvrNativeProcessException' -and
+            $typedStop.actionFailurePhase -ceq 'action' -and
+            $typedStop.actionFailureLocation -match '^test_windows_idle_preflight\.ps1:[1-9]\d*$' -and
+            $script:typedStopActionCalls -eq 1 -and
+            $script:typedStopRestoreCalls -eq 0 -and
+            $script:typedStopVerifyCalls -eq 0 -and
+            -not $typedStopRestoreMarkerExists -and
+            -not $typedStopVerifyMarkerExists -and
+            $script:syntheticCandidateRunning -and
+            $typedStopSentinelChanged -and
+            $typedStopStatePreserved
+        ) ('Typed unconfirmed process stop did not suppress dependent restore/verify callbacks: ' + $typedStopSummary)
+    } finally {
+        $typedStopCleanupContext = [PSCustomObject]@{
+            Capture = ConvertTo-CvrIdleTransactionCapture -Receipt $operatorCaptureReceipt
+            ExpectedPins = $expectedPins
+        }
+        $null = & $restoreAction $typedStopCleanupContext $null
+        Assert-PreflightTestSnapshot $handoffSnapshot $handoffTargets
+        Assert-CvrLegacyState -Expected $legacyFixture.state -Phase 'typed stop fixture cleanup'
+    }
 
     $restoreFailureArguments = @{}
     foreach ($key in $transactionArguments.Keys) { $restoreFailureArguments[$key] = $transactionArguments[$key] }
