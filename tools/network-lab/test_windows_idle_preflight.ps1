@@ -2010,6 +2010,17 @@ exit ([int]$operatorExitCode)
             $issue124RuntimeState.ProcessTreeStopCalls++
             throw 'Unexpected synthetic process-tree stop.'
         }.GetNewClosure()
+        'Get-PreflightTestSnapshot' = {
+            param([string[]]$Paths)
+            $snapshot = [ordered]@{}
+            foreach ($path in $Paths) {
+                $snapshot[$path] = [PSCustomObject]@{
+                    Sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+                    Sddl = (Get-Acl -LiteralPath $path -ErrorAction Stop).Sddl
+                }
+            }
+            return $snapshot
+        }.GetNewClosure()
     }
     $issue124RestoreMarker = Join-Path $fixtureRoot 'unexpected-issue124-restore'
     $issue124VerifyMarker = Join-Path $fixtureRoot 'unexpected-issue124-verify'
@@ -2072,56 +2083,77 @@ exit ([int]$operatorExitCode)
             [System.Collections.IDictionary]$Transaction,
             [Parameter(Mandatory = $true)][string]$StagedNetworkLabRoot
         )
-        foreach ($name in @(`
-            'windows_core_preimage_paths.ps1',`
-            'windows_idle_baseline_guard.ps1',`
-            'windows_legacy_state_transaction.ps1',`
-            'windows_idle_transaction.ps1',`
-            'windows_idle_capture_operator.ps1',`
-            'windows_idle_target_runtime.ps1'`
-        )) { . (Join-Path $StagedNetworkLabRoot $name) }
-        $callbackFunctions = Get-CvrIdleCallbackFunctionContext
-        if ($Transaction.CallbackFunctionOverrides -is [System.Collections.IDictionary]) {
-            foreach ($functionName in $Transaction.CallbackFunctionOverrides.Keys) {
-                if ([string]$functionName -notmatch '^[A-Za-z][A-Za-z0-9-]{0,127}$' -or
-                    $Transaction.CallbackFunctionOverrides[$functionName] -isnot [scriptblock]) {
-                    throw 'Synthetic callback override is invalid.'
-                }
-                $callbackFunctions[[string]$functionName] = $Transaction.CallbackFunctionOverrides[$functionName]
-            }
-        }
-        $Transaction.CallbackFunctions = $callbackFunctions
-        if ($Transaction.CallbackState -is [System.Collections.IDictionary]) {
-            $Transaction.CallbackState['CallbackFunctions'] = $callbackFunctions
-            $nativeExceptionFactory = $callbackFunctions['New-CvrNativeProcessException']
-            if ($nativeExceptionFactory -is [scriptblock]) {
-                $callbackState = $Transaction.CallbackState
-                $callbackFunctions['New-CvrNativeProcessException'] = {
-                    param(
-                        [string]$Role,
-                        [string]$Reason,
-                        [bool]$TreeStopped,
-                        [bool]$TimedOut,
-                        [Nullable[int]]$ExitCode = $null,
-                        [long]$ElapsedMilliseconds = 0
-                    )
-                    $exception = & $nativeExceptionFactory -Role $Role -Reason $Reason -TreeStopped $TreeStopped -TimedOut $TimedOut -ExitCode $ExitCode -ElapsedMilliseconds $ElapsedMilliseconds
-                    if ($Role -ceq 'sc-stop' -and $Reason -ceq 'runner-stop-unconfirmed') {
-                        $callbackState['CreatedStopException'] = $exception
+        $moduleName = 'CvrIssue124IsolatedScope'
+        $module = New-Module -Name $moduleName -ArgumentList @($StagedNetworkLabRoot, $PSScriptRoot) -ScriptBlock {
+            param([string]$StagedNetworkLabRoot, [string]$TestSourceRoot)
+            $script:stagedNetworkLabRoot = $StagedNetworkLabRoot
+            $script:testSourceRoot = $TestSourceRoot
+            function InvokeStagedPreflightTransaction {
+                param([System.Collections.IDictionary]$Transaction)
+                . (Join-Path $script:testSourceRoot 'windows_native_waits.ps1')
+                foreach ($name in @(
+                    'windows_core_preimage_paths.ps1',
+                    'windows_idle_baseline_guard.ps1',
+                    'windows_legacy_state_transaction.ps1',
+                    'windows_idle_transaction.ps1',
+                    'windows_idle_capture_operator.ps1',
+                    'windows_idle_target_runtime.ps1'
+                )) { . (Join-Path $script:stagedNetworkLabRoot $name) }
+                . (Join-Path $script:testSourceRoot 'windows_idle_preflight_target_operator.ps1')
+                $callbackFunctions = Get-CvrIdleCallbackFunctionContext
+                if ($Transaction.CallbackFunctionOverrides -is [System.Collections.IDictionary]) {
+                    foreach ($functionName in $Transaction.CallbackFunctionOverrides.Keys) {
+                        if ([string]$functionName -notmatch '^[A-Za-z][A-Za-z0-9-]{0,127}$' -or
+                            $Transaction.CallbackFunctionOverrides[$functionName] -isnot [scriptblock]) {
+                            throw 'Synthetic callback override is invalid.'
+                        }
+                        $callbackFunctions[[string]$functionName] = $Transaction.CallbackFunctionOverrides[$functionName]
                     }
-                    return $exception
-                }.GetNewClosure()
+                }
+                $Transaction.CallbackFunctions = $callbackFunctions
+                if ($Transaction.CallbackState -is [System.Collections.IDictionary]) {
+                    $Transaction.CallbackState['CallbackFunctions'] = $callbackFunctions
+                    if ($Transaction.CallbackState.Contains('LegacyFixture')) {
+                        $script:legacyStateFixture = $Transaction.CallbackState['LegacyFixture']
+                    }
+                    $nativeExceptionFactory = $callbackFunctions['New-CvrNativeProcessException']
+                    if ($nativeExceptionFactory -is [scriptblock]) {
+                        $callbackState = $Transaction.CallbackState
+                        $callbackFunctions['New-CvrNativeProcessException'] = {
+                            param(
+                                [string]$Role,
+                                [string]$Reason,
+                                [bool]$TreeStopped,
+                                [bool]$TimedOut,
+                                [Nullable[int]]$ExitCode = $null,
+                                [long]$ElapsedMilliseconds = 0
+                            )
+                            $exception = & $nativeExceptionFactory -Role $Role -Reason $Reason -TreeStopped $TreeStopped -TimedOut $TimedOut -ExitCode $ExitCode -ElapsedMilliseconds $ElapsedMilliseconds
+                            if ($Role -ceq 'sc-stop' -and $Reason -ceq 'runner-stop-unconfirmed') {
+                                $callbackState['CreatedStopException'] = $exception
+                            }
+                            return $exception
+                        }.GetNewClosure()
+                    }
+                }
+                if (-not $callbackFunctions.Contains('Assert-CvrIdleTargetCapture')) { throw 'Stage callback context omitted capture assertion.' }
+                $operatorTransaction = @{}
+                foreach ($transactionKey in $Transaction.Keys) {
+                    if ([string]$transactionKey -cne 'CallbackFunctionOverrides' -and
+                        [string]$transactionKey -cne 'CallbackState') {
+                        $operatorTransaction[[string]$transactionKey] = $Transaction[$transactionKey]
+                    }
+                }
+                return Invoke-CvrIdlePreflightTargetTransaction @operatorTransaction
             }
+            Export-ModuleMember -Function InvokeStagedPreflightTransaction
         }
-        if (-not $callbackFunctions.Contains('Assert-CvrIdleTargetCapture')) { throw 'Stage callback context omitted capture assertion.' }
-        $operatorTransaction = @{}
-        foreach ($transactionKey in $Transaction.Keys) {
-            if ([string]$transactionKey -cne 'CallbackFunctionOverrides' -and
-                [string]$transactionKey -cne 'CallbackState') {
-                $operatorTransaction[[string]$transactionKey] = $Transaction[$transactionKey]
-            }
+        try {
+            $moduleApi = Import-Module -ModuleInfo $module -AsCustomObject -Force -ErrorAction Stop
+            return $moduleApi.InvokeStagedPreflightTransaction($Transaction)
+        } finally {
+            Remove-Module -Name $moduleName -Force -ErrorAction SilentlyContinue
         }
-        return Invoke-CvrIdlePreflightTargetTransaction @operatorTransaction
     }
     $captureAssertFunction = 'Function:\Assert-CvrIdleTargetCapture'
     if (-not (Test-Path -LiteralPath $captureAssertFunction)) { throw 'Scope fixture could not find the shared capture assertion.' }
@@ -2212,9 +2244,174 @@ exit ([int]$operatorExitCode)
         Assert-PreflightTestSnapshot $issue124Before $issue124Targets
         Assert-CvrLegacyState -Expected $legacyFixture.state -Phase 'issue 124 wrapper fixture cleanup'
     }
+    # Issue 124: a typed recovery installer refusal must stop before the next restore operation.
+    $installerRestoreState = @{
+        ActionCalls = 0
+        InstallerCalls = 0
+        NextOperationCalls = 0
+        RestoreCalls = 0
+        VerifyCalls = 0
+        ObservedException = $null
+        ExpectedException = $null
+        OrdinaryErrorCount = 0
+        OrdinaryErrorType = '<none>'
+        TypedErrorCount = 0
+    }
+    $installerRestoreState.ExpectedException = New-CvrNativeProcessException -Role 'installer-2.5.8' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false
+    $installerRestoreTransaction = @{}
+    foreach ($transactionKey in $issue124Transaction.Keys) { $installerRestoreTransaction[$transactionKey] = $issue124Transaction[$transactionKey] }
+    $installerRestoreTransaction.CallbackState = $installerRestoreState
+    $installerRestoreTransaction.ActionScript = {
+        param($context)
+        $installerRestoreState.ActionCalls++
+        return [PSCustomObject]@{ result='synthetic-action-complete' }
+    }.GetNewClosure()
+    $installerRestoreTransaction.RestoreScript = {
+        param($context, $actionResult)
+        $installerRestoreState.RestoreCalls++
+        $ordinaryErrors = [Collections.Generic.List[string]]::new()
+        $ordinaryInstallerScript = { throw 'Synthetic ordinary installer failure.' }
+        $null = Invoke-CvrIdleRecoveryInstallerAttempt -InstallerScript $ordinaryInstallerScript -RestoreErrors $ordinaryErrors
+        $installerRestoreState.OrdinaryErrorCount = $ordinaryErrors.Count
+        if ($ordinaryErrors.Count -gt 0) { $installerRestoreState.OrdinaryErrorType = [string]$ordinaryErrors[0] }
+        $typedErrors = [Collections.Generic.List[string]]::new()
+        $typedInstallerScript = {
+            $installerRestoreState.InstallerCalls++
+            throw $installerRestoreState.ExpectedException
+        }.GetNewClosure()
+        try {
+            $null = Invoke-CvrIdleRecoveryInstallerAttempt -InstallerScript $typedInstallerScript -RestoreErrors $typedErrors
+        } catch {
+            $installerRestoreState.ObservedException = $_.Exception.GetBaseException()
+            $installerRestoreState.TypedErrorCount = $typedErrors.Count
+            throw
+        }
+        $installerRestoreState.TypedErrorCount = $typedErrors.Count
+        $installerRestoreState.NextOperationCalls++
+        return 'synthetic-installer-recovery'
+    }.GetNewClosure()
+    $installerRestoreTransaction.VerifyScript = {
+        param($context, $restoreResult, $actionResult)
+        $installerRestoreState.VerifyCalls++
+        return [bool]$true
+    }.GetNewClosure()
+    $installerRestoreResult = $null
+    $installerRestoreCallError = $null
+    try { $installerRestoreResult = Invoke-PreflightTransactionInStageScope -Transaction $installerRestoreTransaction -StagedNetworkLabRoot $networkLabStageRoot }
+    catch { $installerRestoreCallError = $_.Exception.GetBaseException() }
+    $installerExceptionPreserved = [object]::ReferenceEquals($installerRestoreState.ObservedException, $installerRestoreState.ExpectedException)
+    $installerOrdinaryRestorePreserved = $installerRestoreState.OrdinaryErrorCount -eq 1 -and $installerRestoreState.OrdinaryErrorType -ceq 'installer:RuntimeException'
+    $installerNoDependentOperation = $installerRestoreState.NextOperationCalls -eq 0 -and $installerRestoreState.VerifyCalls -eq 0 -and $installerRestoreState.TypedErrorCount -eq 0
+    $installerRestorePass = (
+        $installerRestoreResult -and
+        $installerRestoreResult.status -ceq 'RESTORE_FAILED' -and
+        [string]$installerRestoreResult.restoreErrorType -ceq 'CvrNativeProcessException' -and
+        $installerExceptionPreserved -and
+        $installerOrdinaryRestorePreserved -and
+        $installerNoDependentOperation -and
+        $installerRestoreState.InstallerCalls -eq 1
+    )
+    Write-Host ('STCVRC_CASE issue=124 case=recovery-installer-stop-refusal result={0} typedError={1} nextOperations={2} restoreCalls={3} verifyCalls={4} ordinaryRestore={5} typePreserved={6} callError={7}' -f
+        $(if ($installerRestorePass) { 'PASS' } else { 'FAIL' }),
+        $(if ($installerRestoreState.ObservedException) { $installerRestoreState.ObservedException.GetType().Name } else { '<none>' }),
+        $installerRestoreState.NextOperationCalls,$installerRestoreState.RestoreCalls,$installerRestoreState.VerifyCalls,
+        $installerOrdinaryRestorePreserved,$installerExceptionPreserved,
+        $(if ($installerRestoreCallError) { $installerRestoreCallError.GetType().Name } else { '<none>' })
+    )
+
+    # Issue 124: a typed service-core helper stop refusal must survive the legacy rollback wrapper.
+    $coreHelperState = @{
+        ActionCalls = 0
+        RuntimeJobCalls = 0
+        RuntimeJobRole = '<none>'
+        RestoreCalls = 0
+        VerifyCalls = 0
+        ObservedException = $null
+        LegacyFixture = $legacyFixture
+        CorePairPreimage = $operatorCaptureReceipt.corePair
+        ExpectedException = $null
+    }
+    $coreHelperState.ExpectedException = New-CvrNativeProcessException -Role 'helper-2.5.8' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false
+    $coreHelperOverrides = @{
+        'Get-CvrRuntimeServiceRecord' = { return $null }.GetNewClosure()
+        'Get-CvrRuntimeCurrentProcessOwner' = { return $null }.GetNewClosure()
+        'Get-CvrRuntimeProcessSnapshot' = { return @() }.GetNewClosure()
+        'Get-CvrCorePairPreimage' = {
+            param([string]$InstallDirectory, [string]$BackupRoot)
+            return $coreHelperState.CorePairPreimage
+        }.GetNewClosure()
+        'Invoke-CvrRuntimeJob' = {
+            param([string]$Role, [string[]]$InstallerArguments = @(), [string]$CorePath, [string]$CoreSha256)
+            $coreHelperState.RuntimeJobCalls++
+            $coreHelperState.RuntimeJobRole = [string]$Role
+            if ($Role -ceq 'helper-2.5.8-core') { throw $coreHelperState.ExpectedException }
+            throw 'Unexpected synthetic runtime job.'
+        }.GetNewClosure()
+    }
+    $coreHelperTransaction = @{}
+    foreach ($transactionKey in $issue124Transaction.Keys) { $coreHelperTransaction[$transactionKey] = $issue124Transaction[$transactionKey] }
+    $coreHelperTransaction.CallbackFunctionOverrides = $coreHelperOverrides
+    $coreHelperTransaction.CallbackState = $coreHelperState
+    $coreHelperTransaction.ActionScript = {
+        param($context)
+        $coreHelperState.ActionCalls++
+        $null = Initialize-CvrIdleTargetRuntime -Context $context -ExpectedCandidateGuiSha256 ([string]$expectedPins.gui258) -ExpectedCandidateServiceExeSha256 ([string]$candidateServiceSha)
+        try {
+            $null = Invoke-CvrStateTransaction -Phase 'issue 124 core-helper refusal' -HelperVersion '2.5.8' -InstallDirectory $installDirectory -PreserveCorePair -Action {
+                throw 'Synthetic ordinary action failure before core rollback.'
+            }
+        } catch {
+            $coreHelperState.ObservedException = $_.Exception.GetBaseException()
+            throw
+        }
+        throw 'Synthetic typed core-helper refusal unexpectedly returned.'
+    }.GetNewClosure()
+    $coreHelperTransaction.RestoreScript = {
+        param($context, $actionResult)
+        $coreHelperState.RestoreCalls++
+        return 'unexpected-core-helper-restore'
+    }.GetNewClosure()
+    $coreHelperTransaction.VerifyScript = {
+        param($context, $restoreResult, $actionResult)
+        $coreHelperState.VerifyCalls++
+        return [bool]$true
+    }.GetNewClosure()
+    $coreHelperBefore = Get-PreflightTestSnapshot -Paths $issue124Targets
+    $coreHelperResult = $null
+    $coreHelperCallError = $null
+    try { $coreHelperResult = Invoke-PreflightTransactionInStageScope -Transaction $coreHelperTransaction -StagedNetworkLabRoot $networkLabStageRoot }
+    catch { $coreHelperCallError = $_.Exception.GetBaseException() }
+    $coreHelperAfter = Get-PreflightTestSnapshot -Paths $issue124Targets
+    $coreHelperStatePreserved = $true
+    foreach ($path in $issue124Targets) {
+        if ($coreHelperBefore[$path].Sha256 -cne $coreHelperAfter[$path].Sha256 -or
+            $coreHelperBefore[$path].Sddl -cne $coreHelperAfter[$path].Sddl) { $coreHelperStatePreserved = $false }
+    }
+    $coreHelperExceptionPreserved = [object]::ReferenceEquals($coreHelperState.ObservedException, $coreHelperState.ExpectedException)
+    $coreHelperNoDependentOperation = $coreHelperState.RestoreCalls -eq 0 -and $coreHelperState.VerifyCalls -eq 0
+    $coreHelperPass = (
+        $coreHelperResult -and
+        $coreHelperResult.status -ceq 'RESTORE_FAILED' -and
+        $coreHelperResult.actionErrorType -ceq 'CvrNativeProcessException' -and
+        $coreHelperResult.actionFailurePhase -ceq 'action' -and
+        $coreHelperExceptionPreserved -and
+        $coreHelperState.RuntimeJobCalls -eq 1 -and
+        $coreHelperState.RuntimeJobRole -ceq 'helper-2.5.8-core' -and
+        $coreHelperNoDependentOperation -and
+        $coreHelperStatePreserved
+    )
+    Write-Host ('STCVRC_CASE issue=124 case=legacy-core-helper-stop-refusal result={0} actionType={1} helperRole={2} helperCalls={3} restoreCalls={4} verifyCalls={5} typePreserved={6} statePreserved={7} callError={8}' -f
+        $(if ($coreHelperPass) { 'PASS' } else { 'FAIL' }),
+        $(if ($coreHelperResult) { $coreHelperResult.actionErrorType } else { '<none>' }),
+        $coreHelperState.RuntimeJobRole,$coreHelperState.RuntimeJobCalls,$coreHelperState.RestoreCalls,$coreHelperState.VerifyCalls,
+        $coreHelperExceptionPreserved,$coreHelperStatePreserved,
+        $(if ($coreHelperCallError) { $coreHelperCallError.GetType().Name } else { '<none>' })
+    )
+
     Remove-CvrSyntheticLegacyPreimage -Fixture $legacyFixture
     $legacyFixture = $null
     $script:legacyStateFixture = $null
+    Assert-PreflightTest ($installerRestorePass -and $coreHelperPass) 'Typed recovery installer or legacy core-helper stop refusal was lost or allowed dependent restore work.'
 
     # Issue 124: exercise the staged transaction helpers with a typed, unconfirmed stop.
     $stagedTransactionFiles124 = @(

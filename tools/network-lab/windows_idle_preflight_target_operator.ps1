@@ -245,6 +245,17 @@ function Invoke-CvrIdleStoppedMutation {
     Invoke-CvrIdleCallback -Callback $MutationScript -FunctionContext $CallbackFunctions -Arguments $MutationArguments
 }
 
+function Invoke-CvrIdleRecoveryInstallerAttempt {
+    param(
+        [Parameter(Mandatory)][scriptblock]$InstallerScript,
+        [Parameter(Mandatory)][Collections.Generic.List[string]]$RestoreErrors
+    )
+    try { return & $InstallerScript } catch {
+        $installerError = $_.Exception.GetBaseException()
+        $RestoreErrors.Add('installer:' + $installerError.GetType().Name)
+    }
+}
+
 function Invoke-CvrIdlePreflightTargetAcceptance {
     [CmdletBinding()]
     param(
@@ -494,11 +505,13 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
             $progressState.RestoreStep = 'restore-stop-before-installer'
             $installRestore = {
                 param($restoreProgressState)
-                try {
-                    $restoreProgressState.RestoreStep = 'restore-install-2-5-8'
+                $restoreProgressState.RestoreStep = 'restore-install-2.5.8'
+                $installerScript = {
                     $installRecovered = Invoke-CvrInstaller -Version '2.5.8' -Arguments @('/S','/P','/UPDATE','/NS') -PreserveCorePair
                     if ([IO.Path]::GetFullPath($installRecovered) -ine $installDirectory) { throw 'install-directory' }
-                } catch { $restoreErrors.Add('installer:' + $_.Exception.GetBaseException().GetType().Name) }
+                    return $installRecovered
+                }.GetNewClosure()
+                $null = Invoke-CvrIdleRecoveryInstallerAttempt -InstallerScript $installerScript -RestoreErrors $restoreErrors
             }.GetNewClosure()
             $null = Invoke-CvrIdleStoppedMutation -StopScript $stopScript -MutationScript $installRestore -CallbackFunctions $callbackFunctions -MutationArguments @($progressState)
 
