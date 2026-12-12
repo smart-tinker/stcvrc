@@ -47,6 +47,55 @@ $stateHelperPath = Join-Path $PSScriptRoot 'windows_idle_service_state.ps1'
 if (-not (Test-Path -LiteralPath $stateHelperPath -PathType Leaf)) { throw 'Synthetic idle-service state helper is missing.' }
 . $stateHelperPath
 
+function Assert-CvrFixtureJsonNumberLexemes {
+    $factoryTypeName = 'System.Runtime.Serialization.Json.JsonReaderWriterFactory'
+    if ($null -eq ($factoryTypeName -as [type])) {
+        foreach ($assemblyName in @('System.Runtime.Serialization', 'System.Runtime.Serialization.Json')) {
+            try { Add-Type -AssemblyName $assemblyName -ErrorAction Stop } catch { }
+            if ($null -ne ($factoryTypeName -as [type])) { break }
+        }
+    }
+    if ($null -eq ($factoryTypeName -as [type])) { throw 'Synthetic raw JSON number parser is unavailable.' }
+
+    $examples = @(
+        [PSCustomObject]@{ Field='generation'; Json='{"core_should_be_running":false,"generation":1.0,"updated_at":1}' }
+        [PSCustomObject]@{ Field='max_log_size'; Json='{"core_should_be_running":false,"last_writer_config":{"directory":"synthetic-logs","max_log_size":1.0,"max_log_files":1},"generation":1,"updated_at":1}' }
+        [PSCustomObject]@{ Field='max_log_size'; Json='{"core_should_be_running":false,"last_clash_config":{"core_config":{"core_path":"synthetic-core","core_ipc_path":"synthetic-ipc","config_path":"synthetic-config","config_dir":"synthetic-config-dir"},"log_config":{"directory":"synthetic-logs","max_log_size":1.0,"max_log_files":1}},"generation":1,"updated_at":1}' }
+    )
+    $encoding = [System.Text.UTF8Encoding]::new($false, $true)
+    foreach ($example in $examples) {
+        $bytes = $encoding.GetBytes($example.Json)
+        $reader = $null
+        try {
+            $quotas = [System.Xml.XmlDictionaryReaderQuotas]::new()
+            $quotas.MaxDepth = 32
+            $quotas.MaxStringContentLength = 65536
+            $quotas.MaxArrayLength = 4096
+            $quotas.MaxBytesPerRead = 4096
+            $quotas.MaxNameTableCharCount = 16384
+            $reader = [System.Runtime.Serialization.Json.JsonReaderWriterFactory]::CreateJsonReader($bytes, 0, $bytes.Length, $encoding, $quotas, $null)
+            $document = [System.Xml.XmlDocument]::new()
+            $document.XmlResolver = $null
+            $document.Load($reader)
+        } catch {
+            throw 'Synthetic raw JSON number token could not be parsed.'
+        } finally {
+            if ($null -ne $reader) { $reader.Close() }
+        }
+        $numberNodes = @($document.GetElementsByTagName($example.Field))
+        if ($numberNodes.Count -ne 1) { throw 'Synthetic raw JSON number token was not found exactly once.' }
+        $numberNode = $numberNodes[0]
+        if ($numberNode.GetAttribute('type') -cne 'number' -or
+            [string]$numberNode.InnerText -cne '1.0' -or
+            (Test-CvrIdleServiceJsonU64NumberElement -Element $numberNode)) {
+            throw 'Synthetic raw JSON number token type or lexeme was not preserved.'
+        }
+    }
+    Write-Output 'PASS: raw desired and retained-writer u64 tokens are type=number and keep their exact lexemes.'
+}
+
+Assert-CvrFixtureJsonNumberLexemes
+
 $script:fixtureSddl = 'D:P(A;;FA;;;SY)(A;;FA;;;BA)'
 $script:helperCalls = 0
 $script:serviceReads = 0

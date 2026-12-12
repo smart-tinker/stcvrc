@@ -47,7 +47,9 @@ function Test-CvrIdleServiceJsonSchemaPreflight {
             $isDocumentRoot = $node.ParentNode -is [System.Xml.XmlDocument]
             $isWriterConfig = $false
             if ($StateKind -ceq 'DesiredState') {
-                $isWriterConfig = ($node.LocalName -ceq 'last_writer_config' -and $isDocumentRoot) -or
+                $isWriterConfig = ($node.LocalName -ceq 'last_writer_config' -and
+                $node.ParentNode -is [System.Xml.XmlElement] -and
+                $node.ParentNode.ParentNode -is [System.Xml.XmlDocument]) -or
                     ($node.LocalName -ceq 'log_config' -and
                         $node.ParentNode -is [System.Xml.XmlElement] -and
                         $node.ParentNode.LocalName -ceq 'last_clash_config' -and
