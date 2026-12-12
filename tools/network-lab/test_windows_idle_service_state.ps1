@@ -7,18 +7,30 @@ if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
 $tokens = $null
 $parseErrors = $null
 $installerAst = [System.Management.Automation.Language.Parser]::ParseFile($installerPath, [ref]$tokens, [ref]$parseErrors)
-if ($parseErrors.Count -gt 0) {
-    throw 'Synthetic idle-service test cannot parse the installer source.'
-}
 $installFunctions = @($installerAst.FindAll({
     param($node)
     $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
         $node.Name -ceq 'Install-CvrIdleService'
 }, $true))
 if ($installFunctions.Count -ne 1) {
-    throw 'Synthetic idle-service test cannot find the production install function.'
+    throw 'Synthetic idle-service test cannot find the production install function in the source AST.'
 }
-. ([ScriptBlock]::Create($installFunctions[0].Extent.Text))
+$installFunctionText = [string]$installFunctions[0].Extent.Text
+$functionTokens = $null
+$functionParseErrors = $null
+$functionAst = [System.Management.Automation.Language.Parser]::ParseInput($installFunctionText, [ref]$functionTokens, [ref]$functionParseErrors)
+if ($functionParseErrors.Count -gt 0 -or $null -eq $functionAst) {
+    throw 'Synthetic idle-service test cannot parse the extracted production install function in PowerShell 5.1.'
+}
+$parsedInstallFunctions = @($functionAst.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -ceq 'Install-CvrIdleService'
+}, $true))
+if ($parsedInstallFunctions.Count -ne 1) {
+    throw 'Synthetic idle-service test did not isolate exactly one production install function.'
+}
+. ([ScriptBlock]::Create($installFunctionText))
 
 $script:fixtureSddl = 'D:P(A;;FA;;;SY)(A;;FA;;;BA)'
 $script:helperCalls = 0
