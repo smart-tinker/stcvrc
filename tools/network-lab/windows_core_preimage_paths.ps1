@@ -26,6 +26,18 @@ function Get-CvrByteArraySha256 {
     } finally { $sha.Dispose() }
 }
 
+function Get-CvrFileSha256 {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$LiteralPath)
+    $stream = [IO.File]::Open($LiteralPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+        } finally { $sha.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
 function Save-CvrCorePreimageBackup {
     [CmdletBinding()]
     param(

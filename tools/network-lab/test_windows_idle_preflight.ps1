@@ -1,6 +1,8 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'windows_core_preimage_paths.ps1')
 . (Join-Path $PSScriptRoot 'windows_idle_baseline_guard.ps1')
+. (Join-Path $PSScriptRoot 'windows_legacy_state_transaction.ps1')
+. (Join-Path $PSScriptRoot 'windows_native_waits.ps1')
 . (Join-Path $PSScriptRoot 'windows_idle_transaction.ps1')
 
 function Assert-PreflightTest([bool]$Condition, [string]$Message) {
@@ -425,8 +427,20 @@ $localRoot = Join-Path $packageRoot 'local'
 $stageFilesRoot = Join-Path $packageRoot 'pins'
 $payloadRoot = Join-Path $packageRoot 'payload'
 $targetIdentity = 'stcvrc-ci-synthetic-preflight'
+$originalAppData = $env:APPDATA
+$originalProgramData = $env:ProgramData
+$originalProgramFiles = $env:ProgramFiles
+$legacyFixture = $null
 try {
     New-PreflightTestDirectory $fixtureRoot
+    $env:APPDATA = Join-Path $fixtureRoot 'appdata'
+    New-PreflightTestDirectory $env:APPDATA
+    $env:ProgramData = Join-Path $fixtureRoot 'program-data'
+    $serviceExeDirectory = Join-Path (Join-Path $env:ProgramData 'clash-verge-service') 'bin'
+    New-PreflightTestDirectory $env:ProgramData
+    New-PreflightTestDirectory (Join-Path $env:ProgramData 'clash-verge-service')
+    New-PreflightTestDirectory $serviceExeDirectory
+    $legacyFixture = New-CvrSyntheticLegacyPreimage
     New-PreflightTestDirectory $packageRoot
     New-PreflightTestDirectory $toolsStageRoot
     New-PreflightTestDirectory $networkLabStageRoot
@@ -444,6 +458,7 @@ try {
         recoveryHelper = [byte[]]@(2, 7, 6, 1)
     }
     $pinPaths = [ordered]@{}
+    $stagePinPaths = [ordered]@{}
     $manifestEntries = @()
     $pinFileNames = @{
         gui258 = 'Clash Verge.exe'
@@ -466,6 +481,7 @@ try {
         }
         Write-PreflightTestFile -Path $path -Bytes $pinBytes[$name] -Protected
         $pinPaths[$name] = $path
+        $stagePinPaths[$name] = $path
         $manifestEntries += [ordered]@{
             path = $archivePath
             sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -481,7 +497,9 @@ try {
         'windows_native_waits.ps1',
         'windows_idle_target_runtime.ps1',
         'windows_idle_preflight_package_writer.ps1',
-        'windows_idle_preflight.ps1'
+        'windows_idle_preflight.ps1',
+        'windows_idle_preflight_target_operator.ps1',
+        'windows_idle_runtime_probes.ps1'
     )
     foreach ($name in $operatorStageFiles) {
         $sourcePath = Join-Path $PSScriptRoot $name
@@ -504,12 +522,18 @@ try {
     $serviceDirectory = Join-Path $fixtureRoot 'service-core'
     $null = New-Item -ItemType Directory -Path $programFilesDirectory -ErrorAction Stop
     $null = New-Item -ItemType Directory -Path $serviceDirectory -ErrorAction Stop
+    $guiPath = Join-Path $programFilesDirectory 'Clash Verge.exe'
+    $serviceExePath = Join-Path $serviceExeDirectory 'clash-verge-service.exe'
+    Write-PreflightTestFile -Path $guiPath -Bytes $pinBytes.gui258 -Protected
+    Write-PreflightTestFile -Path $serviceExePath -Bytes $pinBytes.serviceExe258 -Protected
+    $pinPaths.gui258 = $guiPath
+    $pinPaths.serviceExe258 = $serviceExePath
     $programFilesPath = Join-Path $programFilesDirectory 'verge-mihomo.exe'
     $serviceCorePath = Join-Path $serviceDirectory 'verge-mihomo.exe'
     [IO.File]::WriteAllBytes($programFilesPath, [byte[]]@(2, 5, 8, 4))
     [IO.File]::WriteAllBytes($serviceCorePath, [byte[]]@(2, 5, 8, 5))
-    $programFilesBackup = Save-CvrCorePreimageBackup -Root $fixtureRoot -Label 'program-files' -SourcePath $programFilesPath -ExpectedSha256 (Get-FileHash -LiteralPath $programFilesPath -Algorithm SHA256).Hash
-    $serviceBackup = Save-CvrCorePreimageBackup -Root $fixtureRoot -Label 'service' -SourcePath $serviceCorePath -ExpectedSha256 (Get-FileHash -LiteralPath $serviceCorePath -Algorithm SHA256).Hash
+    $programFilesBackup = Save-CvrCorePreimageBackup -Root $localRoot -Label 'program-files' -SourcePath $programFilesPath -ExpectedSha256 (Get-FileHash -LiteralPath $programFilesPath -Algorithm SHA256).Hash
+    $serviceBackup = Save-CvrCorePreimageBackup -Root $localRoot -Label 'service' -SourcePath $serviceCorePath -ExpectedSha256 (Get-FileHash -LiteralPath $serviceCorePath -Algorithm SHA256).Hash
     $programFilesSha = (Get-FileHash -LiteralPath $programFilesPath -Algorithm SHA256).Hash.ToLowerInvariant()
     $serviceSha = (Get-FileHash -LiteralPath $serviceCorePath -Algorithm SHA256).Hash.ToLowerInvariant()
 
@@ -539,6 +563,8 @@ try {
     $serviceAcl = Get-Acl -LiteralPath $serviceCorePath
     $capture = [PSCustomObject]@{
         targetIdentity = $targetIdentity
+        installDirectory = $programFilesDirectory
+        guiSha256 = $expectedPins.gui258
         capturedAtUtc = [DateTime]::UtcNow
         coreShouldBeRunning = [bool]$false
         idleObservation = @{
@@ -577,6 +603,27 @@ try {
         $entry = $capture.corePair[$role]
         $entry.acl = [ordered]@{ Sddl = [string]$entry.sddl }
     }
+    $legacyForCapture = [ordered]@{
+        files = @($legacyFixture.state.files | ForEach-Object {
+            [ordered]@{ path=[string]$_.path; present=[bool]$_.present; bytes=$_.bytes; sddl=$_.sddl }
+        })
+        registry = @($legacyFixture.state.registry | ForEach-Object {
+            [ordered]@{ hive=[string]$_.hive; name=[string]$_.name; present=[bool]$_.present; kind=$_.kind; data=$_.data }
+        })
+    }
+    $capture | Add-Member -MemberType NoteProperty -Name 'rollbackState' -Value ([ordered]@{
+        schemaVersion = 1
+        installDirectory = $programFilesDirectory
+        gui = Save-CvrIdleFilePreimageBackup -Root $localRoot -Role 'gui' -SourcePath $guiPath -ExpectedDirectory $programFilesDirectory -ExpectedSha256 $expectedPins.gui258
+        serviceExe = Save-CvrIdleFilePreimageBackup -Root $localRoot -Role 'service-exe' -SourcePath $serviceExePath -ExpectedDirectory $serviceExeDirectory -ExpectedSha256 $expectedPins.serviceExe258
+        legacyState = $legacyForCapture
+        observer = [ordered]@{
+            ownerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            sessionId = [int][Diagnostics.Process]::GetCurrentProcess().SessionId
+            serviceAccountSid = 'S-1-5-18'
+            serviceProcessId = 8101
+        }
+    })
     $capture.capturedAtUtc = $capture.capturedAtUtc.ToString('o')
     $writerRequest = [ordered]@{
         Capture = $capture
@@ -592,6 +639,7 @@ try {
     $seedCapture = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $capture -Depth 20 -Compress) -ErrorAction Stop
     $null = $seedCapture.PSObject.Properties.Remove('capturedAtUtc')
     $null = $seedCapture.PSObject.Properties.Remove('idleObservation')
+    $null = $seedCapture.PSObject.Properties.Remove('rollbackState')
     $seedRequest = [ordered]@{
         Capture = $seedCapture
         ExpectedTargetIdentity = $targetIdentity
@@ -673,8 +721,9 @@ exit ([int]$operatorExitCode)
     Write-PreflightTestFile -Path $bootstrapPath -Bytes ([Text.UTF8Encoding]::new($false, $true).GetBytes($bootstrapSource)) -Protected
     $operatorTrackedPaths = @(
         $manifestPath, $programFilesPath, $serviceCorePath,
-        $programFilesBackup.backup, $serviceBackup.backup, $seedPath
-    ) + @($pinPaths.Values) + @($operatorStageFiles | ForEach-Object { Join-Path $networkLabStageRoot $_ })
+        $programFilesBackup.backup, $serviceBackup.backup,
+        $capture.rollbackState.gui.backup, $capture.rollbackState.serviceExe.backup, $seedPath
+    ) + @($pinPaths.Values) + @($stagePinPaths.Values) + @($operatorStageFiles | ForEach-Object { Join-Path $networkLabStageRoot $_ })
     $operatorInputSnapshot = Get-PreflightTestSnapshot -Paths $operatorTrackedPaths
 
     function New-CaptureOperatorScenario(
@@ -976,8 +1025,9 @@ exit ([int]$operatorExitCode)
     $scriptPath = Join-Path $PSScriptRoot 'windows_idle_preflight.ps1'
     $trackedPaths = @(
         $manifestPath, $programFilesPath, $serviceCorePath,
-        $programFilesBackup.backup, $serviceBackup.backup
-    ) + @($pinPaths.Values) + @($captureResult.ReceiptPath, $plan.PlanPath)
+        $programFilesBackup.backup, $serviceBackup.backup,
+        $capture.rollbackState.gui.backup, $capture.rollbackState.serviceExe.backup
+    ) + @($pinPaths.Values) + @($stagePinPaths.Values) + @($captureResult.ReceiptPath, $plan.PlanPath)
     $snapshot = Get-PreflightTestSnapshot -Paths $trackedPaths
     $firstPreflight = Invoke-PreflightTestCommand -ScriptPath $scriptPath -PlanPath $plan.PlanPath -PlanSha256 $plan.PlanSha256 -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -TimeoutSeconds 30
     Assert-PreflightReceipt -Invocation $firstPreflight -ExpectedResult 'PASS' -ExpectedExitCode 0 -ExpectedChildExitCode 0 -ExpectedTimedOut $false -StageRoot $stageRoot
@@ -1000,6 +1050,141 @@ exit ([int]$operatorExitCode)
     $timeoutPreflight = Invoke-PreflightTestCommand -ScriptPath $scriptPath -PlanPath $plan.PlanPath -PlanSha256 $plan.PlanSha256 -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -TimeoutSeconds 1 -SyntheticDelaySeconds 10
     Assert-PreflightReceipt -Invocation $timeoutPreflight -ExpectedResult 'TIMEOUT' -ExpectedExitCode 124 -ExpectedChildExitCode $null -ExpectedTimedOut $true -StageRoot $stageRoot
     Assert-PreflightTestSnapshot $snapshot $trackedPaths
+
+    # Issue 124: exercise the public staged transaction with real Capture, Plan, and Preflight receipts.
+    $operatorPreflightReceiptPath = Join-Path (Join-Path $localRoot ('preflight-idle-' + [string]$validOperatorResult.receiptId)) 'result.json'
+    $issue124Targets = @(`
+        $guiPath, $serviceExePath, $programFilesPath, $serviceCorePath,`
+        $operatorCaptureReceipt.rollbackState.gui.backup,`
+        $operatorCaptureReceipt.rollbackState.serviceExe.backup,`
+        $operatorCaptureReceipt.corePair.programFiles.backup,`
+        $operatorCaptureReceipt.corePair.service.backup`
+    ) + @($operatorCaptureReceipt.rollbackState.legacyState.files | Where-Object { $_.present } | ForEach-Object { [string]$_.path })
+    $issue124Before = Get-PreflightTestSnapshot -Paths $issue124Targets
+    $script:issue124ActionCalls = 0
+    $script:issue124RestoreCalls = 0
+    $script:issue124VerifyCalls = 0
+    $script:issue124ActionSnapshot = $null
+    $issue124RestoreMarker = Join-Path $fixtureRoot 'unexpected-issue124-restore'
+    $issue124VerifyMarker = Join-Path $fixtureRoot 'unexpected-issue124-verify'
+    $issue124RefreshObservation = {
+        param($freshCapture)
+        return [PSCustomObject]@{
+            SampledAtUtc = [DateTime]::UtcNow
+            Observation = $freshCapture.idleObservation
+            Observer = $freshCapture.rollbackState.observer
+        }
+    }.GetNewClosure()
+    $issue124Transaction = @{
+        CaptureReceiptPath = $operatorCaptureReceiptPath
+        PlanPath = $operatorPlanPath
+        PreflightReceiptPath = $operatorPreflightReceiptPath
+        ExpectedPlanSha256 = [string]$validOperatorResult.planSha256
+        ExpectedStageRoot = $stageRoot
+        ExpectedPackageManifestSha256 = $manifestSha256
+        ExpectedTargetIdentity = $targetIdentity
+        ExpectedPins = $expectedPins
+        RefreshObservationScript = $issue124RefreshObservation
+        ActionScript = {
+            param($context)
+            $script:issue124ActionCalls++
+            [IO.File]::WriteAllBytes($guiPath, [byte[]]@(9, 9, 9, 124))
+            $acl124 = Get-Acl -LiteralPath $guiPath -ErrorAction Stop
+            $sid124 = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-111111111-222222222-333333333-12401')
+            $rule124 = [Security.AccessControl.FileSystemAccessRule]::new(`
+                $sid124,`
+                [Security.AccessControl.FileSystemRights]::ReadAttributes,`
+                [Security.AccessControl.AccessControlType]::Allow`
+            )
+            $null = $acl124.AddAccessRule($rule124)
+            Set-Acl -LiteralPath $guiPath -AclObject $acl124 -ErrorAction Stop
+            $script:issue124ActionSnapshot = Get-PreflightTestSnapshot -Paths $issue124Targets
+            throw (New-CvrNativeProcessException -Role 'fixture-server' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $true)
+        }.GetNewClosure()
+        CandidateCheckScript = { return [bool]$true }
+        RestoreScript = {
+            param($context, $actionResult)
+            $script:issue124RestoreCalls++
+            [IO.File]::WriteAllText($issue124RestoreMarker, 'unexpected dependent restore')
+            return 'unexpected-restore'
+        }.GetNewClosure()
+        VerifyScript = {
+            param($context, $restoreResult, $actionResult)
+            $script:issue124VerifyCalls++
+            [IO.File]::WriteAllText($issue124VerifyMarker, 'unexpected dependent verify')
+            return [bool]$true
+        }.GetNewClosure()
+    }
+    function Invoke-PreflightTransactionInStageScope {
+        param(
+            [System.Collections.IDictionary]$Transaction,
+            [Parameter(Mandatory = $true)][string]$StagedNetworkLabRoot
+        )
+        foreach ($name in @(`
+            'windows_core_preimage_paths.ps1',`
+            'windows_idle_baseline_guard.ps1',`
+            'windows_legacy_state_transaction.ps1',`
+            'windows_idle_transaction.ps1',`
+            'windows_idle_capture_operator.ps1',`
+            'windows_idle_target_runtime.ps1'`
+        )) { . (Join-Path $StagedNetworkLabRoot $name) }
+        $Transaction.CallbackFunctions = Get-CvrIdleCallbackFunctionContext
+        if (-not $Transaction.CallbackFunctions.Contains('Assert-CvrIdleTargetCapture')) { throw 'Stage callback context omitted capture assertion.' }
+        return Invoke-CvrIdlePreflightTargetTransaction @Transaction
+    }
+    $captureAssertFunction = 'Function:\Assert-CvrIdleTargetCapture'
+    if (-not (Test-Path -LiteralPath $captureAssertFunction)) { throw 'Scope fixture could not find the shared capture assertion.' }
+    Remove-Item -LiteralPath $captureAssertFunction -ErrorAction Stop
+    $issue124Result = $null
+    $issue124CallError = $null
+    try {
+        try { $issue124Result = Invoke-PreflightTransactionInStageScope -Transaction $issue124Transaction -StagedNetworkLabRoot $networkLabStageRoot }
+        catch { $issue124CallError = $_.Exception }
+    } finally {
+        . (Join-Path $PSScriptRoot 'windows_idle_transaction.ps1')
+    }
+    if ($script:issue124ActionCalls -ne 1) {
+        throw 'Public issue 124 fixture failed before the action callback.'
+    }
+    $issue124After = Get-PreflightTestSnapshot -Paths $issue124Targets
+    $issue124StatePreserved = $true
+    foreach ($path in $issue124Targets) {
+        if ($script:issue124ActionSnapshot[$path].Sha256 -cne $issue124After[$path].Sha256 -or`
+            $script:issue124ActionSnapshot[$path].Sddl -cne $issue124After[$path].Sddl) { $issue124StatePreserved = $false }
+    }
+    $issue124RestoreMarkerExists = Test-Path -LiteralPath $issue124RestoreMarker
+    $issue124VerifyMarkerExists = Test-Path -LiteralPath $issue124VerifyMarker
+    $issue124SentinelChanged = (`
+        $script:issue124ActionSnapshot[$guiPath].Sha256 -cne $issue124Before[$guiPath].Sha256 -and`
+        $script:issue124ActionSnapshot[$guiPath].Sddl -cne $issue124Before[$guiPath].Sddl`
+    )
+    $issue124ErrorType = if ($issue124CallError) { $issue124CallError.GetBaseException().GetType().Name } else { $null }
+    $issue124Summary = 'status={0} actionType={1} callError={2} restoreCalls={3} verifyCalls={4} restoreMarker={5} verifyMarker={6} sentinelChanged={7} statePreserved={8}' -f`
+        $(if ($issue124Result) { $issue124Result.status } else { '<no-result>' }),`
+        $(if ($issue124Result) { $issue124Result.actionErrorType } else { '<none>' }),`
+        $issue124ErrorType,$script:issue124RestoreCalls,$script:issue124VerifyCalls,$issue124RestoreMarkerExists,$issue124VerifyMarkerExists,$issue124SentinelChanged,$issue124StatePreserved
+    Write-Host ('Issue 124 public transaction fixture: ' + $issue124Summary)
+    try {
+        Assert-PreflightTest (`
+            $issue124Result -and`
+            $issue124Result.status -ceq 'RESTORE_FAILED' -and`
+            $issue124Result.actionErrorType -ceq 'CvrNativeProcessException' -and`
+            $issue124Result.actionFailurePhase -ceq 'action' -and`
+            $script:issue124RestoreCalls -eq 0 -and`
+            $script:issue124VerifyCalls -eq 0 -and`
+            -not $issue124RestoreMarkerExists -and`
+            -not $issue124VerifyMarkerExists -and`
+            $issue124SentinelChanged -and`
+            $issue124StatePreserved`
+        ) ('Typed unconfirmed process stop did not suppress dependent restore/verify callbacks: ' + $issue124Summary)
+    } finally {
+        $null = Restore-CvrIdleFilePreimage -Entry $operatorCaptureReceipt.rollbackState.gui -Role 'gui' -ExpectedPath $guiPath -ExpectedLocalRoot $localRoot -ExpectedDirectory $programFilesDirectory -ExpectedSha256 $expectedPins.gui258
+        Assert-PreflightTestSnapshot $issue124Before $issue124Targets
+        Assert-CvrLegacyState -Expected $legacyFixture.state -Phase 'issue 124 wrapper fixture cleanup'
+    }
+    Remove-CvrSyntheticLegacyPreimage -Fixture $legacyFixture
+    $legacyFixture = $null
+    $script:legacyStateFixture = $null
 
     # Issue 124: exercise the staged transaction helpers with a typed, unconfirmed stop.
     $stagedTransactionFiles124 = @(
@@ -1207,8 +1392,18 @@ exit ([int]$operatorExitCode)
     if (-not $legacyStopPass124) { throw 'Staged typed-stop transaction behavior was not verified.' }
 
 } finally {
-    if (Test-Path -LiteralPath $fixtureRoot -PathType Container) {
-        Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction Stop
+    try {
+        if ($legacyFixture) { Remove-CvrSyntheticLegacyPreimage -Fixture $legacyFixture }
+    } finally {
+        try {
+            if (Test-Path -LiteralPath $fixtureRoot -PathType Container) {
+                Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction Stop
+            }
+        } finally {
+            $env:APPDATA = $originalAppData
+            $env:ProgramData = $originalProgramData
+            $env:ProgramFiles = $originalProgramFiles
+        }
     }
 }
-Write-Output 'Windows public Capture/Plan/Preflight and staged typed-stop transaction checks passed with synthetic owner, service, process, state, stage-pin, rollback, and cleanup inputs.'
+Write-Output 'Windows public Capture/Plan/Preflight, staged typed-stop transaction, and issue 124 public wrapper checks passed with synthetic owner, service, process, state, stage-pin, rollback, and cleanup inputs.'
