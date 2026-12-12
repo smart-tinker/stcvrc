@@ -1225,7 +1225,10 @@ $transactionBoundary116Root = $null
 $transactionBoundary116Counters = [PSCustomObject]@{stop=0;installer=0;coreRestore=0;legacyRestore=0;serviceInstall=0;verify=0}
 $transactionFunctions116 = @{}
 $transactionNames116 = @('Assert-CvrIdleBaseline','Stop-CvrRunnerRuntime','Invoke-CvrInstaller','Restore-CvrCorePairPreimage','Restore-CvrLegacyState','Install-CvrIdleService')
-$transactionNames116 += @('Invoke-CvrIdleTransaction','Invoke-NativePhase','Restore-CvrIdleTransaction')
+$transactionNames116 += @('Invoke-CvrIdleTransaction','Invoke-NativePhase','Restore-CvrIdleTransaction','Get-CvrIdleCallbackFunctionContext','Invoke-CvrIdleCallback')
+foreach ($functionName116 in $transactionNames116) {
+    $transactionFunctions116[$functionName116] = Get-Command -Name $functionName116 -CommandType Function -ErrorAction SilentlyContinue
+}
 $transactionInstallerPath116 = Join-Path $PSScriptRoot 'windows_install_update.ps1'
 $transactionHelperPath116 = Join-Path $PSScriptRoot 'windows_idle_transaction.ps1'
 $transactionInstallerText116 = [IO.File]::ReadAllText($transactionInstallerPath116,[Text.UTF8Encoding]::new($false,$true))
@@ -1240,12 +1243,10 @@ foreach ($functionName116 in @('Invoke-NativePhase','Restore-CvrIdleTransaction'
     if (-not $functionAst116) { throw "Native transaction function is missing: $functionName116" }
     Invoke-Expression $functionAst116.Extent.Text
 }
-$transactionWrapperAst116=$transactionHelperAst116.Find({param($node)$node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Invoke-CvrIdleTransaction'},$true)
-if (-not $transactionWrapperAst116) { throw 'Shared idle transaction function is missing for closure-latch fixture.' }
-Invoke-Expression $transactionWrapperAst116.Extent.Text
-foreach ($functionName116 in $transactionNames116) {
-    if ($functionName116 -in @('Invoke-CvrIdleTransaction','Invoke-NativePhase','Restore-CvrIdleTransaction')) { continue }
-    $transactionFunctions116[$functionName116]=Get-Command -Name $functionName116 -CommandType Function -ErrorAction SilentlyContinue
+foreach ($functionName116 in @('Get-CvrIdleCallbackFunctionContext','Invoke-CvrIdleCallback','Invoke-CvrIdleTransaction')) {
+    $functionAst116 = $transactionHelperAst116.Find({param($node)$node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $functionName116},$true)
+    if (-not $functionAst116) { throw "Shared idle transaction callback dependency is missing for closure-latch fixture: $functionName116" }
+    Invoke-Expression $functionAst116.Extent.Text
 }
 function Assert-CvrIdleBaseline { param([bool]$CoreShouldBeRunning) return $true }
 function Stop-CvrRunnerRuntime { $transactionBoundary116Counters.stop++ }
@@ -1313,7 +1314,6 @@ try {
         Microsoft.PowerShell.Management\Remove-Item -LiteralPath $transactionBoundary116Root -Recurse -Force -ErrorAction SilentlyContinue
     }
     foreach ($functionName116 in $transactionNames116) {
-        if ($functionName116 -in @('Invoke-CvrIdleTransaction','Invoke-NativePhase','Restore-CvrIdleTransaction')) { continue }
         if ($transactionFunctions116[$functionName116]) {
             Set-Item -Path ("Function:\"+$functionName116) -Value $transactionFunctions116[$functionName116].ScriptBlock
         } else {
