@@ -2140,11 +2140,21 @@ exit ([int]$operatorExitCode)
                         }.GetNewClosure()
                     }
                 }
+                if ($Transaction.RuntimeFunctionOverrides -is [System.Collections.IDictionary]) {
+                    foreach ($functionName in $Transaction.RuntimeFunctionOverrides.Keys) {
+                        if ([string]$functionName -notmatch '^[A-Za-z][A-Za-z0-9-]{0,127}$' -or
+                            $Transaction.RuntimeFunctionOverrides[$functionName] -isnot [scriptblock]) {
+                            throw 'Synthetic runtime function override is invalid.'
+                        }
+                        $callbackFunctions[[string]$functionName] = $Transaction.RuntimeFunctionOverrides[$functionName]
+                    }
+                }
                 if (-not $callbackFunctions.Contains('Assert-CvrIdleTargetCapture')) { throw 'Stage callback context omitted capture assertion.' }
                 $operatorTransaction = @{}
                 foreach ($transactionKey in $Transaction.Keys) {
                     if ([string]$transactionKey -cne 'CallbackFunctionOverrides' -and
-                        [string]$transactionKey -cne 'CallbackState') {
+                        [string]$transactionKey -cne 'CallbackState' -and
+                        [string]$transactionKey -cne 'RuntimeFunctionOverrides') {
                         $operatorTransaction[[string]$transactionKey] = $Transaction[$transactionKey]
                     }
                 }
@@ -2422,6 +2432,219 @@ exit ([int]$operatorExitCode)
     $legacyFixture = $null
     $script:legacyStateFixture = $null
     Assert-PreflightTest ($installerRestorePass -and $coreHelperPass) 'Typed recovery installer or legacy core-helper stop refusal was lost or allowed dependent restore work.'
+
+    # Issue 123: exercise staged installer and overlay wrappers with typed body and cleanup failures.
+    $overlayGuiPath123 = Join-Path $programFilesDirectory 'clash-verge.exe'
+    Write-PreflightTestFile -Path $overlayGuiPath123 -Bytes $pinBytes.gui258 -Protected
+    function New-Issue123StagedTransaction {
+        param(
+            [System.Collections.IDictionary]$BaseTransaction,
+            [System.Collections.IDictionary]$CallbackFunctionOverrides,
+            [System.Collections.IDictionary]$State,
+            [string]$Case,
+            [string]$ExpectedCandidateGuiSha256,
+            [string]$ExpectedCandidateServiceExeSha256
+        )
+        $transaction = @{}
+        foreach ($transactionKey in $BaseTransaction.Keys) { $transaction[$transactionKey] = $BaseTransaction[$transactionKey] }
+        $safeCallbackOverrides = @{}
+        foreach ($functionName in $CallbackFunctionOverrides.Keys) {
+            if ([string]$functionName -cne 'Invoke-CvrRuntimeJob') {
+                $safeCallbackOverrides[[string]$functionName] = $CallbackFunctionOverrides[$functionName]
+            }
+        }
+        $transaction.CallbackFunctionOverrides = $safeCallbackOverrides
+        $transaction.CallbackState = $State
+        $runtimeFunctionOverrides = @{
+            'Start-CvrRuntimeJob' = {
+                param([string]$Role,[string[]]$InstallerArguments = @(),[string]$CorePath,[string]$CoreSha256)
+                $State.StartCalls++
+                $State.StartRoles.Add([string]$Role)
+                return [PSCustomObject]@{ Role=[string]$Role }
+            }.GetNewClosure()
+            'Complete-CvrRuntimeJob' = {
+                param($Process)
+                $State.CompleteCalls++
+                $State.CompleteRoles.Add([string]$Process.Role)
+                throw $State.ExpectedBodyException
+            }.GetNewClosure()
+            'Close-CvrRuntimeJob' = {
+                param([AllowNull()]$Process)
+                if ($Process) {
+                    $role = [string]$Process.Role
+                    $State.CloseCalls++
+                    $State.CloseRoles.Add($role)
+                    if ($State.CleanupFailures.ContainsKey($role)) { throw $State.CleanupFailures[$role] }
+                }
+            }.GetNewClosure()
+            'Get-CvrNativeJobProcessSnapshot' = {
+                param($NativeProcess)
+                $State.SnapshotCalls++
+                return [PSCustomObject]@{ RootExited=$false; RootExitUtc=[DateTime]::MinValue }
+            }.GetNewClosure()
+            'Get-InstalledCvrDirectory' = {
+                param([string]$ExpectedVersion)
+                $State.PostActionCalls++
+                return [string]$State.InstallDirectory
+            }.GetNewClosure()
+            'Assert-NoService' = {
+                $State.PostActionCalls++
+                return [bool]$true
+            }.GetNewClosure()
+            'Assert-NoCvrProcesses' = {
+                $State.PostActionCalls++
+                return [bool]$true
+            }.GetNewClosure()
+        }
+        $transaction.RuntimeFunctionOverrides = $runtimeFunctionOverrides
+        $transaction.ActionScript = {
+            param($context)
+            $State.ActionCalls++
+            $null = Initialize-CvrIdleTargetRuntime -Context $context -ExpectedCandidateGuiSha256 $ExpectedCandidateGuiSha256 -ExpectedCandidateServiceExeSha256 $ExpectedCandidateServiceExeSha256
+            try {
+                if ($Case -ceq 'installer') {
+                    $null = Invoke-CvrInstallerAction -Version '2.5.8' -Arguments @('/S','/P','/UPDATE','/NS')
+                } else {
+                    $null = Invoke-CvrOverlayReinstallAction -InstallDirectory ([string]$context.Capture.installDirectory)
+                }
+            } catch {
+                $State.ObservedException = $_.Exception.GetBaseException()
+                throw
+            }
+            throw 'Synthetic staged runtime action unexpectedly returned.'
+        }.GetNewClosure()
+        $transaction.RestoreScript = {
+            param($context,$actionResult)
+            $State.RestoreCalls++
+            [IO.File]::WriteAllText([string]$State.RestoreMarker,'unexpected dependent restore')
+            return 'unexpected-restore'
+        }.GetNewClosure()
+        $transaction.VerifyScript = {
+            param($context,$restoreResult,$actionResult)
+            $State.VerifyCalls++
+            [IO.File]::WriteAllText([string]$State.VerifyMarker,'unexpected dependent verify')
+            return [bool]$true
+        }.GetNewClosure()
+        return $transaction
+    }
+    function Invoke-Issue123StagedCase {
+        param(
+            [System.Collections.IDictionary]$State,
+            [string]$StageRoot,
+            [string[]]$SnapshotPaths,
+            [string]$ExpectedStartRoles,
+            [string]$ExpectedCloseRoles,
+            [int]$ExpectedSnapshotCalls
+        )
+        $transactionArguments = @{
+            BaseTransaction = $issue124Transaction
+            CallbackFunctionOverrides = $issue124RuntimeOverrides
+            State = $State
+            Case = [string]$State.Case
+            ExpectedCandidateGuiSha256 = [string]$expectedPins.gui258
+            ExpectedCandidateServiceExeSha256 = [string]$candidateServiceSha
+        }
+        $transaction = New-Issue123StagedTransaction @transactionArguments
+        $before = Get-PreflightTestSnapshot -Paths $SnapshotPaths
+        $result = $null
+        $callError = $null
+        try { $result = Invoke-PreflightTransactionInStageScope -Transaction $transaction -StagedNetworkLabRoot $StageRoot }
+        catch { $callError = $_.Exception.GetBaseException() }
+        $after = Get-PreflightTestSnapshot -Paths $SnapshotPaths
+        $statePreserved = $true
+        foreach ($path in $SnapshotPaths) {
+            if ($before[$path].Sha256 -cne $after[$path].Sha256 -or $before[$path].Sddl -cne $after[$path].Sddl) {
+                $statePreserved = $false
+            }
+        }
+        $observedActionType = if ($result) { [string]$result.actionErrorType } else { '<none>' }
+        $bodyExceptionPreserved = (
+            $State.ObservedException -is [Stcvrc.CvrNativeProcessException] -and
+            [object]::ReferenceEquals($State.ObservedException,$State.ExpectedBodyException)
+        )
+        $orderedStartRoles = [string]::Join(',',$State.StartRoles.ToArray())
+        $orderedCloseRoles = [string]::Join(',',$State.CloseRoles.ToArray())
+        $noDependentOperations = (
+            $State.RestoreCalls -eq 0 -and $State.VerifyCalls -eq 0 -and
+            $State.PostActionCalls -eq 0 -and
+            -not (Test-Path -LiteralPath $State.RestoreMarker) -and
+            -not (Test-Path -LiteralPath $State.VerifyMarker)
+        )
+        $State.Pass = (
+            $result -and
+            $observedActionType -ceq 'CvrNativeProcessException' -and
+            $bodyExceptionPreserved -and
+            $orderedStartRoles -ceq $ExpectedStartRoles -and
+            $orderedCloseRoles -ceq $ExpectedCloseRoles -and
+            $State.CompleteCalls -eq 1 -and
+            $State.CloseCalls -eq $State.CloseRoles.Count -and
+            $State.SnapshotCalls -eq $ExpectedSnapshotCalls -and
+            $noDependentOperations -and
+            $statePreserved
+        )
+        Write-Host ('STCVRC_CASE issue=123 case={0} result={1} actionType={2} bodyPreserved={3} startCalls={4} completeCalls={5} closeCalls={6} closeRoles={7} restoreCalls={8} verifyCalls={9} noDependentOperations={10} statePreserved={11} callError={12}' -f
+            $State.Case,
+            $(if ($State.Pass) { 'PASS' } else { 'RED' }),
+            $observedActionType,$bodyExceptionPreserved,$State.StartCalls,$State.CompleteCalls,$State.CloseCalls,
+            $(if ($orderedCloseRoles) { $orderedCloseRoles } else { '<none>' }),
+            $State.RestoreCalls,$State.VerifyCalls,$noDependentOperations,$statePreserved,
+            $(if ($callError) { $callError.GetType().Name } else { '<none>' })
+        )
+        return [bool]$State.Pass
+    }
+    $issue123Targets = @($issue124Targets) + @($overlayGuiPath123)
+    $issue123InstallerState = @{
+        Case='installer'
+        ActionCalls=0; StartCalls=0; CompleteCalls=0; CloseCalls=0; SnapshotCalls=0
+        PostActionCalls=0; RestoreCalls=0; VerifyCalls=0; ObservedException=$null; Pass=$false
+        StartRoles=[Collections.Generic.List[string]]::new()
+        CompleteRoles=[Collections.Generic.List[string]]::new()
+        CloseRoles=[Collections.Generic.List[string]]::new()
+        ExpectedBodyException=$null
+        CleanupFailures=@{}
+        RestoreMarker=(Join-Path $fixtureRoot 'unexpected-issue123-installer-restore')
+        VerifyMarker=(Join-Path $fixtureRoot 'unexpected-issue123-installer-verify')
+    }
+    $issue123InstallerState.InstallDirectory = [IO.Path]::GetFullPath($programFilesDirectory)
+    $issue123InstallerState.ExpectedBodyException = New-CvrNativeProcessException -Role 'installer-2.5.8' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false
+    $issue123InstallerState.CleanupFailures['installer-2.5.8'] = [IO.IOException]::new('synthetic installer cleanup failure')
+    $issue123OverlayInstallerTypedState = @{
+        Case='overlay-installer-typed-cleanup'
+        ActionCalls=0; StartCalls=0; CompleteCalls=0; CloseCalls=0; SnapshotCalls=0
+        PostActionCalls=0; RestoreCalls=0; VerifyCalls=0; ObservedException=$null; Pass=$false
+        StartRoles=[Collections.Generic.List[string]]::new()
+        CompleteRoles=[Collections.Generic.List[string]]::new()
+        CloseRoles=[Collections.Generic.List[string]]::new()
+        ExpectedBodyException=$null
+        CleanupFailures=@{}
+        RestoreMarker=(Join-Path $fixtureRoot 'unexpected-issue123-overlay-installer-restore')
+        VerifyMarker=(Join-Path $fixtureRoot 'unexpected-issue123-overlay-installer-verify')
+    }
+    $issue123OverlayInstallerTypedState.InstallDirectory = [IO.Path]::GetFullPath($programFilesDirectory)
+    $issue123OverlayInstallerTypedState.ExpectedBodyException = New-CvrNativeProcessException -Role 'installer-2.5.10' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false
+    $issue123OverlayInstallerTypedState.CleanupFailures['installer-2.5.10'] = New-CvrNativeProcessException -Role 'installer-2.5.10' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false
+    $issue123OverlayInstallerTypedState.CleanupFailures['overlay-gui-2.5.10'] = [IO.IOException]::new('synthetic overlay GUI cleanup failure')
+    $issue123OverlayGuiTypedState = @{
+        Case='overlay-gui-typed-cleanup'
+        ActionCalls=0; StartCalls=0; CompleteCalls=0; CloseCalls=0; SnapshotCalls=0
+        PostActionCalls=0; RestoreCalls=0; VerifyCalls=0; ObservedException=$null; Pass=$false
+        StartRoles=[Collections.Generic.List[string]]::new()
+        CompleteRoles=[Collections.Generic.List[string]]::new()
+        CloseRoles=[Collections.Generic.List[string]]::new()
+        ExpectedBodyException=$null
+        CleanupFailures=@{}
+        RestoreMarker=(Join-Path $fixtureRoot 'unexpected-issue123-overlay-gui-restore')
+        VerifyMarker=(Join-Path $fixtureRoot 'unexpected-issue123-overlay-gui-verify')
+    }
+    $issue123OverlayGuiTypedState.InstallDirectory = [IO.Path]::GetFullPath($programFilesDirectory)
+    $issue123OverlayGuiTypedState.ExpectedBodyException = New-CvrNativeProcessException -Role 'installer-2.5.10' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false
+    $issue123OverlayGuiTypedState.CleanupFailures['installer-2.5.10'] = [IO.IOException]::new('synthetic overlay installer cleanup failure')
+    $issue123OverlayGuiTypedState.CleanupFailures['overlay-gui-2.5.10'] = New-CvrNativeProcessException -Role 'overlay-gui-2.5.10' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false
+    $issue123InstallerPass = Invoke-Issue123StagedCase -State $issue123InstallerState -StageRoot $networkLabStageRoot -SnapshotPaths $issue123Targets -ExpectedStartRoles 'installer-2.5.8' -ExpectedCloseRoles 'installer-2.5.8' -ExpectedSnapshotCalls 0
+    $issue123OverlayInstallerTypedPass = Invoke-Issue123StagedCase -State $issue123OverlayInstallerTypedState -StageRoot $networkLabStageRoot -SnapshotPaths $issue123Targets -ExpectedStartRoles 'overlay-gui-2.5.10,installer-2.5.10' -ExpectedCloseRoles 'installer-2.5.10,overlay-gui-2.5.10' -ExpectedSnapshotCalls 1
+    $issue123OverlayGuiTypedPass = Invoke-Issue123StagedCase -State $issue123OverlayGuiTypedState -StageRoot $networkLabStageRoot -SnapshotPaths $issue123Targets -ExpectedStartRoles 'overlay-gui-2.5.10,installer-2.5.10' -ExpectedCloseRoles 'installer-2.5.10,overlay-gui-2.5.10' -ExpectedSnapshotCalls 1
+    Assert-PreflightTest ($issue123InstallerPass -and $issue123OverlayInstallerTypedPass -and $issue123OverlayGuiTypedPass) 'Staged installer or overlay did not retain its first typed unconfirmed-stop failure while attempting every owned cleanup before restore or verify.'
+    Remove-Item -LiteralPath $overlayGuiPath123 -Force -ErrorAction Stop
 
     # Issue 124: exercise the staged transaction helpers with a typed, unconfirmed stop.
     $stagedTransactionFiles124 = @(
