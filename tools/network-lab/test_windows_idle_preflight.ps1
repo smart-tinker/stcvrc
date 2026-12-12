@@ -668,7 +668,11 @@ try {
     . (Join-Path $networkLabStageRoot 'windows_idle_target_runtime.ps1')
     . (Join-Path $networkLabStageRoot 'windows_idle_preflight_target_operator.ps1')
 
-    $programFilesDirectory = Join-Path $fixtureRoot 'program-files'
+    $syntheticProgramFilesRoot = Join-Path $fixtureRoot 'synthetic-program-files'
+    $null = New-Item -ItemType Directory -Path $syntheticProgramFilesRoot -ErrorAction Stop
+    $null = Set-CvrIdleCaptureAcl -Path $syntheticProgramFilesRoot -Directory
+    $env:ProgramFiles = $syntheticProgramFilesRoot
+    $programFilesDirectory = Join-Path $env:ProgramFiles 'Clash Verge'
     $serviceDirectory = Join-Path $fixtureRoot 'service-core'
     $null = New-Item -ItemType Directory -Path $programFilesDirectory -ErrorAction Stop
     $null = Set-CvrIdleCaptureAcl -Path $programFilesDirectory -Directory
@@ -2270,11 +2274,15 @@ exit ([int]$operatorExitCode)
         param($context, $actionResult)
         $installerRestoreState.RestoreCalls++
         $ordinaryErrors = [Collections.Generic.List[string]]::new()
+        $ordinaryErrors.Add('fixture:marker')
+        $ordinaryCountBefore = $ordinaryErrors.Count
         $ordinaryInstallerScript = { throw 'Synthetic ordinary installer failure.' }
         $null = Invoke-CvrIdleRecoveryInstallerAttempt -InstallerScript $ordinaryInstallerScript -RestoreErrors $ordinaryErrors
-        $installerRestoreState.OrdinaryErrorCount = $ordinaryErrors.Count
-        if ($ordinaryErrors.Count -gt 0) { $installerRestoreState.OrdinaryErrorType = [string]$ordinaryErrors[0] }
+        $installerRestoreState.OrdinaryErrorCount = $ordinaryErrors.Count - $ordinaryCountBefore
+        if ($installerRestoreState.OrdinaryErrorCount -gt 0) { $installerRestoreState.OrdinaryErrorType = [string]$ordinaryErrors[$ordinaryErrors.Count - 1] }
         $typedErrors = [Collections.Generic.List[string]]::new()
+        $typedErrors.Add('fixture:marker')
+        $typedCountBefore = $typedErrors.Count
         $typedInstallerScript = {
             $installerRestoreState.InstallerCalls++
             throw $installerRestoreState.ExpectedException
@@ -2283,10 +2291,10 @@ exit ([int]$operatorExitCode)
             $null = Invoke-CvrIdleRecoveryInstallerAttempt -InstallerScript $typedInstallerScript -RestoreErrors $typedErrors
         } catch {
             $installerRestoreState.ObservedException = $_.Exception.GetBaseException()
-            $installerRestoreState.TypedErrorCount = $typedErrors.Count
+            $installerRestoreState.TypedErrorCount = $typedErrors.Count - $typedCountBefore
             throw
         }
-        $installerRestoreState.TypedErrorCount = $typedErrors.Count
+        $installerRestoreState.TypedErrorCount = $typedErrors.Count - $typedCountBefore
         $installerRestoreState.NextOperationCalls++
         return 'synthetic-installer-recovery'
     }.GetNewClosure()
@@ -2333,6 +2341,8 @@ exit ([int]$operatorExitCode)
     }
     $coreHelperState.ExpectedException = New-CvrNativeProcessException -Role 'helper-2.5.8' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false
     $coreHelperOverrides = @{
+        'Assert-NoService' = { return [bool]$true }.GetNewClosure()
+        'Assert-NoCvrProcesses' = { return [bool]$true }.GetNewClosure()
         'Get-CvrRuntimeServiceRecord' = { return $null }.GetNewClosure()
         'Get-CvrRuntimeCurrentProcessOwner' = { return $null }.GetNewClosure()
         'Get-CvrRuntimeProcessSnapshot' = { return @() }.GetNewClosure()
@@ -2357,7 +2367,7 @@ exit ([int]$operatorExitCode)
         $coreHelperState.ActionCalls++
         $null = Initialize-CvrIdleTargetRuntime -Context $context -ExpectedCandidateGuiSha256 ([string]$expectedPins.gui258) -ExpectedCandidateServiceExeSha256 ([string]$candidateServiceSha)
         try {
-            $null = Invoke-CvrStateTransaction -Phase 'issue 124 core-helper refusal' -HelperVersion '2.5.8' -InstallDirectory $installDirectory -PreserveCorePair -Action {
+            $null = Invoke-CvrStateTransaction -Phase 'issue 124 core-helper refusal' -HelperVersion '2.5.8' -InstallDirectory ([string]$context.Capture.installDirectory) -PreserveCorePair -Action {
                 throw 'Synthetic ordinary action failure before core rollback.'
             }
         } catch {
