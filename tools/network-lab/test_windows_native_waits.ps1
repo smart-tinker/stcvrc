@@ -1222,12 +1222,20 @@ if ($cleanupCaseFailures116.Count) { throw 'Expected behavior RED: native cleanu
 $transactionBoundary116Pass = $false
 $transactionBoundary116Result = $null
 $transactionBoundary116Root = $null
+$closureUnconfirmed116=$false
 $transactionBoundary116Counters = [PSCustomObject]@{stop=0;installer=0;coreRestore=0;legacyRestore=0;serviceInstall=0;verify=0}
 $transactionFunctions116 = @{}
+$transactionVariableNames116 = @('serviceData','nativeScript','nativeIntervals','phaseBoundaries','nativeFailures','nativeProcessTreeClosureUnconfirmed','nativeProcessTreeClosureFailure')
+$transactionVariables116 = @{}
+foreach ($variableName116 in $transactionVariableNames116) {
+    $priorVariable116 = Get-Variable -Name $variableName116 -Scope Script -ErrorAction SilentlyContinue
+    $transactionVariables116[$variableName116] = [PSCustomObject]@{Present=($null -ne $priorVariable116);Value=$(if ($null -ne $priorVariable116) {$priorVariable116.Value} else {$null})}
+}
 $transactionNames116 = @('Assert-CvrIdleBaseline','Stop-CvrRunnerRuntime','Invoke-CvrInstaller','Restore-CvrCorePairPreimage','Restore-CvrLegacyState','Install-CvrIdleService')
 $transactionNames116 += @('Invoke-CvrIdleTransaction','Invoke-NativePhase','Restore-CvrIdleTransaction','Get-CvrIdleCallbackFunctionContext','Invoke-CvrIdleCallback')
 foreach ($functionName116 in $transactionNames116) {
-    $transactionFunctions116[$functionName116] = Get-Command -Name $functionName116 -CommandType Function -ErrorAction SilentlyContinue
+    $priorFunction116 = Get-Command -Name $functionName116 -CommandType Function -ErrorAction SilentlyContinue
+    if ($priorFunction116) {$transactionFunctions116[$functionName116] = $priorFunction116.ScriptBlock} else {$transactionFunctions116[$functionName116] = $null}
 }
 $transactionInstallerPath116 = Join-Path $PSScriptRoot 'windows_install_update.ps1'
 $transactionHelperPath116 = Join-Path $PSScriptRoot 'windows_idle_transaction.ps1'
@@ -1294,9 +1302,10 @@ try {
     $restoreScript116={ param($capture) Restore-CvrIdleTransaction -Capture $capture }.GetNewClosure()
     $verifyScript116={ param($capture,$restored) $transactionBoundary116Counters.verify++; return $true }.GetNewClosure()
     $transactionBoundary116Result=Invoke-CvrIdleTransaction -CaptureScript $captureScript116 -ActionScript $actionScript116 -RestoreScript $restoreScript116 -VerifyScript $verifyScript116
+    $closureUnconfirmed116=[bool]$script:nativeProcessTreeClosureUnconfirmed
     $closureFailure116=$script:nativeProcessTreeClosureFailure
     $transactionBoundary116Pass=(
-        $script:nativeProcessTreeClosureUnconfirmed -and
+        $closureUnconfirmed116 -and
         $closureFailure116 -is [Stcvrc.CvrNativeProcessException] -and
         -not [bool]$closureFailure116.TreeStopped -and
         [string]$closureFailure116.Reason -ceq 'tree-stop-unconfirmed' -and
@@ -1313,16 +1322,41 @@ try {
     if ($transactionBoundary116Root -and [IO.Directory]::Exists($transactionBoundary116Root)) {
         Microsoft.PowerShell.Management\Remove-Item -LiteralPath $transactionBoundary116Root -Recurse -Force -ErrorAction SilentlyContinue
     }
+    $transactionFunctionsRestored116=$true
     foreach ($functionName116 in $transactionNames116) {
-        if ($transactionFunctions116[$functionName116]) {
-            Set-Item -Path ("Function:\"+$functionName116) -Value $transactionFunctions116[$functionName116].ScriptBlock
-        } else {
-            Microsoft.PowerShell.Management\Remove-Item -Path ("Function:\"+$functionName116) -ErrorAction SilentlyContinue
-        }
+        $priorFunctionScriptBlock116=$transactionFunctions116[$functionName116]
+        try {
+            if ($null -ne $priorFunctionScriptBlock116) {
+                Set-Item -Path ("Function:\"+$functionName116) -Value $priorFunctionScriptBlock116
+            } else {
+                Microsoft.PowerShell.Management\Remove-Item -Path ("Function:\"+$functionName116) -ErrorAction SilentlyContinue
+            }
+            $restoredFunction116=Get-Command -Name $functionName116 -CommandType Function -ErrorAction SilentlyContinue
+            if ($null -ne $priorFunctionScriptBlock116) {
+                if (-not $restoredFunction116 -or -not [object]::ReferenceEquals($restoredFunction116.ScriptBlock,$priorFunctionScriptBlock116)) {$transactionFunctionsRestored116=$false}
+            } elseif ($restoredFunction116) {$transactionFunctionsRestored116=$false}
+        } catch {$transactionFunctionsRestored116=$false}
+    }
+    $transactionVariablesRestored116=$true
+    foreach ($variableName116 in $transactionVariableNames116) {
+        $priorVariable116=$transactionVariables116[$variableName116]
+        try {
+            if ($priorVariable116.Present) {
+                Set-Variable -Name $variableName116 -Scope Script -Value $priorVariable116.Value
+            } else {
+                Microsoft.PowerShell.Management\Remove-Variable -Name $variableName116 -Scope Script -ErrorAction SilentlyContinue
+            }
+            $restoredVariable116=Get-Variable -Name $variableName116 -Scope Script -ErrorAction SilentlyContinue
+            if ($priorVariable116.Present) {
+                if (-not $restoredVariable116 -or -not ([object]::ReferenceEquals($restoredVariable116.Value,$priorVariable116.Value) -or [object]::Equals($restoredVariable116.Value,$priorVariable116.Value))) {$transactionVariablesRestored116=$false}
+            } elseif ($restoredVariable116) {$transactionVariablesRestored116=$false}
+        } catch {$transactionVariablesRestored116=$false}
     }
 }
-Write-Host ("STCVRC_CASE issue=116 case=transaction-boundary typedLatch=$($script:nativeProcessTreeClosureUnconfirmed) noRollbackWrites=$($transactionBoundary116Counters.stop -eq 0 -and $transactionBoundary116Counters.installer -eq 0 -and $transactionBoundary116Counters.coreRestore -eq 0 -and $transactionBoundary116Counters.legacyRestore -eq 0 -and $transactionBoundary116Counters.serviceInstall -eq 0) actionFailure=$([bool]$transactionBoundary116Result.ActionFailure) restoreFailure=$([bool]$transactionBoundary116Result.RestoreFailure) result=$(if($transactionBoundary116Pass){'PASS'}else{'RED'})")
+Write-Host ("STCVRC_CASE issue=116 case=transaction-boundary typedLatch=$closureUnconfirmed116 noRollbackWrites=$($transactionBoundary116Counters.stop -eq 0 -and $transactionBoundary116Counters.installer -eq 0 -and $transactionBoundary116Counters.coreRestore -eq 0 -and $transactionBoundary116Counters.legacyRestore -eq 0 -and $transactionBoundary116Counters.serviceInstall -eq 0) actionFailure=$([bool]$transactionBoundary116Result.ActionFailure) restoreFailure=$([bool]$transactionBoundary116Result.RestoreFailure) result=$(if($transactionBoundary116Pass){'PASS'}else{'RED'})")
+Write-Host ("STCVRC_CASE issue=116 case=transaction-boundary-isolation functionsRestored=$transactionFunctionsRestored116 variablesRestored=$transactionVariablesRestored116 result=$(if($transactionFunctionsRestored116 -and $transactionVariablesRestored116){'PASS'}else{'RED'})")
 if (-not $transactionBoundary116Pass) { throw 'Expected behavior RED: unconfirmed native child closure must latch across the idle transaction and suppress restore writes.' }
+if (-not ($transactionFunctionsRestored116 -and $transactionVariablesRestored116)) { throw 'Issue 116 fixture did not restore the pre-test functions and script variables before issue 123.' }
 
 
 # Issue 123: execute the production overlay catch/finalizer and legacy rollback gate with synthetic errors.
