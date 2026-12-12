@@ -2336,7 +2336,6 @@ exit ([int]$operatorExitCode)
         VerifyCalls = 0
         ObservedException = $null
         LegacyFixture = $legacyFixture
-        CorePairPreimage = $operatorCaptureReceipt.corePair
         ExpectedException = $null
     }
     $coreHelperState.ExpectedException = New-CvrNativeProcessException -Role 'helper-2.5.8' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false
@@ -2366,6 +2365,7 @@ exit ([int]$operatorExitCode)
         param($context)
         $coreHelperState.ActionCalls++
         $null = Initialize-CvrIdleTargetRuntime -Context $context -ExpectedCandidateGuiSha256 ([string]$expectedPins.gui258) -ExpectedCandidateServiceExeSha256 ([string]$candidateServiceSha)
+        $coreHelperState.CorePairPreimage = $context.Capture.corePair
         try {
             $null = Invoke-CvrStateTransaction -Phase 'issue 124 core-helper refusal' -HelperVersion '2.5.8' -InstallDirectory ([string]$context.Capture.installDirectory) -PreserveCorePair -Action {
                 throw 'Synthetic ordinary action failure before core rollback.'
