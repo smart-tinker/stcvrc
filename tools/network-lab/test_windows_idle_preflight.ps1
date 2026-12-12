@@ -472,11 +472,100 @@ $networkLabStageRoot = Join-Path $toolsStageRoot 'network-lab'
 $localRoot = Join-Path $packageRoot 'local'
 $stageFilesRoot = Join-Path $packageRoot 'pins'
 $payloadRoot = Join-Path $packageRoot 'payload'
+function Get-PreflightRuntimeAclSha256([string]$Path) {
+    $sddl = [string](Get-Acl -LiteralPath $Path -ErrorAction Stop).Sddl
+    $bytes = [Text.UTF8Encoding]::new($false, $true).GetBytes($sddl)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+}
+
+function Start-PreflightRuntimeProbeProcess([string]$PowerShellPath,[string]$ScriptPath,[string[]]$ScriptArguments) {
+    $parts = @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File',(Quote-PreflightTestArgument $ScriptPath))
+    foreach ($argument in $ScriptArguments) { $parts += Quote-PreflightTestArgument ([string]$argument) }
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $PowerShellPath
+    $startInfo.Arguments = $parts -join ' '
+    $startInfo.WorkingDirectory = [IO.Path]::GetTempPath()
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $startInfo
+    if (-not $process.Start()) { $process.Dispose(); throw 'Synthetic runtime probe process did not start.' }
+    return $process
+}
+
+function Wait-PreflightRuntimeProbeJson([string]$Path,[System.Diagnostics.Process]$Primary,[int]$TimeoutSeconds) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if (Test-Path -LiteralPath $Path -PathType Leaf) {
+            try {
+                $value = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($Path)) -ErrorAction Stop
+                if ($value -is [PSCustomObject]) { return $value }
+            } catch {}
+        }
+        if ($Primary.HasExited) { throw 'Synthetic runtime probe process exited before readiness.' }
+        Start-Sleep -Milliseconds 50
+    }
+    throw 'Synthetic runtime probe readiness exceeded its deadline.'
+}
+
+function Get-PreflightRuntimeProbeProcessEvidence([int]$ProcessId) {
+    $rows = @(Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $ProcessId" -Property @('Name','ExecutablePath','ProcessId','ParentProcessId') -ErrorAction Stop)
+    if ($rows.Count -ne 1 -or -not $rows[0].ExecutablePath) { throw 'Synthetic runtime probe process identity is unavailable.' }
+    $owner = Invoke-CimMethod -InputObject $rows[0] -MethodName GetOwnerSid -ErrorAction Stop
+    if (-not $owner -or [int]$owner.ReturnValue -ne 0 -or [string]$owner.Sid -notmatch '^S-\d(-\d+)+$') {
+        throw 'Synthetic runtime probe process owner is unavailable.'
+    }
+    return [PSCustomObject]@{
+        processId = [int]$rows[0].ProcessId
+        parentProcessId = [int]$rows[0].ParentProcessId
+        imagePath = [IO.Path]::GetFullPath([string]$rows[0].ExecutablePath)
+        imageName = [string]$rows[0].Name
+        ownerSid = [string]$owner.Sid
+        sha256 = (Get-FileHash -LiteralPath $rows[0].ExecutablePath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+        aclSha256 = Get-PreflightRuntimeAclSha256 -Path $rows[0].ExecutablePath
+    }
+}
+
+function Stop-PreflightRuntimeProbeProcesses([System.Collections.Generic.List[System.Diagnostics.Process]]$Processes,[string[]]$StopPaths) {
+    foreach ($path in $StopPaths) {
+        if (-not [string]::IsNullOrEmpty($path)) {
+            try { [IO.File]::WriteAllText($path,'stop',[Text.UTF8Encoding]::new($false)) } catch {}
+        }
+    }
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $running = $false
+        foreach ($process in $Processes) {
+            if ($process -and -not $process.HasExited) { $running = $true }
+        }
+        if (-not $running) { break }
+        Start-Sleep -Milliseconds 50
+    }
+    foreach ($process in $Processes) {
+        if ($process -and -not $process.HasExited) {
+            try { $process.Kill() } catch {}
+        }
+    }
+    foreach ($process in $Processes) {
+        if (-not $process) { continue }
+        try {
+            if (-not $process.WaitForExit(5000) -or -not $process.HasExited) {
+                throw 'Synthetic runtime probe process stop was not proven.'
+            }
+        } finally { $process.Dispose() }
+    }
+    $Processes.Clear()
+}
+
 $targetIdentity = 'stcvrc-ci-synthetic-preflight'
 $originalAppData = $env:APPDATA
 $originalProgramData = $env:ProgramData
 $originalProgramFiles = $env:ProgramFiles
 $legacyFixture = $null
+$runtimeProbeProcesses = [Collections.Generic.List[System.Diagnostics.Process]]::new()
+$runtimeProbeStopPaths = @()
 try {
     New-PreflightTestDirectory $fixtureRoot
     $env:APPDATA = Join-Path $fixtureRoot 'appdata'
@@ -496,10 +585,12 @@ try {
     New-PreflightTestDirectory (Join-Path $payloadRoot 'cvr-2.5.10')
     New-PreflightTestDirectory (Join-Path $payloadRoot 'cvr-2.5.8')
 
+    $runtimeProbePowerShellPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $runtimeProbePowerShellBytes = [IO.File]::ReadAllBytes($runtimeProbePowerShellPath)
     $pinBytes = [ordered]@{
         gui258 = [byte[]]@(2, 5, 8, 1)
-        serviceExe258 = [byte[]]@(2, 5, 8, 2)
-        candidateCore = [byte[]]@(1, 19, 33, 11)
+        serviceExe258 = $runtimeProbePowerShellBytes
+        candidateCore = $runtimeProbePowerShellBytes
         updateInstaller = [byte[]]@(2, 5, 10, 1)
         updateHelper = [byte[]]@(2, 7, 7, 1)
         recoveryInstaller = [byte[]]@(2, 5, 8, 3)
@@ -536,6 +627,13 @@ try {
             path = $archivePath
             sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
         }
+    }
+
+    $runtimeProbeServiceManifestPath = Join-Path $payloadRoot 'cvr-2.5.10\clash-verge-service.exe'
+    Write-PreflightTestFile -Path $runtimeProbeServiceManifestPath -Bytes $runtimeProbePowerShellBytes -Protected
+    $manifestEntries += [ordered]@{
+        path = 'payload/cvr-2.5.10/clash-verge-service.exe'
+        sha256 = (Get-FileHash -LiteralPath $runtimeProbeServiceManifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
     }
 
     $operatorStageFiles = @(
@@ -602,6 +700,534 @@ try {
         recoveryInstaller = (Get-FileHash -LiteralPath $pinPaths.recoveryInstaller -Algorithm SHA256).Hash.ToLowerInvariant()
         recoveryHelper = (Get-FileHash -LiteralPath $pinPaths.recoveryHelper -Algorithm SHA256).Hash.ToLowerInvariant()
     }
+    $runtimeProbeServerRoot = Join-Path $fixtureRoot 'runtime-probe-server'
+    New-PreflightTestDirectory $runtimeProbeServerRoot
+    $runtimeProbeServerScript = Join-Path $runtimeProbeServerRoot 'server.ps1'
+    $runtimeProbeServiceScript = Join-Path $runtimeProbeServerRoot 'service.ps1'
+    $runtimeProbeServerSource = @'
+param(
+    [Parameter(Mandatory=$true)][ValidateSet('Core','Sentinel')][string]$Role,
+    [Parameter(Mandatory=$true)][string]$PortsPath,
+    [Parameter(Mandatory=$true)][string]$StopPath,
+    [Parameter(Mandatory=$true)][string]$HttpCountPath,
+    [Parameter(Mandatory=$true)][string]$DnsCountPath,
+    [Parameter(Mandatory=$true)][string]$Challenge,
+    [Parameter(Mandatory=$true)][string]$NoDnsResponsePath,
+    [string]$ExpectedTarget = '',
+    [string]$TargetMatchPath = '',
+    [string]$ChallengeMatchPath = ''
+)
+$ErrorActionPreference = 'Stop'
+$tcp = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+$udp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback,0))
+try {
+    $tcp.Start()
+    $ports = [PSCustomObject]@{
+        pid = [int]$PID
+        tcpPort = [int]$tcp.LocalEndpoint.Port
+        udpPort = [int]$udp.Client.LocalEndPoint.Port
+    }
+    [IO.File]::WriteAllText($PortsPath,(ConvertTo-Json -InputObject $ports -Compress),[Text.UTF8Encoding]::new($false))
+    $httpCount = 0
+    $dnsCount = 0
+    while (-not (Test-Path -LiteralPath $StopPath)) {
+        if ($tcp.Pending()) {
+            $client = $tcp.AcceptTcpClient()
+            try {
+                $stream = $client.GetStream()
+                $stream.ReadTimeout = 1500
+                $header = [Collections.Generic.List[byte]]::new()
+                while ($header.Count -lt 8192) {
+                    $next = $stream.ReadByte()
+                    if ($next -lt 0) { break }
+                    $header.Add([byte]$next)
+                    $n = $header.Count
+                    if ($n -ge 4 -and $header[$n-4] -eq 13 -and $header[$n-3] -eq 10 -and $header[$n-2] -eq 13 -and $header[$n-1] -eq 10) { break }
+                }
+                $headerText = [Text.Encoding]::ASCII.GetString($header.ToArray())
+                if ($Role -ceq 'Core') {
+                    $expectedHeader = '(?im)^X-CVR-Probe-Challenge:\s*' + [regex]::Escape($Challenge) + '\s*$'
+                    $requestLine = [regex]::Split($headerText, '\r\n', 2)[0]
+                    $expectedRequestLine = 'GET ' + $ExpectedTarget + ' HTTP/1.1'
+                    $requestLineMatches = [bool]($requestLine -ceq $expectedRequestLine)
+                    $challengeMatches = [bool]($headerText -cmatch $expectedHeader)
+                    if ($TargetMatchPath) { [IO.File]::WriteAllText($TargetMatchPath,$requestLineMatches.ToString().ToLowerInvariant(),[Text.UTF8Encoding]::new($false)) }
+                    if ($ChallengeMatchPath) { [IO.File]::WriteAllText($ChallengeMatchPath,$challengeMatches.ToString().ToLowerInvariant(),[Text.UTF8Encoding]::new($false)) }
+                    if ($requestLineMatches -and $challengeMatches) { $body = 'core-probe:' + $Challenge } else { $body = 'core-invalid-request' }
+                    $httpCount++
+                    [IO.File]::WriteAllText($HttpCountPath,[string]$httpCount,[Text.UTF8Encoding]::new($false))
+                } else {
+                    $body = 'direct-sentinel'
+                    $httpCount++
+                    [IO.File]::WriteAllText($HttpCountPath,[string]$httpCount,[Text.UTF8Encoding]::new($false))
+                }
+                $bodyBytes = [Text.Encoding]::UTF8.GetBytes($body)
+                $lineBreak = [string]([char]13) + [string]([char]10)
+                $responseText = 'HTTP/1.1 200 OK' + $lineBreak + 'Content-Type: text/plain' + $lineBreak + 'Content-Length: ' + [string]$bodyBytes.Length + $lineBreak + 'Connection: close' + $lineBreak + $lineBreak
+                $responseHeader = [Text.Encoding]::ASCII.GetBytes($responseText)
+                $stream.Write($responseHeader,0,$responseHeader.Length)
+                $stream.Write($bodyBytes,0,$bodyBytes.Length)
+                $stream.Flush()
+            } finally {
+                $client.Dispose()
+            }
+        }
+        if ($udp.Available -gt 0) {
+            $remote = [Net.IPEndPoint]::new([Net.IPAddress]::Any,0)
+            $query = $udp.Receive([ref]$remote)
+            $dnsCount++
+            [IO.File]::WriteAllText($DnsCountPath,[string]$dnsCount,[Text.UTF8Encoding]::new($false))
+            $questionEnd = 12
+            while ($questionEnd -lt $query.Length -and $query[$questionEnd] -ne 0) {
+                $labelLength = [int]$query[$questionEnd]
+                if ($labelLength -gt 63 -or $questionEnd + $labelLength -ge $query.Length) { break }
+                $questionEnd += 1 + $labelLength
+            }
+            $questionEnd += 5
+            if ($query.Length -ge 2 -and $questionEnd -le $query.Length -and
+                -not ($Role -ceq 'Core' -and (Test-Path -LiteralPath $NoDnsResponsePath))) {
+                $answer = [Collections.Generic.List[byte]]::new()
+                $answer.Add($query[0]); $answer.Add($query[1])
+                foreach ($value in @([byte]129,[byte]128,[byte]0,[byte]1,[byte]0,[byte]1,[byte]0,[byte]0,[byte]0,[byte]0)) { $answer.Add($value) }
+                for ($index=12; $index -lt $questionEnd; $index++) { $answer.Add($query[$index]) }
+                foreach ($value in @([byte]192,[byte]12,[byte]0,[byte]1,[byte]0,[byte]1,[byte]0,[byte]0,[byte]0,[byte]30,[byte]0,[byte]4)) { $answer.Add($value) }
+                if ($Role -ceq 'Core') { foreach ($value in @([byte]198,[byte]51,[byte]100,[byte]7)) { $answer.Add($value) } }
+                else { foreach ($value in @([byte]198,[byte]51,[byte]100,[byte]8)) { $answer.Add($value) } }
+                $answerBytes = [byte[]]$answer.ToArray()
+                $null = $udp.Send($answerBytes,$answerBytes.Length,$remote)
+            }
+        }
+        Start-Sleep -Milliseconds 10
+    }
+} finally {
+    $tcp.Stop()
+    $udp.Dispose()
+}
+'@
+    $runtimeProbeServiceSource = @'
+param(
+    [Parameter(Mandatory=$true)][string]$PowerShellPath,
+    [Parameter(Mandatory=$true)][string]$ServerPath,
+    [Parameter(Mandatory=$true)][string]$PortsPath,
+    [Parameter(Mandatory=$true)][string]$StopPath,
+    [Parameter(Mandatory=$true)][string]$HttpCountPath,
+    [Parameter(Mandatory=$true)][string]$DnsCountPath,
+    [Parameter(Mandatory=$true)][string]$Challenge,
+    [Parameter(Mandatory=$true)][string]$NoDnsResponsePath,
+    [Parameter(Mandatory=$true)][string]$ChildPidPath,
+    [Parameter(Mandatory=$true)][string]$ExpectedTarget,
+    [Parameter(Mandatory=$true)][string]$TargetMatchPath,
+    [Parameter(Mandatory=$true)][string]$ChallengeMatchPath
+)
+$ErrorActionPreference = 'Stop'
+function Quote-Arg([string]$Value) {
+    if ($Value.Contains('"')) { throw 'Unsafe synthetic argument.' }
+    return '"' + $Value + '"'
+}
+$parts = @(
+    '-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File', (Quote-Arg $ServerPath),
+    '-Role','Core','-PortsPath',(Quote-Arg $PortsPath),'-StopPath',(Quote-Arg $StopPath),
+    '-HttpCountPath',(Quote-Arg $HttpCountPath),'-DnsCountPath',(Quote-Arg $DnsCountPath),
+    '-Challenge',(Quote-Arg $Challenge),'-NoDnsResponsePath',(Quote-Arg $NoDnsResponsePath),
+    '-ExpectedTarget',(Quote-Arg $ExpectedTarget),
+    '-TargetMatchPath',(Quote-Arg $TargetMatchPath),'-ChallengeMatchPath',(Quote-Arg $ChallengeMatchPath)
+)
+$startInfo = New-Object System.Diagnostics.ProcessStartInfo
+$startInfo.FileName = $PowerShellPath
+$startInfo.Arguments = $parts -join ' '
+$startInfo.WorkingDirectory = [IO.Path]::GetTempPath()
+$startInfo.UseShellExecute = $false
+$startInfo.CreateNoWindow = $true
+$child = [System.Diagnostics.Process]::Start($startInfo)
+if (-not $child) { throw 'Synthetic service child did not start.' }
+[IO.File]::WriteAllText($ChildPidPath,[string]$child.Id,[Text.UTF8Encoding]::new($false))
+$child.WaitForExit()
+exit $child.ExitCode
+'@
+    Write-PreflightTestFile -Path $runtimeProbeServerScript -Bytes ([Text.UTF8Encoding]::new($false).GetBytes($runtimeProbeServerSource)) -Protected
+    Write-PreflightTestFile -Path $runtimeProbeServiceScript -Bytes ([Text.UTF8Encoding]::new($false).GetBytes($runtimeProbeServiceSource)) -Protected
+
+    $runtimeProbePowerShellPath = [IO.Path]::GetFullPath($runtimeProbePowerShellPath)
+    $runtimeProbeChallenge = [Guid]::NewGuid().ToString('N')
+    $sentinelPortsPath = Join-Path $runtimeProbeServerRoot 'sentinel-ports.json'
+    $sentinelStopPath = Join-Path $runtimeProbeServerRoot 'sentinel-stop'
+    $sentinelHttpCountPath = Join-Path $runtimeProbeServerRoot 'sentinel-http-count.txt'
+    $sentinelDnsCountPath = Join-Path $runtimeProbeServerRoot 'sentinel-dns-count.txt'
+    $noDnsResponsePath = Join-Path $runtimeProbeServerRoot 'suppress-core-dns'
+    $corePortsPath = Join-Path $runtimeProbeServerRoot 'core-ports.json'
+    $coreStopPath = Join-Path $runtimeProbeServerRoot 'core-stop'
+    $coreHttpCountPath = Join-Path $runtimeProbeServerRoot 'core-http-count.txt'
+    $coreDnsCountPath = Join-Path $runtimeProbeServerRoot 'core-dns-count.txt'
+    $corePidPath = Join-Path $runtimeProbeServerRoot 'core-pid.txt'
+    $coreTargetMatchPath = Join-Path $runtimeProbeServerRoot 'core-target-match.txt'
+    $coreChallengeMatchPath = Join-Path $runtimeProbeServerRoot 'core-challenge-match.txt'
+    $runtimeProbeStopPaths = @($coreStopPath,$sentinelStopPath)
+    foreach ($countPath in @($coreHttpCountPath,$coreDnsCountPath,$sentinelHttpCountPath,$sentinelDnsCountPath)) {
+        [IO.File]::WriteAllText($countPath,'0',[Text.UTF8Encoding]::new($false))
+    }
+    Write-PreflightTestFile -Path $coreTargetMatchPath -Bytes ([Text.Encoding]::ASCII.GetBytes('not-observed')) -Protected
+    Write-PreflightTestFile -Path $coreChallengeMatchPath -Bytes ([Text.Encoding]::ASCII.GetBytes('not-observed')) -Protected
+    $sentinelProcess = Start-PreflightRuntimeProbeProcess -PowerShellPath $runtimeProbePowerShellPath -ScriptPath $runtimeProbeServerScript -ScriptArguments @(
+        '-Role','Sentinel','-PortsPath',$sentinelPortsPath,'-StopPath',$sentinelStopPath,
+        '-HttpCountPath',$sentinelHttpCountPath,'-DnsCountPath',$sentinelDnsCountPath,
+        '-Challenge',$runtimeProbeChallenge,'-NoDnsResponsePath',$noDnsResponsePath
+    )
+    $null = $runtimeProbeProcesses.Add($sentinelProcess)
+    $sentinelPorts = Wait-PreflightRuntimeProbeJson -Path $sentinelPortsPath -Primary $sentinelProcess -TimeoutSeconds 10
+    $serviceProcess = Start-PreflightRuntimeProbeProcess -PowerShellPath $runtimeProbePowerShellPath -ScriptPath $runtimeProbeServiceScript -ScriptArguments @(
+        '-PowerShellPath',$runtimeProbePowerShellPath,'-ServerPath',$runtimeProbeServerScript,
+        '-PortsPath',$corePortsPath,'-StopPath',$coreStopPath,'-HttpCountPath',$coreHttpCountPath,
+        '-DnsCountPath',$coreDnsCountPath,'-Challenge',$runtimeProbeChallenge,
+        '-NoDnsResponsePath',$noDnsResponsePath,'-ChildPidPath',$corePidPath,
+        '-ExpectedTarget',('http://probe.invalid:{0}/direct-sentinel' -f [int]$sentinelPorts.tcpPort),
+        '-TargetMatchPath',$coreTargetMatchPath,'-ChallengeMatchPath',$coreChallengeMatchPath
+    )
+    $null = $runtimeProbeProcesses.Add($serviceProcess)
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    while (-not (Test-Path -LiteralPath $corePidPath -PathType Leaf) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 50 }
+    if (-not (Test-Path -LiteralPath $corePidPath -PathType Leaf)) { throw 'Synthetic service child identity was not written.' }
+    $serviceChildPid = [int][IO.File]::ReadAllText($corePidPath)
+    $coreProcess = [System.Diagnostics.Process]::GetProcessById($serviceChildPid)
+    $null = $runtimeProbeProcesses.Add($coreProcess)
+    $corePorts = Wait-PreflightRuntimeProbeJson -Path $corePortsPath -Primary $serviceProcess -TimeoutSeconds 10
+    if ($serviceChildPid -ne [int]$corePorts.pid) { throw 'Synthetic service child identity does not match listener owner.' }
+    $serviceEvidence = Get-PreflightRuntimeProbeProcessEvidence -ProcessId $serviceProcess.Id
+    $coreEvidence = Get-PreflightRuntimeProbeProcessEvidence -ProcessId $serviceChildPid
+    Assert-PreflightTest ($coreEvidence.parentProcessId -eq $serviceEvidence.processId) 'Synthetic core process is not a child of the service process.'
+    $candidateCoreSha = (Get-FileHash -LiteralPath $pinPaths.candidateCore -Algorithm SHA256).Hash.ToLowerInvariant()
+    $candidateServiceSha = (Get-FileHash -LiteralPath $runtimeProbePowerShellPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    Assert-PreflightTest ($candidateCoreSha -ceq $coreEvidence.sha256 -and $candidateServiceSha -ceq $serviceEvidence.sha256) 'Synthetic process images do not match the staged candidate/test executable hashes.'
+    $expectedBody = [Text.Encoding]::UTF8.GetBytes('core-probe:' + $runtimeProbeChallenge)
+    $expectedBodySha = Get-CvrByteArraySha256 -Bytes $expectedBody
+    $probeRequest = [ordered]@{
+        schemaVersion = 1
+        challenge = $runtimeProbeChallenge
+        candidateCoreSha256 = $candidateCoreSha
+        candidateGuiSha256 = $expectedPins.gui258
+        candidateServiceExeSha256 = $candidateServiceSha
+        service = [ordered]@{
+            processId = $serviceEvidence.processId
+            imagePath = $serviceEvidence.imagePath
+            imageName = $serviceEvidence.imageName
+            sha256 = $serviceEvidence.sha256
+            ownerSid = $serviceEvidence.ownerSid
+            aclSha256 = $serviceEvidence.aclSha256
+        }
+        core = [ordered]@{
+            processId = $coreEvidence.processId
+            imagePath = $coreEvidence.imagePath
+            imageName = $coreEvidence.imageName
+            sha256 = $coreEvidence.sha256
+            aclSha256 = $coreEvidence.aclSha256
+        }
+        probes = @(
+            [ordered]@{
+                protocol = 'dns'
+                address = '127.0.0.1'
+                port = [int]$corePorts.udpPort
+                questionName = 'probe.invalid'
+                expectedAddress = '198.51.100.7'
+                timeoutMs = 1000
+            },
+            [ordered]@{
+                protocol = 'http'
+                proxyAddress = '127.0.0.1'
+                proxyPort = [int]$corePorts.tcpPort
+                url = ('http://probe.invalid:{0}/direct-sentinel' -f [int]$sentinelPorts.tcpPort)
+                expectedStatus = 200
+                expectedBodySha256 = $expectedBodySha
+                timeoutMs = 3000
+            }
+        )
+    }
+    $stagedProbePath = Join-Path $networkLabStageRoot 'windows_idle_runtime_probes.ps1'
+    function Invoke-PreflightRuntimeProbeCase([string]$Name,[object]$Request) {
+        $requestPath = Join-Path $localRoot ('runtime-probe-' + [Guid]::NewGuid().ToString('N') + '.json')
+        $bytes = [Text.UTF8Encoding]::new($false, $true).GetBytes((ConvertTo-Json -InputObject $Request -Depth 10 -Compress -ErrorAction Stop))
+        Write-PreflightTestFile -Path $requestPath -Bytes $bytes -Protected
+        try {
+            $arguments = @('-Mode','Probe','-ExpectedStageRoot',$stageRoot,'-ExpectedPackageManifestSha256',$manifestSha256,'-RequestPath',$requestPath)
+            $result = Invoke-PreflightTestCommand -ScriptPath $stagedProbePath -ScriptArguments $arguments -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -TimeoutSeconds 45
+            Assert-PreflightTest (
+                $result.StdOut -notmatch [regex]::Escape($fixtureRoot) -and
+                $result.StdErr -notmatch [regex]::Escape($fixtureRoot) -and
+                $result.StdOut -notmatch '127\.0\.0\.1|probe\.invalid|direct-sentinel' -and
+                $result.StdErr -notmatch '127\.0\.0\.1|probe\.invalid|direct-sentinel'
+            ) ('Runtime probe result disclosed fixture endpoint data for case ' + $Name + '.')
+            return $result
+        } finally {
+            Remove-Item -LiteralPath $requestPath -Force -ErrorAction Stop
+        }
+    }
+    function Get-PreflightRuntimeProbeCounterSnapshot {
+        return [PSCustomObject]@{
+            coreHttp = [int][IO.File]::ReadAllText($coreHttpCountPath)
+            sentinelHttp = [int][IO.File]::ReadAllText($sentinelHttpCountPath)
+            coreDns = [int][IO.File]::ReadAllText($coreDnsCountPath)
+            sentinelDns = [int][IO.File]::ReadAllText($sentinelDnsCountPath)
+        }
+    }
+    function Get-PreflightRuntimeProbeCounterDelta([object]$Before,[object]$After,[string]$Name) {
+        return ([int]$After.$Name - [int]$Before.$Name)
+    }
+    function Format-PreflightRuntimeProbeCounterDelta([int]$Delta) {
+        if ($Delta -ge 0 -and $Delta -le 10) { return [string]$Delta }
+        return 'unknown'
+    }
+    function Read-PreflightRuntimeProbeMatch([string]$Path) {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return 'not-observed' }
+        $value = [IO.File]::ReadAllText($Path).Trim()
+        if ($value -cin @('true','false')) { return $value }
+        return 'not-observed'
+    }
+    function Get-PreflightRuntimeProbeHttpPhase([string]$StandardError) {
+        $matches = [regex]::Matches($StandardError,'(?m)^CVR_RUNTIME_PROBE_HTTP_PHASE=(proxy-bypass|assembly-load|handler-setup|request-setup|send-wait|send-result|response-headers|stream-open|stream-result|body-read|body-size|body-digest|listener-recheck|verified)\r?$')
+        if ($matches.Count -ne 1) { return 'unknown' }
+        return [string]$matches[0].Groups[1].Value
+    }
+    $probeTargetPaths = @($pinPaths.Values) + @($programFilesPath,$serviceCorePath,$guiPath,$serviceExePath,$manifestPath,$stagedProbePath,$runtimeProbeServiceManifestPath)
+    $probeTargetSnapshot = Get-PreflightTestSnapshot -Paths $probeTargetPaths
+    $probeOutputCountsBefore = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
+    Write-Output 'idle-preflight-fixture: before-core-owned-runtime-probes'
+    $loopbackBypassRequest = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $probeRequest -Depth 10 -Compress) -ErrorAction Stop
+    $loopbackBypassRequest.probes[1].url = ('http://127.0.0.1:{0}/direct-sentinel' -f [int]$sentinelPorts.tcpPort)
+    $loopbackCountsBefore = Get-PreflightRuntimeProbeCounterSnapshot
+    $loopbackBypass = Invoke-PreflightRuntimeProbeCase -Name 'loopback-http-bypass-refusal' -Request $loopbackBypassRequest
+    $loopbackCountsAfter = Get-PreflightRuntimeProbeCounterSnapshot
+    $loopbackPhase = Get-PreflightRuntimeProbeHttpPhase -StandardError ([string]$loopbackBypass.StdErr)
+    Assert-PreflightTest (
+        $loopbackBypass.ExitCode -eq 1 -and
+        [string]$loopbackBypass.Document.status -ceq 'FAIL' -and
+        [string]$loopbackBypass.Document.reason -ceq 'http-response' -and
+        [int]$loopbackBypass.Document.exitCode -eq 1 -and
+        [bool]$loopbackBypass.Document.timedOut -eq $false -and
+        $loopbackPhase -ceq 'proxy-bypass'
+    ) 'Loopback proxy bypass was not refused before issuing HTTP traffic.'
+    Assert-PreflightTest (
+        (Get-PreflightRuntimeProbeCounterDelta $loopbackCountsBefore $loopbackCountsAfter 'coreDns') -eq 1 -and
+        (Get-PreflightRuntimeProbeCounterDelta $loopbackCountsBefore $loopbackCountsAfter 'sentinelDns') -eq 0 -and
+        (Get-PreflightRuntimeProbeCounterDelta $loopbackCountsBefore $loopbackCountsAfter 'coreHttp') -eq 0 -and
+        (Get-PreflightRuntimeProbeCounterDelta $loopbackCountsBefore $loopbackCountsAfter 'sentinelHttp') -eq 0
+    ) 'Loopback bypass must run owned DNS first, then refuse HTTP before contacting either listener.'
+    Write-Output 'idle-preflight-fixture: loopback-proxy-bypass-refusal-passed'
+
+    $probePositiveCountsBefore = Get-PreflightRuntimeProbeCounterSnapshot
+    $probePositive = Invoke-PreflightRuntimeProbeCase -Name 'positive-explicit-core-binding' -Request $probeRequest
+    $probePositiveCountsAfter = Get-PreflightRuntimeProbeCounterSnapshot
+    $probePositiveDoc = $probePositive.Document
+    $probeCoreDnsDelta = Get-PreflightRuntimeProbeCounterDelta $probePositiveCountsBefore $probePositiveCountsAfter 'coreDns'
+    $probeSentinelDnsDelta = Get-PreflightRuntimeProbeCounterDelta $probePositiveCountsBefore $probePositiveCountsAfter 'sentinelDns'
+    $probeCoreHttpDelta = Get-PreflightRuntimeProbeCounterDelta $probePositiveCountsBefore $probePositiveCountsAfter 'coreHttp'
+    $probeSentinelHttpDelta = Get-PreflightRuntimeProbeCounterDelta $probePositiveCountsBefore $probePositiveCountsAfter 'sentinelHttp'
+    $requestLineMatch = Read-PreflightRuntimeProbeMatch $coreTargetMatchPath
+    $challengeMatch = Read-PreflightRuntimeProbeMatch $coreChallengeMatchPath
+    $diagnosticStatus = 'unknown'
+    $diagnosticReason = 'unknown'
+    $diagnosticPhase = Get-PreflightRuntimeProbeHttpPhase -StandardError ([string]$probePositive.StdErr)
+    $diagnosticReceiptExit = 'unknown'
+    $diagnosticProcessExit = 'unknown'
+    $diagnosticTimedOut = 'unknown'
+    $diagnosticProbeCount = 'absent'
+    if ($probePositiveDoc -is [PSCustomObject]) {
+        if ([string]$probePositiveDoc.status -cin @('PASS','FAIL')) { $diagnosticStatus = [string]$probePositiveDoc.status }
+        if ([string]$probePositiveDoc.reason -cin @('verified','stage-binding','input-protection','process-identity','listener-owner','input-invalid','dns-timeout','dns-response','http-timeout','http-response','internal')) {
+            $diagnosticReason = [string]$probePositiveDoc.reason
+        }
+        $receiptExit = $probePositiveDoc.PSObject.Properties['exitCode']
+        if ($receiptExit -and ($receiptExit.Value -is [int] -or $receiptExit.Value -is [long]) -and
+            [long]$receiptExit.Value -ge 0 -and [long]$receiptExit.Value -le 999) {
+            $diagnosticReceiptExit = [string]$receiptExit.Value
+        }
+        $timedOutProperty = $probePositiveDoc.PSObject.Properties['timedOut']
+        if ($timedOutProperty -and $timedOutProperty.Value -is [bool]) {
+            $diagnosticTimedOut = $timedOutProperty.Value.ToString().ToLowerInvariant()
+        }
+        $probesProperty = $probePositiveDoc.PSObject.Properties['probes']
+        if ($probesProperty) {
+            $count = @($probesProperty.Value).Count
+            if ($count -ge 0 -and $count -le 2) { $diagnosticProbeCount = [string]$count }
+        }
+    }
+    if (($probePositive.ExitCode -is [int] -or $probePositive.ExitCode -is [long]) -and
+        [long]$probePositive.ExitCode -ge 0 -and [long]$probePositive.ExitCode -le 999) {
+        $diagnosticProcessExit = [string]$probePositive.ExitCode
+    }
+    Write-Output ('runtime-probe-diagnostic status={0} reason={1} phase={2} receiptExit={3} processExit={4} timedOut={5} probeCount={6} coreDnsDelta={7} sentinelDnsDelta={8} coreHttpDelta={9} sentinelHttpDelta={10} requestLineMatch={11} challengeMatch={12}' -f
+        $diagnosticStatus,$diagnosticReason,$diagnosticPhase,$diagnosticReceiptExit,$diagnosticProcessExit,$diagnosticTimedOut,$diagnosticProbeCount,
+        (Format-PreflightRuntimeProbeCounterDelta $probeCoreDnsDelta),(Format-PreflightRuntimeProbeCounterDelta $probeSentinelDnsDelta),
+        (Format-PreflightRuntimeProbeCounterDelta $probeCoreHttpDelta),(Format-PreflightRuntimeProbeCounterDelta $probeSentinelHttpDelta),
+        $requestLineMatch,$challengeMatch)
+    Assert-PreflightTest (
+        $probePositive.ExitCode -eq 0 -and
+        [string]$probePositiveDoc.status -ceq 'PASS' -and
+        [string]$probePositiveDoc.reason -ceq 'verified' -and
+        [int]$probePositiveDoc.exitCode -eq 0 -and
+        [string]$probePositiveDoc.candidateGuiSha256 -ceq $expectedPins.gui258 -and
+        [string]$probePositiveDoc.candidateServiceExeSha256 -ceq $candidateServiceSha -and
+        @($probePositiveDoc.probes).Count -eq 2 -and
+        [string]$probePositiveDoc.probes[0].protocol -ceq 'dns' -and
+        [bool]$probePositiveDoc.probes[0].passed -and
+        [int]$probePositiveDoc.probes[0].processId -eq $coreEvidence.processId -and
+        [int]$probePositiveDoc.probes[0].listenerOwnerPid -eq $coreEvidence.processId -and
+        [string]$probePositiveDoc.probes[0].coreSha256 -ceq $candidateCoreSha -and
+        [string]$probePositiveDoc.probes[1].protocol -ceq 'http' -and
+        [bool]$probePositiveDoc.probes[1].passed -and
+        [int]$probePositiveDoc.probes[1].processId -eq $coreEvidence.processId -and
+        [int]$probePositiveDoc.probes[1].listenerOwnerPid -eq $coreEvidence.processId -and
+        [string]$probePositiveDoc.probes[1].coreSha256 -ceq $candidateCoreSha -and
+        [string]$probePositiveDoc.probes[1].route -ceq 'explicit-core-proxy' -and
+        $requestLineMatch -ceq 'true' -and
+        $challengeMatch -ceq 'true'
+    ) 'Core-owned DNS/explicit proxy probe did not return process-bound PASS evidence.'
+    Assert-PreflightTest (
+        $probeCoreDnsDelta -eq 1 -and $probeSentinelDnsDelta -eq 0 -and
+        $probeCoreHttpDelta -eq 1 -and $probeSentinelHttpDelta -eq 0
+    ) 'Positive core-owned probes must produce one owned DNS and HTTP exchange and no sentinel traffic.'
+    Write-Output 'idle-preflight-fixture: core-owned-probe-positive-passed'
+
+    $wrongServiceStagePin = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $probeRequest -Depth 10 -Compress) -ErrorAction Stop
+    $wrongServiceStagePin.candidateServiceExeSha256 = [string]$expectedPins.updateHelper
+    $wrongServicePinCountsBefore = Get-PreflightRuntimeProbeCounterSnapshot
+    $wrongServicePinResult = Invoke-PreflightRuntimeProbeCase -Name 'wrong-service-stage-pin' -Request $wrongServiceStagePin
+    $wrongServicePinCountsAfter = Get-PreflightRuntimeProbeCounterSnapshot
+    Assert-PreflightTest ($wrongServicePinResult.ExitCode -eq 1 -and [string]$wrongServicePinResult.Document.status -ceq 'FAIL' -and [string]$wrongServicePinResult.Document.reason -ceq 'stage-binding') 'Service image hash not bound to the stage manifest did not fail closed.'
+    Assert-PreflightTest (
+        (Get-PreflightRuntimeProbeCounterDelta $wrongServicePinCountsBefore $wrongServicePinCountsAfter 'coreHttp') -eq 0 -and
+        (Get-PreflightRuntimeProbeCounterDelta $wrongServicePinCountsBefore $wrongServicePinCountsAfter 'sentinelHttp') -eq 0 -and
+        (Get-PreflightRuntimeProbeCounterDelta $wrongServicePinCountsBefore $wrongServicePinCountsAfter 'coreDns') -eq 0 -and
+        (Get-PreflightRuntimeProbeCounterDelta $wrongServicePinCountsBefore $wrongServicePinCountsAfter 'sentinelDns') -eq 0
+    ) 'Wrong service stage pin reached a network listener.'
+
+    $wrongHttpOwner = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $probeRequest -Depth 10 -Compress) -ErrorAction Stop
+    $wrongHttpOwner.probes[1].proxyPort = [int]$sentinelPorts.tcpPort
+    $wrongHttpResult = Invoke-PreflightRuntimeProbeCase -Name 'wrong-http-owner' -Request $wrongHttpOwner
+    Assert-PreflightTest ($wrongHttpResult.ExitCode -eq 1 -and [string]$wrongHttpResult.Document.status -ceq 'FAIL' -and [string]$wrongHttpResult.Document.reason -ceq 'listener-owner') 'Wrong-owner HTTP listener did not fail closed.'
+    Assert-PreflightTest ([int][IO.File]::ReadAllText($sentinelHttpCountPath) -eq 0) 'Wrong-owner HTTP listener received traffic before ownership refusal.'
+
+    $wrongDnsOwner = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $probeRequest -Depth 10 -Compress) -ErrorAction Stop
+    $wrongDnsOwner.probes[0].port = [int]$sentinelPorts.udpPort
+    $wrongDnsResult = Invoke-PreflightRuntimeProbeCase -Name 'wrong-dns-owner' -Request $wrongDnsOwner
+    Assert-PreflightTest ($wrongDnsResult.ExitCode -eq 1 -and [string]$wrongDnsResult.Document.status -ceq 'FAIL' -and [string]$wrongDnsResult.Document.reason -ceq 'listener-owner') 'Wrong-owner DNS listener did not fail closed.'
+    Assert-PreflightTest ([int][IO.File]::ReadAllText($sentinelDnsCountPath) -eq 0) 'Wrong-owner DNS listener received traffic before ownership refusal.'
+
+    [IO.File]::WriteAllText($noDnsResponsePath,'hold',[Text.UTF8Encoding]::new($false))
+    $dnsTimeout = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $probeRequest -Depth 10 -Compress) -ErrorAction Stop
+    $dnsTimeout.probes[0].timeoutMs = 250
+    $timeoutResult = Invoke-PreflightRuntimeProbeCase -Name 'bounded-dns-timeout' -Request $dnsTimeout
+    Remove-Item -LiteralPath $noDnsResponsePath -Force -ErrorAction Stop
+    Assert-PreflightTest ($timeoutResult.ExitCode -eq 1 -and [string]$timeoutResult.Document.status -ceq 'FAIL' -and [string]$timeoutResult.Document.reason -ceq 'dns-timeout' -and $timeoutResult.Document.timedOut -ceq $true) 'DNS probe did not report its bounded timeout as failure.'
+    Assert-PreflightTestSnapshot $probeTargetSnapshot $probeTargetPaths
+    Assert-CaptureOperatorNoOutput -Before $probeOutputCountsBefore -After (Get-CaptureOperatorOutputCounts -LocalRoot $localRoot) -Reason 'runtime network probes'
+    Write-Output 'idle-preflight-fixture: wrong-owner-direct-sentinel-and-timeout-cases-passed'
+    $deadlineTokens = $null
+    $deadlineParseErrors = $null
+    $deadlineProbeAst = [System.Management.Automation.Language.Parser]::ParseFile(
+        $stagedProbePath,
+        [ref]$deadlineTokens,
+        [ref]$deadlineParseErrors
+    )
+    Assert-PreflightTest ($deadlineParseErrors.Count -eq 0) 'Staged runtime probe source did not parse for its internal reader fixture.'
+    $deadlineFunctionAsts = @($deadlineProbeAst.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+            [string]$node.Name -cin @('Stop-CvrRuntimeProbe','Get-CvrRuntimeProbeSha256','Read-CvrRuntimeProbeBody')
+    }, $true))
+    $deadlineFunctionTexts = @{}
+    foreach ($deadlineFunctionAst in $deadlineFunctionAsts) {
+        $deadlineFunctionTexts[[string]$deadlineFunctionAst.Name] = [string]$deadlineFunctionAst.Extent.Text
+    }
+    Assert-PreflightTest (
+        $deadlineFunctionTexts.Count -eq 3 -and
+        $deadlineFunctionTexts.ContainsKey('Stop-CvrRuntimeProbe') -and
+        $deadlineFunctionTexts.ContainsKey('Get-CvrRuntimeProbeSha256') -and
+        $deadlineFunctionTexts.ContainsKey('Read-CvrRuntimeProbeBody')
+    ) 'Staged runtime probe body reader or its canonical helpers were not found.'
+    $deadlineReaderBody = @'
+param($TestStream,[datetime]$TestDeadline,[Threading.CancellationTokenSource]$TestCancellation)
+__STOP_FUNCTION__
+__SHA_FUNCTION__
+__BODY_FUNCTION__
+$readerResult = $null
+$reason = 'none'
+try {
+    $readerResult = Read-CvrRuntimeProbeBody -Stream $TestStream -Deadline $TestDeadline -Cancellation $TestCancellation
+} catch {
+    $errorText = [string]$_.Exception.GetBaseException().Message
+    if ($errorText -cmatch '^CVR_RUNTIME_PROBE:(http-timeout|http-response)$') { $reason = $Matches[1] }
+    else { $reason = 'unexpected' }
+}
+$readCount = 0
+$readCountProperty = $TestStream.PSObject.Properties['ReadCount']
+if ($readCountProperty) { try { $readCount = [int]$readCountProperty.Value } catch {} }
+return [PSCustomObject]@{
+    Completed = ($null -ne $readerResult)
+    TimedOut = ($reason -ceq 'http-timeout')
+    CancellationRequested = [bool]$TestCancellation.IsCancellationRequested
+    ReadCount = $readCount
+    Position = [long]$TestStream.Position
+}
+'@
+    $deadlineReaderBody = $deadlineReaderBody.Replace('__STOP_FUNCTION__',$deadlineFunctionTexts['Stop-CvrRuntimeProbe'])
+    $deadlineReaderBody = $deadlineReaderBody.Replace('__SHA_FUNCTION__',$deadlineFunctionTexts['Get-CvrRuntimeProbeSha256'])
+    $deadlineReaderBody = $deadlineReaderBody.Replace('__BODY_FUNCTION__',$deadlineFunctionTexts['Read-CvrRuntimeProbeBody'])
+    $deadlineReaderScript = [scriptblock]::Create($deadlineReaderBody)
+    function Invoke-PreflightRuntimeBodyDeadlineCase([IO.Stream]$Stream,[DateTime]$Deadline) {
+        $cancellation = [Threading.CancellationTokenSource]::new()
+        try { return & $deadlineReaderScript $Stream $Deadline $cancellation }
+        finally {
+            $cancellation.Dispose()
+            $Stream.Dispose()
+        }
+    }
+    $deadlineStreamSource = @'
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+public sealed class CvrRuntimeProbeDeadlineTestStream : MemoryStream
+{
+    private readonly int _delayMilliseconds;
+    public int ReadCount { get; private set; }
+    public CvrRuntimeProbeDeadlineTestStream(byte[] bytes, int delayMilliseconds) : base(bytes)
+    {
+        _delayMilliseconds = delayMilliseconds;
+    }
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        ReadCount++;
+        if (ReadCount == 1) Thread.Sleep(_delayMilliseconds);
+        return base.ReadAsync(buffer, offset, count, cancellationToken);
+    }
+}
+'@
+    $null = Add-Type -TypeDefinition $deadlineStreamSource -ErrorAction Stop
+
+    $expiredStream = [IO.MemoryStream]::new([byte[]]@(65,66,67))
+    $expiredDeadline = Invoke-PreflightRuntimeBodyDeadlineCase -Stream $expiredStream -Deadline ([DateTime]::UtcNow.AddMilliseconds(-1))
+    $expiredNoDigest = -not [bool]$expiredDeadline.Completed
+    $expiredNoRead = ([long]$expiredDeadline.Position -eq 0)
+    $expiredPassed = ([bool]$expiredDeadline.TimedOut -and [bool]$expiredDeadline.CancellationRequested -and $expiredNoDigest -and $expiredNoRead)
+    Write-Output ('STCVRC_CASE issue=102 case=expired-before-read result={0} timedOut={1} cancelled={2} noDigest={3} noRead={4}' -f $(if($expiredPassed){'PASS'}else{'FAIL'}),$expiredDeadline.TimedOut,$expiredDeadline.CancellationRequested,$expiredNoDigest,$expiredNoRead)
+
+    $lateDataStream = [CvrRuntimeProbeDeadlineTestStream]::new([byte[]]@(65),600)
+    $lateDataDeadline = Invoke-PreflightRuntimeBodyDeadlineCase -Stream $lateDataStream -Deadline ([DateTime]::UtcNow.AddMilliseconds(300))
+    $lateDataNoDigest = -not [bool]$lateDataDeadline.Completed
+    $lateDataReadStarted = ([int]$lateDataDeadline.ReadCount -eq 1)
+    $lateDataPassed = ([bool]$lateDataDeadline.TimedOut -and [bool]$lateDataDeadline.CancellationRequested -and $lateDataNoDigest -and $lateDataReadStarted)
+    Write-Output ('STCVRC_CASE issue=102 case=late-data result={0} timedOut={1} cancelled={2} noDigest={3} readStarted={4}' -f $(if($lateDataPassed){'PASS'}else{'FAIL'}),$lateDataDeadline.TimedOut,$lateDataDeadline.CancellationRequested,$lateDataNoDigest,$lateDataReadStarted)
+
+    $lateEofStream = [CvrRuntimeProbeDeadlineTestStream]::new([byte[]]@(),600)
+    $lateEofDeadline = Invoke-PreflightRuntimeBodyDeadlineCase -Stream $lateEofStream -Deadline ([DateTime]::UtcNow.AddMilliseconds(300))
+    $lateEofNoDigest = -not [bool]$lateEofDeadline.Completed
+    $lateEofReadStarted = ([int]$lateEofDeadline.ReadCount -eq 1)
+    $lateEofPassed = ([bool]$lateEofDeadline.TimedOut -and [bool]$lateEofDeadline.CancellationRequested -and $lateEofNoDigest -and $lateEofReadStarted)
+    Write-Output ('STCVRC_CASE issue=102 case=late-eof result={0} timedOut={1} cancelled={2} noDigest={3} readStarted={4}' -f $(if($lateEofPassed){'PASS'}else{'FAIL'}),$lateEofDeadline.TimedOut,$lateEofDeadline.CancellationRequested,$lateEofNoDigest,$lateEofReadStarted)
+    if (-not ($expiredPassed -and $lateDataPassed -and $lateEofPassed)) {
+        throw 'Runtime probe body reader accepted data or EOF outside its absolute deadline.'
+    }
+    Stop-PreflightRuntimeProbeProcesses -Processes $runtimeProbeProcesses -StopPaths $runtimeProbeStopPaths
+    $runtimeProbeStopPaths = @()
+    Write-Output 'idle-preflight-fixture: core-owned-runtime-probes-passed'
+
     $pinnedFiles = [ordered]@{
         gui258 = $pinPaths.gui258
         serviceExe258 = $pinPaths.serviceExe258
@@ -1449,16 +2075,22 @@ exit ([int]$operatorExitCode)
 
 } finally {
     try {
-        if ($legacyFixture) { Remove-CvrSyntheticLegacyPreimage -Fixture $legacyFixture }
+        if ($runtimeProbeProcesses.Count -gt 0) {
+            Stop-PreflightRuntimeProbeProcesses -Processes $runtimeProbeProcesses -StopPaths $runtimeProbeStopPaths
+        }
     } finally {
         try {
-            if (Test-Path -LiteralPath $fixtureRoot -PathType Container) {
-                Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction Stop
-            }
+            if ($legacyFixture) { Remove-CvrSyntheticLegacyPreimage -Fixture $legacyFixture }
         } finally {
-            $env:APPDATA = $originalAppData
-            $env:ProgramData = $originalProgramData
-            $env:ProgramFiles = $originalProgramFiles
+            try {
+                if (Test-Path -LiteralPath $fixtureRoot -PathType Container) {
+                    Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction Stop
+                }
+            } finally {
+                $env:APPDATA = $originalAppData
+                $env:ProgramData = $originalProgramData
+                $env:ProgramFiles = $originalProgramFiles
+            }
         }
     }
 }

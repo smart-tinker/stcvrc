@@ -449,6 +449,37 @@ function Invoke-CvrRuntimeProbeDns {
     }
 }
 
+function Read-CvrRuntimeProbeBody {
+    param(
+        [Parameter(Mandatory = $true)][IO.Stream]$Stream,
+        [Parameter(Mandatory = $true)][DateTime]$Deadline,
+        [Parameter(Mandatory = $true)][Threading.CancellationTokenSource]$Cancellation
+    )
+    $memory = [IO.MemoryStream]::new()
+    $buffer = [byte[]]::new(4096)
+    try {
+        $script:httpPhase = 'body-read'
+        while ($true) {
+            $remaining = [int][Math]::Max(1, ($Deadline - [DateTime]::UtcNow).TotalMilliseconds)
+            $readTask = $Stream.ReadAsync($buffer, 0, $buffer.Length, $Cancellation.Token)
+            if (-not $readTask.Wait($remaining)) {
+                $Cancellation.Cancel()
+                Stop-CvrRuntimeProbe 'http-timeout'
+            }
+            $read = [int]$readTask.GetAwaiter().GetResult()
+            if ($read -eq 0) { break }
+            $script:httpPhase = 'body-size'
+            if ($memory.Length + $read -gt 65536) { Stop-CvrRuntimeProbe 'http-response' }
+            $script:httpPhase = 'body-read'
+            $memory.Write($buffer, 0, $read)
+        }
+        $script:httpPhase = 'body-digest'
+        return (Get-CvrRuntimeProbeSha256 -Bytes ([byte[]]$memory.ToArray()))
+    } finally {
+        $memory.Dispose()
+    }
+}
+
 function Invoke-CvrRuntimeProbeHttp {
     param(
         [Parameter(Mandatory = $true)][object]$Probe,
@@ -537,28 +568,10 @@ function Invoke-CvrRuntimeProbeHttp {
         }
         $script:httpPhase = 'stream-result'
         $bodyStream = $streamTask.GetAwaiter().GetResult()
-        $memory = [IO.MemoryStream]::new()
-        $buffer = [byte[]]::new(4096)
         try {
             $script:httpPhase = 'body-read'
-            while ($true) {
-                $remaining = [int][Math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
-                $readTask = $bodyStream.ReadAsync($buffer, 0, $buffer.Length, $cancel.Token)
-                if (-not $readTask.Wait($remaining)) {
-                    $cancel.Cancel()
-                    Stop-CvrRuntimeProbe 'http-timeout'
-                }
-                $read = [int]$readTask.GetAwaiter().GetResult()
-                if ($read -eq 0) { break }
-                $script:httpPhase = 'body-size'
-                if ($memory.Length + $read -gt 65536) { Stop-CvrRuntimeProbe 'http-response' }
-                $script:httpPhase = 'body-read'
-                $memory.Write($buffer, 0, $read)
-            }
-            $script:httpPhase = 'body-digest'
-            $bodySha = Get-CvrRuntimeProbeSha256 -Bytes ([byte[]]$memory.ToArray())
+            $bodySha = Read-CvrRuntimeProbeBody -Stream $bodyStream -Deadline $deadline -Cancellation $cancel
         } finally {
-            $memory.Dispose()
             if ($bodyStream) { $bodyStream.Dispose() }
         }
         if ($bodySha -cne [string]$Probe.expectedBodySha256) { Stop-CvrRuntimeProbe 'http-response' }
