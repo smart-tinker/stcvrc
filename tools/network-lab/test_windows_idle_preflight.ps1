@@ -771,9 +771,19 @@ try {
                     try {
                         $clientClosed = ($stream.ReadByte() -lt 0)
                     } catch [Net.Sockets.SocketException] {
-                        $clientClosed = $true
+                        $clientClosed = ($_.Exception.SocketErrorCode -in @(
+                            [Net.Sockets.SocketError]::ConnectionReset,
+                            [Net.Sockets.SocketError]::ConnectionAborted
+                        ))
                     } catch [IO.IOException] {
-                        $clientClosed = $true
+                        $socketFailure = $_.Exception.GetBaseException()
+                        $clientClosed = (
+                            $socketFailure -is [Net.Sockets.SocketException] -and
+                            $socketFailure.SocketErrorCode -in @(
+                                [Net.Sockets.SocketError]::ConnectionReset,
+                                [Net.Sockets.SocketError]::ConnectionAborted
+                            )
+                        )
                     }
                     if ($ClientClosedPath) {
                         $closedObservation = [PSCustomObject]@{ closed = [bool]$clientClosed }
@@ -885,7 +895,6 @@ exit $child.ExitCode
     $coreTargetMatchPath = Join-Path $runtimeProbeServerRoot 'core-target-match.txt'
     $coreChallengeMatchPath = Join-Path $runtimeProbeServerRoot 'core-challenge-match.txt'
     $coreClientClosedPath = Join-Path $runtimeProbeServerRoot 'core-client-closed.json'
-    $holdHeadersTarget = ('http://probe.invalid:{0}/hold-headers' -f [int]$sentinelPorts.tcpPort)
     $runtimeProbeStopPaths = @($coreStopPath,$sentinelStopPath)
     foreach ($countPath in @($coreHttpCountPath,$coreDnsCountPath,$sentinelHttpCountPath,$sentinelDnsCountPath)) {
         [IO.File]::WriteAllText($countPath,'0',[Text.UTF8Encoding]::new($false))
@@ -899,6 +908,7 @@ exit $child.ExitCode
     )
     $null = $runtimeProbeProcesses.Add($sentinelProcess)
     $sentinelPorts = Wait-PreflightRuntimeProbeJson -Path $sentinelPortsPath -Primary $sentinelProcess -TimeoutSeconds 10
+    $holdHeadersTarget = ('http://probe.invalid:{0}/hold-headers' -f [int]$sentinelPorts.tcpPort)
     $serviceProcess = Start-PreflightRuntimeProbeProcess -PowerShellPath $runtimeProbePowerShellPath -ScriptPath $runtimeProbeServiceScript -ScriptArguments @(
         '-PowerShellPath',$runtimeProbePowerShellPath,'-ServerPath',$runtimeProbeServerScript,
         '-PortsPath',$corePortsPath,'-StopPath',$coreStopPath,'-HttpCountPath',$coreHttpCountPath,
@@ -1179,8 +1189,23 @@ exit $child.ExitCode
     Assert-PreflightTest ($deadlineInvokeAsts.Count -eq 1) 'Staged full HTTP runtime probe function was not found.'
     $deadlineInvokeText = [string]$deadlineInvokeAsts[0].Extent.Text
     $listenerRecheckPosition = $deadlineInvokeText.LastIndexOf('Assert-CvrRuntimeProbeListener')
+    $postOwnerDeadlinePosition = $deadlineInvokeText.LastIndexOf('Assert-CvrRuntimeProbeDeadline')
+    $responseDisposePosition = $deadlineInvokeText.LastIndexOf('$response.Dispose()')
+    $requestDisposePosition = $deadlineInvokeText.LastIndexOf('$request.Dispose()')
+    $clientDisposePosition = $deadlineInvokeText.LastIndexOf('$client.Dispose()')
+    $cancelPosition = $deadlineInvokeText.LastIndexOf('$cancel.Cancel()')
+    $cancelDisposePosition = $deadlineInvokeText.LastIndexOf('$cancel.Dispose()')
+    $resourceCleanupPosition = [Math]::Max([Math]::Max($responseDisposePosition,$requestDisposePosition),$clientDisposePosition)
     $successGuardPosition = $deadlineInvokeText.LastIndexOf('New-CvrRuntimeProbeHttpSuccess')
-    Assert-PreflightTest ($listenerRecheckPosition -ge 0 -and $successGuardPosition -gt $listenerRecheckPosition) 'HTTP success guard must run after the listener owner recheck.'
+    $successAfterCleanup = (
+        $listenerRecheckPosition -ge 0 -and
+        $postOwnerDeadlinePosition -gt $listenerRecheckPosition -and
+        $resourceCleanupPosition -ge 0 -and
+        $cancelPosition -gt $resourceCleanupPosition -and
+        $cancelDisposePosition -gt $cancelPosition -and
+        $successGuardPosition -gt $cancelDisposePosition
+    )
+    Assert-PreflightTest $successAfterCleanup 'HTTP success guard must run after owner recheck and all resource and cancellation cleanup.'
     $deadlineReaderBody = @'
 param($TestStream,[datetime]$TestDeadline,[Threading.CancellationTokenSource]$TestCancellation)
 __STOP_FUNCTION__
@@ -1215,6 +1240,7 @@ return [PSCustomObject]@{
     $deadlineReaderBody = $deadlineReaderBody.Replace('__WAIT_FUNCTION__',$deadlineFunctionTexts['Wait-CvrRuntimeProbeTask'])
     $deadlineReaderBody = $deadlineReaderBody.Replace('__BODY_FUNCTION__',$deadlineFunctionTexts['Read-CvrRuntimeProbeBody'])
     $deadlineReaderBody = $deadlineReaderBody.Replace('__SUCCESS_FUNCTION__',$deadlineFunctionTexts['New-CvrRuntimeProbeHttpSuccess'])
+    $deadlineReaderScript = [scriptblock]::Create($deadlineReaderBody)
     $deadlineOperationBody = @'
 param([datetime]$TestDeadline)
 __STOP_FUNCTION__
@@ -1233,23 +1259,38 @@ try {
     $taskTimedOut = ([string]$_.Exception.GetBaseException().Message -ceq 'CVR_RUNTIME_PROBE:http-timeout')
 }
 $taskCancellation.Dispose()
+$ownerCancellation = [Threading.CancellationTokenSource]::new()
+$ownerTimedOut = $false
+try {
+    Assert-CvrRuntimeProbeDeadline -Deadline $TestDeadline -Cancellation $ownerCancellation
+} catch {
+    $ownerTimedOut = ([string]$_.Exception.GetBaseException().Message -ceq 'CVR_RUNTIME_PROBE:http-timeout')
+}
+$ownerCancelled = [bool]$ownerCancellation.IsCancellationRequested
+$ownerCancellation.Dispose()
+$cleanupResource = [IO.MemoryStream]::new()
+$cleanupResource.Dispose()
 $successCancellation = [Threading.CancellationTokenSource]::new()
+$successCancellation.Cancel()
+$successCancelled = [bool]$successCancellation.IsCancellationRequested
+$successCancellation.Dispose()
 $successReturned = $false
 $successTimedOut = $false
 try {
-    $null = New-CvrRuntimeProbeHttpSuccess -Probe ([PSCustomObject]@{ protocol = 'http' }) -CoreProcessId 1 -BodySha256 ('0' * 64) -Deadline $TestDeadline -Cancellation $successCancellation
+    $null = New-CvrRuntimeProbeHttpSuccess -Probe ([PSCustomObject]@{ protocol = 'http' }) -CoreProcessId 1 -BodySha256 ('0' * 64) -Deadline $TestDeadline
     $successReturned = $true
 } catch {
     $successTimedOut = ([string]$_.Exception.GetBaseException().Message -ceq 'CVR_RUNTIME_PROBE:http-timeout')
 }
-$successCancelled = [bool]$successCancellation.IsCancellationRequested
-$successCancellation.Dispose()
 return [PSCustomObject]@{
     TaskTimedOut = $taskTimedOut
     TaskReturned = $taskReturned
+    OwnerTimedOut = $ownerTimedOut
+    OwnerCancelled = $ownerCancelled
     SuccessTimedOut = $successTimedOut
     SuccessReturned = $successReturned
     SuccessCancelled = $successCancelled
+    CleanupCompleted = $cleanupResource.CanRead -eq $false
 }
 '@
     $deadlineOperationBody = $deadlineOperationBody.Replace('__STOP_FUNCTION__',$deadlineFunctionTexts['Stop-CvrRuntimeProbe'])
@@ -1325,10 +1366,12 @@ public sealed class CvrRuntimeProbeDeadlineTestStream : MemoryStream
     $operationDeadlineResult = & $deadlineOperationScript $expiredSuccessDeadline
     $successGuardPassed = (
         [bool]$operationDeadlineResult.TaskTimedOut -and -not [bool]$operationDeadlineResult.TaskReturned -and
+        [bool]$operationDeadlineResult.OwnerTimedOut -and [bool]$operationDeadlineResult.OwnerCancelled -and
         [bool]$operationDeadlineResult.SuccessTimedOut -and -not [bool]$operationDeadlineResult.SuccessReturned -and
-        [bool]$operationDeadlineResult.SuccessCancelled -and $successGuardPosition -gt $listenerRecheckPosition
+        [bool]$operationDeadlineResult.SuccessCancelled -and [bool]$operationDeadlineResult.CleanupCompleted -and
+        [bool]$successAfterCleanup
     )
-    Write-Output ('STCVRC_CASE issue=102 case=full-operation-deadline result={0} taskTimedOut={1} taskReturned={2} finalTimedOut={3} finalReturned={4} cancelled={5} afterOwnerCheck={6}' -f $(if($successGuardPassed){'PASS'}else{'FAIL'}),$operationDeadlineResult.TaskTimedOut,$operationDeadlineResult.TaskReturned,$operationDeadlineResult.SuccessTimedOut,$operationDeadlineResult.SuccessReturned,$operationDeadlineResult.SuccessCancelled,($successGuardPosition -gt $listenerRecheckPosition))
+    Write-Output ('STCVRC_CASE issue=102 case=cleanup-window-deadline result={0} taskTimedOut={1} taskReturned={2} ownerTimedOut={3} ownerCancelled={4} finalTimedOut={5} finalReturned={6} cancelled={7} cleanupCompleted={8} afterCleanup={9}' -f $(if($successGuardPassed){'PASS'}else{'FAIL'}),$operationDeadlineResult.TaskTimedOut,$operationDeadlineResult.TaskReturned,$operationDeadlineResult.OwnerTimedOut,$operationDeadlineResult.OwnerCancelled,$operationDeadlineResult.SuccessTimedOut,$operationDeadlineResult.SuccessReturned,$operationDeadlineResult.SuccessCancelled,$operationDeadlineResult.CleanupCompleted,$successAfterCleanup)
     if (-not $successGuardPassed) {
         throw 'Runtime probe accepted completed work after the overall deadline.'
     }

@@ -84,10 +84,9 @@ function New-CvrRuntimeProbeHttpSuccess {
         [Parameter(Mandatory = $true)][object]$Probe,
         [Parameter(Mandatory = $true)][int]$CoreProcessId,
         [Parameter(Mandatory = $true)][string]$BodySha256,
-        [Parameter(Mandatory = $true)][DateTime]$Deadline,
-        [Parameter(Mandatory = $true)][Threading.CancellationTokenSource]$Cancellation
+        [Parameter(Mandatory = $true)][DateTime]$Deadline
     )
-    Assert-CvrRuntimeProbeDeadline -Deadline $Deadline -Cancellation $Cancellation
+    if ([DateTime]::UtcNow -ge $Deadline) { Stop-CvrRuntimeProbe 'http-timeout' }
     $success = [PSCustomObject]@{
         Protocol = [string]$Probe.protocol
         Passed = [bool]$true
@@ -96,7 +95,7 @@ function New-CvrRuntimeProbeHttpSuccess {
         ResponseSha256 = $BodySha256
         Route = 'explicit-core-proxy'
     }
-    Assert-CvrRuntimeProbeDeadline -Deadline $Deadline -Cancellation $Cancellation
+    if ([DateTime]::UtcNow -ge $Deadline) { Stop-CvrRuntimeProbe 'http-timeout' }
     return $success
 }
 
@@ -655,7 +654,6 @@ function Invoke-CvrRuntimeProbeHttp {
         }
         Assert-CvrRuntimeProbeDeadline -Deadline $deadline -Cancellation $cancel
         $script:httpPhase = 'verified'
-        return New-CvrRuntimeProbeHttpSuccess -Probe $Probe -CoreProcessId $CoreProcessId -BodySha256 $bodySha -Deadline $deadline -Cancellation $cancel
     } catch {
         if ($_.Exception.Message -match '^CVR_RUNTIME_PROBE:') { throw }
         if ($_.Exception.GetBaseException() -is [OperationCanceledException] -or
@@ -664,11 +662,21 @@ function Invoke-CvrRuntimeProbeHttp {
         }
         Stop-CvrRuntimeProbe 'http-response'
     } finally {
-        $cancel.Dispose()
         if ($response) { $response.Dispose() }
         $request.Dispose()
         $client.Dispose()
+        try {
+            if ([DateTime]::UtcNow -ge $deadline) {
+                $cancel.Cancel()
+                Stop-CvrRuntimeProbe 'http-timeout'
+            }
+            $cancel.Cancel()
+        } finally {
+            $cancel.Dispose()
+        }
     }
+    if ([DateTime]::UtcNow -ge $deadline) { Stop-CvrRuntimeProbe 'http-timeout' }
+    return New-CvrRuntimeProbeHttpSuccess -Probe $Probe -CoreProcessId $CoreProcessId -BodySha256 $bodySha -Deadline $deadline
 }
 
 try {
