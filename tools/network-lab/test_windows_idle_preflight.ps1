@@ -2637,6 +2637,9 @@ exit ([int]$operatorExitCode)
     $issue123OverlayGuiTypedState.ExpectedBodyException = New-CvrNativeProcessException -Role 'installer-2.5.10' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false
     $issue123OverlayGuiTypedState.CleanupFailures['installer-2.5.10'] = [IO.IOException]::new('synthetic overlay installer cleanup failure')
     $issue123OverlayGuiTypedState.CleanupFailures['overlay-gui-2.5.10'] = New-CvrNativeProcessException -Role 'gui-2.5.10' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false
+    $issue123InstallerPass = Invoke-Issue123StagedCase -State $issue123InstallerState -StageRoot $networkLabStageRoot -SnapshotPaths $issue123Targets -ExpectedStartRoles 'installer-2.5.8' -ExpectedCloseRoles 'installer-2.5.8' -ExpectedSnapshotCalls 0
+    $issue123OverlayInstallerTypedPass = Invoke-Issue123StagedCase -State $issue123OverlayInstallerTypedState -StageRoot $networkLabStageRoot -SnapshotPaths $issue123Targets -ExpectedStartRoles 'overlay-gui-2.5.10,installer-2.5.10' -ExpectedCloseRoles 'installer-2.5.10,overlay-gui-2.5.10' -ExpectedSnapshotCalls 1
+    $issue123OverlayGuiTypedPass = Invoke-Issue123StagedCase -State $issue123OverlayGuiTypedState -StageRoot $networkLabStageRoot -SnapshotPaths $issue123Targets -ExpectedStartRoles 'overlay-gui-2.5.10,installer-2.5.10' -ExpectedCloseRoles 'installer-2.5.10,overlay-gui-2.5.10' -ExpectedSnapshotCalls 1
     $issue123StagedPass = ($issue123InstallerPass -and $issue123OverlayInstallerTypedPass -and $issue123OverlayGuiTypedPass)
     # Issue 124: execute the production recovery catch bodies with typed and ordinary failures.
     $recoveryOperatorPath124 = Join-Path $PSScriptRoot 'windows_idle_preflight_target_operator.ps1'
@@ -2650,48 +2653,83 @@ exit ([int]$operatorExitCode)
         $node.Name -ceq 'Invoke-CvrIdlePreflightTargetAcceptance'
     },$true)
     if (-not $recoveryAcceptanceAst124) { throw 'Packaged recovery acceptance function was not found.' }
-    $coreRestoreTries124 = @(
+    $coreRestoreTries124 = [Collections.Generic.List[object]]::new()
+    $serviceRestoreTries124 = [Collections.Generic.List[object]]::new()
+    $recoveryTryNodes124 = @(
         $recoveryAcceptanceAst124.FindAll({
             param($node)
             $node -is [System.Management.Automation.Language.TryStatementAst] -and
-            $node.Body.Extent.Text.Contains('Restore-CvrCorePairPreimage')
-        },$true) | Sort-Object { $_.Extent.StartOffset }
-    )
-    $serviceRestoreTries124 = @(
-        $recoveryAcceptanceAst124.FindAll({
-            param($node)
-            $node -is [System.Management.Automation.Language.TryStatementAst] -and
-            $node.Body.Extent.Text.Contains("Install-CvrIdleService -Version '2.5.8'")
+            $node.CatchClauses.Count -eq 1
         },$true)
     )
+    foreach ($tryNode124 in $recoveryTryNodes124) {
+        $coreCallFound124 = $false
+        $serviceCallFound124 = $false
+        foreach ($statement124 in @($tryNode124.Body.Statements)) {
+            if ($statement124 -is [System.Management.Automation.Language.TryStatementAst] -or
+                $statement124 -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) { continue }
+            if (-not $coreCallFound124 -and $statement124.Find({
+                param($statementNode)
+                $statementNode -is [System.Management.Automation.Language.CommandAst] -and
+                $statementNode.GetCommandName() -ceq 'Restore-CvrCorePairPreimage'
+            },$false)) { $coreCallFound124 = $true }
+            if (-not $serviceCallFound124 -and $statement124.Find({
+                param($statementNode)
+                $statementNode -is [System.Management.Automation.Language.CommandAst] -and
+                $statementNode.GetCommandName() -ceq 'Install-CvrIdleService'
+            },$false)) { $serviceCallFound124 = $true }
+        }
+        if ($coreCallFound124) { $coreRestoreTries124.Add($tryNode124) }
+        if ($serviceCallFound124) { $serviceRestoreTries124.Add($tryNode124) }
+    }
     Assert-PreflightTest (
         $coreRestoreTries124.Count -eq 2 -and
+        $serviceRestoreTries124.Count -eq 1 -and
         $coreRestoreTries124[0].CatchClauses.Count -eq 1 -and
         $coreRestoreTries124[1].CatchClauses.Count -eq 1 -and
-        $serviceRestoreTries124.Count -eq 1 -and
         $serviceRestoreTries124[0].CatchClauses.Count -eq 1
-    ) 'Expected each packaged core-preimage and recovery-service catch to be available for the behavior fixture.'
+    ) 'Expected exactly two packaged core-preimage catches and one idle-service catch at their direct command boundaries.'
     $recoveryCatchProbeModule = New-Module -Name 'CvrIssue124RecoveryCatchProbe' -ArgumentList @($PSScriptRoot,$recoveryOperatorPath124) -ScriptBlock {
         param([string]$TestSourceRoot,[string]$OperatorPath)
         . (Join-Path $TestSourceRoot 'windows_native_waits.ps1')
         . $OperatorPath
         $script:issue124RecoveryProbe = $null
+        function Restore-CvrCorePairPreimage {
+            param([object]$Preimage,[string]$HelperVersion)
+            $script:issue124RecoveryProbe.CommandCalls++
+            throw $script:issue124RecoveryProbe.ExpectedException
+        }
+        function Install-CvrIdleService {
+            param([string]$Version,[string]$InstallDirectory,[object]$ProgramFilesEntry,[object]$CoreEntry,[bool]$CoreShouldBeRunning)
+            $script:issue124RecoveryProbe.CommandCalls++
+            throw $script:issue124RecoveryProbe.ExpectedException
+        }
         function InvokeCvrIssue124RecoveryCatchProbe {
-            param([string]$CatchBody,[object]$ExpectedException)
+            param([string]$TryBody,[string]$CatchBody,[object]$ExpectedException)
             $restoreErrors = [Collections.Generic.List[string]]::new()
             $script:issue124RecoveryProbe = [PSCustomObject]@{
                 ExpectedException = $ExpectedException
                 ObservedException = $null
+                CommandCalls = 0
                 NextOperationCalls = 0
             }
-            $probeSource = 'try { throw $script:issue124RecoveryProbe.ExpectedException } catch ' + $CatchBody +
+            $capture = [PSCustomObject]@{
+                corePair = [PSCustomObject]@{
+                    programFiles = [PSCustomObject]@{ path='synthetic-program-files' }
+                    service = [PSCustomObject]@{ path='synthetic-service-core' }
+                }
+            }
+            $installDirectory = [IO.Path]::GetTempPath()
+            $restoreProgressState = [PSCustomObject]@{ RestoreStep=$null }
+            $probeSource = 'try ' + $TryBody + ' catch ' + $CatchBody +
                 [Environment]::NewLine + '$script:issue124RecoveryProbe.NextOperationCalls++'
             $probeScript = [System.Management.Automation.ScriptBlock]::Create($probeSource)
-            try { & $probeScript } catch {
+            try { $null = & $probeScript } catch {
                 $script:issue124RecoveryProbe.ObservedException = $_.Exception.GetBaseException()
             }
             return [PSCustomObject]@{
                 ObservedException = $script:issue124RecoveryProbe.ObservedException
+                CommandCalls = [int]$script:issue124RecoveryProbe.CommandCalls
                 NextOperationCalls = [int]$script:issue124RecoveryProbe.NextOperationCalls
                 RestoreErrorCount = [int]$restoreErrors.Count
             }
@@ -2701,6 +2739,11 @@ exit ([int]$operatorExitCode)
     try {
         $recoveryCatchProbeApi = Import-Module -ModuleInfo $recoveryCatchProbeModule -AsCustomObject -Force -ErrorAction Stop
         $expectedRecoveryStop124 = New-CvrNativeProcessException -Role 'helper-2.5.8' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false
+        $recoveryTryBodies124 = @(
+            $coreRestoreTries124[0].Body.Extent.Text
+            $coreRestoreTries124[1].Body.Extent.Text
+            $serviceRestoreTries124[0].Body.Extent.Text
+        )
         $recoveryCatchBodies124 = @(
             $coreRestoreTries124[0].CatchClauses[0].Body.Extent.Text
             $coreRestoreTries124[1].CatchClauses[0].Body.Extent.Text
@@ -2709,27 +2752,29 @@ exit ([int]$operatorExitCode)
         $recoveryCatchNames124 = @('restore-preimage-core-pair','restore-final-core-pair','restore-idle-service')
         $recoveryCatchPass124 = $true
         for ($catchIndex124 = 0; $catchIndex124 -lt $recoveryCatchBodies124.Count; $catchIndex124++) {
-            $catchResult124 = $recoveryCatchProbeApi.InvokeCvrIssue124RecoveryCatchProbe($recoveryCatchBodies124[$catchIndex124],$expectedRecoveryStop124)
+            $catchResult124 = $recoveryCatchProbeApi.InvokeCvrIssue124RecoveryCatchProbe($recoveryTryBodies124[$catchIndex124],$recoveryCatchBodies124[$catchIndex124],$expectedRecoveryStop124)
             $sameTypedStop124 = (
                 $catchResult124.ObservedException -is [Stcvrc.CvrNativeProcessException] -and
                 [object]::ReferenceEquals($catchResult124.ObservedException,$expectedRecoveryStop124)
             )
-            $catchPass124 = $sameTypedStop124 -and $catchResult124.NextOperationCalls -eq 0
+            $catchPass124 = $sameTypedStop124 -and $catchResult124.CommandCalls -eq 1 -and $catchResult124.NextOperationCalls -eq 0
             $recoveryCatchPass124 = $recoveryCatchPass124 -and $catchPass124
-            Write-Host ('STCVRC_CASE issue=124 case={0} result={1} sameTypedException={2} nextOperations={3} restoreErrors={4}' -f
-                $recoveryCatchNames124[$catchIndex124],$(if($catchPass124){'PASS'}else{'RED'}),$sameTypedStop124,$catchResult124.NextOperationCalls,$catchResult124.RestoreErrorCount)
+            Write-Host ('STCVRC_CASE issue=124 case={0} result={1} sameTypedException={2} commandCalls={3} nextOperations={4} restoreErrors={5}' -f
+                $recoveryCatchNames124[$catchIndex124],$(if($catchPass124){'PASS'}else{'RED'}),$sameTypedStop124,$catchResult124.CommandCalls,$catchResult124.NextOperationCalls,$catchResult124.RestoreErrorCount)
         }
-        $ordinaryRecoveryProbe124 = $catchResult124 = $recoveryCatchProbeApi.InvokeCvrIssue124RecoveryCatchProbe(
+        $ordinaryRecoveryProbe124 = $recoveryCatchProbeApi.InvokeCvrIssue124RecoveryCatchProbe(
+            $recoveryTryBodies124[0],
             $recoveryCatchBodies124[0],
             [IO.IOException]::new('synthetic ordinary recovery failure')
         )
         $ordinaryRecoveryPass124 = (
             $null -eq $ordinaryRecoveryProbe124.ObservedException -and
+            $ordinaryRecoveryProbe124.CommandCalls -eq 1 -and
             $ordinaryRecoveryProbe124.NextOperationCalls -eq 1 -and
             $ordinaryRecoveryProbe124.RestoreErrorCount -eq 1
         )
-        Write-Host ('STCVRC_CASE issue=124 case=ordinary-recovery-catch result={0} nextOperations={1} restoreErrors={2}' -f
-            $(if($ordinaryRecoveryPass124){'PASS'}else{'RED'}),$ordinaryRecoveryProbe124.NextOperationCalls,$ordinaryRecoveryProbe124.RestoreErrorCount)
+        Write-Host ('STCVRC_CASE issue=124 case=ordinary-recovery-catch result={0} commandCalls={1} nextOperations={2} restoreErrors={3}' -f
+            $(if($ordinaryRecoveryPass124){'PASS'}else{'RED'}),$ordinaryRecoveryProbe124.CommandCalls,$ordinaryRecoveryProbe124.NextOperationCalls,$ordinaryRecoveryProbe124.RestoreErrorCount)
     } finally {
         Remove-Module -Name 'CvrIssue124RecoveryCatchProbe' -Force -ErrorAction SilentlyContinue
     }
