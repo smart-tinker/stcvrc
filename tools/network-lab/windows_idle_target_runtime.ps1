@@ -269,6 +269,8 @@ function Restore-CvrCorePairPreimage {
             throw 'service core ACL mismatch'
         }
     } catch {
+        $stopError = $_.Exception.GetBaseException()
+        if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $stopError) { throw $stopError }
         if (-not $serviceRestoreDiagnostic) {
             $failure = [string]$_.Exception.Message
             $serviceRestoreDiagnostic = if ($failure -match '^service core preimage backup validation failed at ') {

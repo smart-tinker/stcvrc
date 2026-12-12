@@ -248,10 +248,11 @@ function Invoke-CvrIdleStoppedMutation {
 function Invoke-CvrIdleRecoveryInstallerAttempt {
     param(
         [Parameter(Mandatory)][scriptblock]$InstallerScript,
-        [Parameter(Mandatory)][Collections.Generic.List[string]]$RestoreErrors
+        [Parameter(Mandatory)][AllowEmptyCollection()][Collections.Generic.List[string]]$RestoreErrors
     )
     try { return & $InstallerScript } catch {
         $installerError = $_.Exception.GetBaseException()
+        if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $installerError) { throw $installerError }
         $RestoreErrors.Add('installer:' + $installerError.GetType().Name)
     }
 }
