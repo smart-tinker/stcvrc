@@ -1,5 +1,13 @@
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.ServiceProcess
+$statusType = 'System.ServiceProcess.ServiceControllerStatus' -as [type]
+if ($null -eq $statusType) {
+    foreach ($assemblyName in @('System.ServiceProcess', 'System.ServiceProcess.ServiceController')) {
+        try { Add-Type -AssemblyName $assemblyName -ErrorAction Stop } catch { }
+        $statusType = 'System.ServiceProcess.ServiceControllerStatus' -as [type]
+        if ($null -ne $statusType) { break }
+    }
+}
+if ($null -eq $statusType) { throw 'Synthetic idle-service test cannot load the service status type.' }
 
 $installerPath = Join-Path $PSScriptRoot 'windows_install_update.ps1'
 if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
@@ -168,6 +176,25 @@ function Write-CvrFixtureDesiredDocument {
     $null = New-Item -ItemType Directory -Path $ownerDirectory -Force
     [IO.File]::WriteAllText((Join-Path $ownerDirectory 'desired-state.json'), (ConvertTo-Json -InputObject $Desired -Depth 16 -Compress), [System.Text.UTF8Encoding]::new($false))
 }
+function Write-CvrFixtureDesiredRawJson {
+    param(
+        [Parameter(Mandatory=$true)][string]$Json,
+        [Parameter(Mandatory=$true)][System.Text.Encoding]$Encoding
+    )
+    $key = Get-CvrIdleServiceOwnerKey -Sid $script:fixtureSid
+    $ownerDirectory = Join-Path (Join-Path $script:serviceData 'users') $key
+    $null = New-Item -ItemType Directory -Path $ownerDirectory -Force
+    $stream = [IO.MemoryStream]::new()
+    try {
+        $preamble = $Encoding.GetPreamble()
+        $jsonBytes = $Encoding.GetBytes($Json)
+        $stream.Write($preamble, 0, $preamble.Length)
+        $stream.Write($jsonBytes, 0, $jsonBytes.Length)
+        [IO.File]::WriteAllBytes((Join-Path $ownerDirectory 'desired-state.json'), $stream.ToArray())
+    } finally {
+        $stream.Dispose()
+    }
+}
 function Write-CvrFixtureDesiredState {
     param([bool]$ShouldRun)
     $desired = New-CvrFixtureDesiredDocument
@@ -258,6 +285,12 @@ try {
     $failure = Invoke-CvrFixtureInstall
     Assert-CvrFixtureBoundary -Case 'explicit-false-with-valid-config-objects' -Failure $failure
 
+    Reset-CvrFixtureState
+    $maxU64Json = '{"core_should_be_running":false,"last_clash_config":{"core_config":{"core_path":"synthetic-core","core_ipc_path":"synthetic-ipc","config_path":"synthetic-config","config_dir":"synthetic-config-dir"},"log_config":{"directory":"synthetic-logs","max_log_size":18446744073709551615,"max_log_files":18446744073709551615}},"last_writer_config":{"directory":"synthetic-logs","max_log_size":18446744073709551615,"max_log_files":18446744073709551615},"generation":18446744073709551615,"updated_at":18446744073709551615}'
+    Write-CvrFixtureDesiredRawJson -Json $maxU64Json -Encoding ([System.Text.UTF8Encoding]::new($false, $true))
+    $failure = Invoke-CvrFixtureInstall
+    Assert-CvrFixtureBoundary -Case 'explicit-false-with-valid-retained-configs-at-u64-max' -Failure $failure
+
     $ownerNegativeCases = @(
         [PSCustomObject]@{ Name='owner-generation-wrong-type'; Mutate={ param($item) $item['generation']='1' } }
         [PSCustomObject]@{ Name='owner-token-wrong-type'; Mutate={ param($item) $item['session_token_hash']=[long]1 } }
@@ -309,6 +342,24 @@ try {
         Assert-CvrFixtureBlocked -Case $case.Name -ExpectedMessage 'Idle service saved intent is invalid.' -Failure $failure
     }
 
+    $rawDesiredNegativeCases = @(
+        [PSCustomObject]@{ Name='desired-duplicate-core-intent'; Json='{"core_should_be_running":true,"core_should_be_running":false,"generation":1,"updated_at":1}' }
+        [PSCustomObject]@{ Name='desired-generation-over-u64'; Json='{"core_should_be_running":false,"generation":18446744073709551616,"updated_at":1}' }
+        [PSCustomObject]@{ Name='desired-generation-fractional'; Json='{"core_should_be_running":false,"generation":1.5,"updated_at":1}' }
+    )
+    foreach ($case in $rawDesiredNegativeCases) {
+        Reset-CvrFixtureState
+        Write-CvrFixtureDesiredRawJson -Json $case.Json -Encoding ([System.Text.UTF8Encoding]::new($false, $true))
+        $failure = Invoke-CvrFixtureInstall
+        Assert-CvrFixtureBlocked -Case $case.Name -ExpectedMessage 'Idle service saved intent is invalid.' -Failure $failure
+    }
+
+    Reset-CvrFixtureState
+    $utf16Json = '{"core_should_be_running":false,"generation":1,"updated_at":1}'
+    Write-CvrFixtureDesiredRawJson -Json $utf16Json -Encoding ([System.Text.Encoding]::Unicode)
+    $failure = Invoke-CvrFixtureInstall
+    Assert-CvrFixtureBlocked -Case 'desired-utf16-bom-is-invalid' -ExpectedMessage 'Idle service saved intent is invalid.' -Failure $failure
+
     Reset-CvrFixtureState
     $script:helperMode = 'write-positive'
     $failure = Invoke-CvrFixtureInstall
@@ -318,7 +369,7 @@ try {
         throw "Synthetic post-helper-positive-intent failed; helperCalls=$($script:helperCalls) serviceReads=$($script:serviceReads) baselineCalls=$($script:baselineCalls) type=$(Get-CvrFixtureFailureType -Failure $failure) line=$line stage=post-helper."
     }
 
-    Write-Output 'PASS: pinned idle state schema is validated, missing files retain the false default, malformed or positive intent is refused before the helper, valid false intent reaches only the safe helper boundary, and post-helper replay is rejected.'
+    Write-Output 'PASS: pinned idle schema uses strict UTF-8, rejects ambiguous fields, validates exact u64 bounds, preserves valid false configs, and refuses positive intent before and after the helper boundary.'
 } finally {
     if (Test-Path -LiteralPath $fixtureRoot) {
         Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction Stop

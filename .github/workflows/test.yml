@@ -575,6 +575,9 @@ jobs:
           $powershell51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
           & $powershell51 -NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $test
           if ($LASTEXITCODE -ne 0) { throw 'Windows PowerShell 5.1 persisted idle service intent checks failed.' }
+          $pwsh = (Get-Command pwsh -ErrorAction Stop).Source
+          & $pwsh -NoLogo -NoProfile -NonInteractive -File $test
+          if ($LASTEXITCODE -ne 0) { throw 'PowerShell 7 persisted idle service intent checks failed.' }
 
       - name: Check synthetic rollback before native build
         run: |

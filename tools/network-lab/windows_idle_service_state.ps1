@@ -7,12 +7,46 @@ function Get-CvrIdleServiceOwnerKey {
     } finally { $sha.Dispose() }
 }
 
+function Test-CvrIdleServiceJsonSchemaPropertyDuplicates {
+    [CmdletBinding()]
+    param([Parameter(Mandatory=$true)][ValidateNotNull()][System.Xml.XmlDocument]$Document)
+    $schemaNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($name in @(
+        'core_should_be_running','last_clash_config','last_writer_config','generation','updated_at',
+        'owner_key','identity','app_data_root','session_token_hash','Windows','Unix','sid','uid','gid',
+        'core_config','log_config','core_path','core_ipc_path','config_path','config_dir',
+        'directory','max_log_size','max_log_files'
+    )) {
+        $null = $schemaNames.Add($name)
+    }
+    if ($null -eq $Document.DocumentElement) { return $false }
+    $pending = [System.Collections.Generic.Stack[System.Xml.XmlElement]]::new()
+    $pending.Push($Document.DocumentElement)
+    while ($pending.Count -gt 0) {
+        $node = $pending.Pop()
+        if ($node.GetAttribute('type') -ceq 'object') {
+            $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            foreach ($child in $node.ChildNodes) {
+                if ($child -isnot [System.Xml.XmlElement]) { continue }
+                $name = $child.LocalName
+                if ($schemaNames.Contains($name) -and -not $seen.Add($name)) { return $false }
+            }
+        }
+        foreach ($child in $node.ChildNodes) {
+            if ($child -is [System.Xml.XmlElement]) { $pending.Push($child) }
+        }
+    }
+    return $true
+}
+
 function Read-CvrIdleServiceJsonState {
     [CmdletBinding()]
     param([Parameter(Mandatory=$true)][ValidateNotNullOrEmpty()][string]$LiteralPath)
+    $maximumBytes = 262144
     try {
-        $encoding = [System.Text.UTF8Encoding]::new($false, $true)
-        $json = [IO.File]::ReadAllText($LiteralPath, $encoding)
+        $fileInfo = [IO.FileInfo]::new($LiteralPath)
+        if ($fileInfo.Length -gt $maximumBytes) { return [PSCustomObject]@{ Status='Invalid'; Value=$null } }
+        $bytes = [IO.File]::ReadAllBytes($LiteralPath)
     } catch [IO.FileNotFoundException] {
         return [PSCustomObject]@{ Status='Missing'; Value=$null }
     } catch [IO.DirectoryNotFoundException] {
@@ -20,7 +54,50 @@ function Read-CvrIdleServiceJsonState {
     } catch {
         return [PSCustomObject]@{ Status='Unreadable'; Value=$null }
     }
+    if ($bytes.Length -eq 0 -or $bytes.Length -gt $maximumBytes) {
+        return [PSCustomObject]@{ Status='Invalid'; Value=$null }
+    }
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+        return [PSCustomObject]@{ Status='Invalid'; Value=$null }
+    }
+    try {
+        $encoding = [System.Text.UTF8Encoding]::new($false, $true)
+        $json = $encoding.GetString($bytes)
+    } catch {
+        return [PSCustomObject]@{ Status='Invalid'; Value=$null }
+    }
     if ([string]::IsNullOrWhiteSpace($json)) { return [PSCustomObject]@{ Status='Invalid'; Value=$null } }
+
+    $factoryTypeName = 'System.Runtime.Serialization.Json.JsonReaderWriterFactory'
+    if ($null -eq ($factoryTypeName -as [type])) {
+        foreach ($assemblyName in @('System.Runtime.Serialization', 'System.Runtime.Serialization.Json')) {
+            try { Add-Type -AssemblyName $assemblyName -ErrorAction Stop } catch { }
+            if ($null -ne ($factoryTypeName -as [type])) { break }
+        }
+    }
+    if ($null -eq ($factoryTypeName -as [type])) { return [PSCustomObject]@{ Status='Invalid'; Value=$null } }
+
+    $reader = $null
+    try {
+        $quotas = [System.Xml.XmlDictionaryReaderQuotas]::new()
+        $quotas.MaxDepth = 32
+        $quotas.MaxStringContentLength = 65536
+        $quotas.MaxArrayLength = 4096
+        $quotas.MaxBytesPerRead = 4096
+        $quotas.MaxNameTableCharCount = 16384
+        $reader = [System.Runtime.Serialization.Json.JsonReaderWriterFactory]::CreateJsonReader($bytes, 0, $bytes.Length, $encoding, $quotas, $null)
+        $document = [System.Xml.XmlDocument]::new()
+        $document.XmlResolver = $null
+        $document.Load($reader)
+        if (-not (Test-CvrIdleServiceJsonSchemaPropertyDuplicates -Document $document)) {
+            return [PSCustomObject]@{ Status='Invalid'; Value=$null }
+        }
+    } catch {
+        return [PSCustomObject]@{ Status='Invalid'; Value=$null }
+    } finally {
+        if ($null -ne $reader) { $reader.Close() }
+    }
+
     try {
         $value = ConvertFrom-Json -InputObject $json -ErrorAction Stop
     } catch {
@@ -45,10 +122,25 @@ function Get-CvrIdleServiceExactProperty {
 
 function Test-CvrIdleServiceU64 {
     [CmdletBinding()]
-    param([Parameter(Mandatory=$true)][object]$Value)
+    param([Parameter(Mandatory=$true)][AllowNull()][object]$Value)
+    if ($null -eq $Value) { return $false }
     if ($Value -is [uint64]) { return $true }
     if (($Value -is [int]) -or ($Value -is [long])) { return ([long]$Value -ge 0) }
-    return $false
+
+    $invariant = [System.Globalization.CultureInfo]::InvariantCulture
+    if ($Value -is [decimal]) {
+        $number = [decimal]$Value
+    } elseif ($Value.GetType().FullName -ceq 'System.Numerics.BigInteger') {
+        $number = [decimal]::Zero
+        $numberText = $Value.ToString($invariant)
+        if (-not [decimal]::TryParse($numberText, [System.Globalization.NumberStyles]::Integer, $invariant, [ref]$number)) {
+            return $false
+        }
+    } else {
+        return $false
+    }
+    $maximum = [decimal]::Parse('18446744073709551615', $invariant)
+    return ($number -ge [decimal]::Zero -and $number -le $maximum -and [decimal]::Truncate($number) -eq $number)
 }
 
 function Assert-CvrIdleServiceWriterConfig {
