@@ -1928,6 +1928,88 @@ exit ([int]$operatorExitCode)
         RestoreCalls = 0
         VerifyCalls = 0
         ActionSnapshot = $null
+        StopException = $null
+        CallbackFunctions = $null
+        CreatedStopException = $null
+    }
+    $issue124RuntimeState = @{
+        ServiceReads = 0
+        ProcessSnapshotReads = 0
+        StopRequests = 0
+        DeleteRequests = 0
+        ProcessTreeStopCalls = 0
+        MutationCalls = 0
+        ServiceProcessId = 12400
+        ServicePath = [IO.Path]::GetFullPath($serviceExePath)
+        ServiceSha256 = ('a' * 64)
+        CurrentOwner = 'S-1-5-21-111111111-222222222-333333333-12402'
+        CreationUtc = [DateTime]::UtcNow.AddMinutes(-5)
+        GuiPath = $guiPath
+        MutationMarker = Join-Path $fixtureRoot 'unexpected-issue124-mutation'
+    }
+    $issue124RuntimeState.ServiceRecord = [PSCustomObject]@{
+        State = 'Running'
+        ProcessId = $issue124RuntimeState.ServiceProcessId
+        ConfiguredPath = $issue124RuntimeState.ServicePath
+        Sha256 = $issue124RuntimeState.ServiceSha256
+        StartName = 'LocalSystem'
+    }
+    $issue124RuntimeState.UnconfirmedServiceRecord = [PSCustomObject]@{
+        State = 'Start Pending'
+        ProcessId = $issue124RuntimeState.ServiceProcessId
+        ConfiguredPath = $issue124RuntimeState.ServicePath
+        Sha256 = $issue124RuntimeState.ServiceSha256
+        StartName = 'LocalSystem'
+    }
+    $issue124RuntimeState.ProcessRow = [PSCustomObject]@{
+        Name = 'clash-verge-service.exe'
+        ProcessId = $issue124RuntimeState.ServiceProcessId
+        ParentProcessId = 1
+        CreationUtc = $issue124RuntimeState.CreationUtc
+        ExecutablePath = $issue124RuntimeState.ServicePath
+    }
+    $issue124RuntimeOverrides = @{
+        'Get-CvrRuntimeServiceRecord' = {
+            $issue124RuntimeState.ServiceReads++
+            if ($issue124RuntimeState.ServiceReads -le 2) { return $issue124RuntimeState.ServiceRecord }
+            return $issue124RuntimeState.UnconfirmedServiceRecord
+        }.GetNewClosure()
+        'Get-CvrRuntimeCurrentProcessOwner' = {
+            return [string]$issue124RuntimeState.CurrentOwner
+        }.GetNewClosure()
+        'Get-CvrRuntimeProcessSnapshot' = {
+            $issue124RuntimeState.ProcessSnapshotReads++
+            return $issue124RuntimeState.ProcessRow
+        }.GetNewClosure()
+        'Assert-CvrRuntimeOwnedProcessRow' = {
+            param($Process, $ServiceRecord, $CurrentOwner)
+            return [bool]$true
+        }.GetNewClosure()
+        'Get-CvrRuntimeProcessTree' = {
+            param($Root, $Snapshot, $ServiceRecord, $CurrentOwner)
+            return [PSCustomObject]@{
+                ProcessId = [int]$Root.ProcessId
+                CreationUtc = [DateTime]$Root.CreationUtc
+                Name = [string]$Root.Name
+                ExecutablePath = [string]$Root.ExecutablePath
+            }
+        }.GetNewClosure()
+        'Invoke-CvrRuntimeJob' = {
+            param([Parameter(Mandatory = $true)][string]$Role)
+            if ($Role -ceq 'sc-stop') {
+                $issue124RuntimeState.StopRequests++
+            } elseif ($Role -ceq 'sc-delete') {
+                $issue124RuntimeState.DeleteRequests++
+            } else {
+                throw 'Unexpected synthetic SCM operation.'
+            }
+            return [PSCustomObject]@{ ExitCode = 0 }
+        }.GetNewClosure()
+        'Stop-CvrRuntimeProcessTree' = {
+            param($Root, $Identities, $ServiceRecord, $CurrentOwner)
+            $issue124RuntimeState.ProcessTreeStopCalls++
+            throw 'Unexpected synthetic process-tree stop.'
+        }.GetNewClosure()
     }
     $issue124RestoreMarker = Join-Path $fixtureRoot 'unexpected-issue124-restore'
     $issue124VerifyMarker = Join-Path $fixtureRoot 'unexpected-issue124-verify'
@@ -1949,21 +2031,27 @@ exit ([int]$operatorExitCode)
         ExpectedTargetIdentity = $targetIdentity
         ExpectedPins = $expectedPins
         RefreshObservationScript = $issue124RefreshObservation
+        CallbackFunctionOverrides = $issue124RuntimeOverrides
+        CallbackState = $issue124State
         ActionScript = {
             param($context)
             $issue124State.ActionCalls++
-            [IO.File]::WriteAllBytes($guiPath, [byte[]]@(9, 9, 9, 124))
-            $acl124 = Get-Acl -LiteralPath $guiPath -ErrorAction Stop
-            $sid124 = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-111111111-222222222-333333333-12401')
-            $rule124 = [Security.AccessControl.FileSystemAccessRule]::new(`
-                $sid124,`
-                [Security.AccessControl.FileSystemRights]::ReadAttributes,`
-                [Security.AccessControl.AccessControlType]::Allow`
-            )
-            $null = $acl124.AddAccessRule($rule124)
-            Set-Acl -LiteralPath $guiPath -AclObject $acl124 -ErrorAction Stop
+            $stopScript = { Stop-CvrRunnerRuntime }
+            $mutationScript = {
+                param($runtimeState)
+                $runtimeState.MutationCalls++
+                [IO.File]::WriteAllText([string]$runtimeState.MutationMarker, 'unexpected dependent mutation')
+                [IO.File]::WriteAllBytes([string]$runtimeState.GuiPath, [byte[]]@(9, 9, 9, 124))
+            }.GetNewClosure()
+            try {
+                Invoke-CvrIdleStoppedMutation -StopScript $stopScript -MutationScript $mutationScript -CallbackFunctions $issue124State.CallbackFunctions -MutationArguments @($issue124RuntimeState)
+            } catch {
+                $issue124State.StopException = $_.Exception.GetBaseException()
+                $issue124State.ActionSnapshot = Get-PreflightTestSnapshot -Paths $issue124Targets
+                throw
+            }
             $issue124State.ActionSnapshot = Get-PreflightTestSnapshot -Paths $issue124Targets
-            throw (New-CvrNativeProcessException -Role 'fixture-server' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $true)
+            throw 'Synthetic SCM refusal unexpectedly continued through the stopped mutation.'
         }.GetNewClosure()
         CandidateCheckScript = { return [bool]$true }
         RestoreScript = {
@@ -1992,8 +2080,40 @@ exit ([int]$operatorExitCode)
             'windows_idle_capture_operator.ps1',`
             'windows_idle_target_runtime.ps1'`
         )) { . (Join-Path $StagedNetworkLabRoot $name) }
-        $Transaction.CallbackFunctions = Get-CvrIdleCallbackFunctionContext
-        if (-not $Transaction.CallbackFunctions.Contains('Assert-CvrIdleTargetCapture')) { throw 'Stage callback context omitted capture assertion.' }
+        $callbackFunctions = Get-CvrIdleCallbackFunctionContext
+        if ($Transaction.CallbackFunctionOverrides -is [System.Collections.IDictionary]) {
+            foreach ($functionName in $Transaction.CallbackFunctionOverrides.Keys) {
+                if ([string]$functionName -notmatch '^[A-Za-z][A-Za-z0-9-]{0,127}$' -or
+                    $Transaction.CallbackFunctionOverrides[$functionName] -isnot [scriptblock]) {
+                    throw 'Synthetic callback override is invalid.'
+                }
+                $callbackFunctions[[string]$functionName] = $Transaction.CallbackFunctionOverrides[$functionName]
+            }
+        }
+        $Transaction.CallbackFunctions = $callbackFunctions
+        if ($Transaction.CallbackState -is [System.Collections.IDictionary]) {
+            $Transaction.CallbackState['CallbackFunctions'] = $callbackFunctions
+            $nativeExceptionFactory = $callbackFunctions['New-CvrNativeProcessException']
+            if ($nativeExceptionFactory -is [scriptblock]) {
+                $callbackState = $Transaction.CallbackState
+                $callbackFunctions['New-CvrNativeProcessException'] = {
+                    param(
+                        [string]$Role,
+                        [string]$Reason,
+                        [bool]$TreeStopped,
+                        [bool]$TimedOut,
+                        [Nullable[int]]$ExitCode = $null,
+                        [long]$ElapsedMilliseconds = 0
+                    )
+                    $exception = & $nativeExceptionFactory -Role $Role -Reason $Reason -TreeStopped $TreeStopped -TimedOut $TimedOut -ExitCode $ExitCode -ElapsedMilliseconds $ElapsedMilliseconds
+                    if ($Role -ceq 'sc-stop' -and $Reason -ceq 'runner-stop-unconfirmed') {
+                        $callbackState['CreatedStopException'] = $exception
+                    }
+                    return $exception
+                }.GetNewClosure()
+            }
+        }
+        if (-not $callbackFunctions.Contains('Assert-CvrIdleTargetCapture')) { throw 'Stage callback context omitted capture assertion.' }
         return Invoke-CvrIdlePreflightTargetTransaction @Transaction
     }
     $captureAssertFunction = 'Function:\Assert-CvrIdleTargetCapture'
@@ -2012,35 +2132,74 @@ exit ([int]$operatorExitCode)
     }
     $issue124After = Get-PreflightTestSnapshot -Paths $issue124Targets
     $issue124StatePreserved = $true
+    $issue124NoDependentMutation = $true
     foreach ($path in $issue124Targets) {
-        if ($issue124State.ActionSnapshot[$path].Sha256 -cne $issue124After[$path].Sha256 -or`
+        if ($issue124State.ActionSnapshot[$path].Sha256 -cne $issue124After[$path].Sha256 -or
             $issue124State.ActionSnapshot[$path].Sddl -cne $issue124After[$path].Sddl) { $issue124StatePreserved = $false }
+        if ($issue124State.ActionSnapshot[$path].Sha256 -cne $issue124Before[$path].Sha256 -or
+            $issue124State.ActionSnapshot[$path].Sddl -cne $issue124Before[$path].Sddl) { $issue124NoDependentMutation = $false }
     }
     $issue124RestoreMarkerExists = Test-Path -LiteralPath $issue124RestoreMarker
     $issue124VerifyMarkerExists = Test-Path -LiteralPath $issue124VerifyMarker
-    $issue124SentinelChanged = (`
-        $issue124State.ActionSnapshot[$guiPath].Sha256 -cne $issue124Before[$guiPath].Sha256 -and`
-        $issue124State.ActionSnapshot[$guiPath].Sddl -cne $issue124Before[$guiPath].Sddl`
-    )
+    $issue124MutationMarkerExists = Test-Path -LiteralPath $issue124RuntimeState.MutationMarker
     $issue124ErrorType = if ($issue124CallError) { $issue124CallError.GetBaseException().GetType().Name } else { $null }
-    $issue124Summary = 'status={0} actionType={1} callError={2} restoreCalls={3} verifyCalls={4} restoreMarker={5} verifyMarker={6} sentinelChanged={7} statePreserved={8}' -f`
-        $(if ($issue124Result) { $issue124Result.status } else { '<no-result>' }),`
-        $(if ($issue124Result) { $issue124Result.actionErrorType } else { '<none>' }),`
-        $issue124ErrorType,$issue124State.RestoreCalls,$issue124State.VerifyCalls,$issue124RestoreMarkerExists,$issue124VerifyMarkerExists,$issue124SentinelChanged,$issue124StatePreserved
+    $issue124StopException = $issue124State.StopException
+    $issue124StopTyped = (
+        $issue124StopException -is [Stcvrc.CvrNativeProcessException] -and
+        [object]::ReferenceEquals($issue124StopException, $issue124State.CreatedStopException) -and
+        [string]$issue124StopException.Role -ceq 'sc-stop' -and
+        [string]$issue124StopException.Reason -ceq 'runner-stop-unconfirmed' -and
+        -not [bool]$issue124StopException.TreeStopped
+    )
+    $issue124RuntimeAdapterPass = (
+        $issue124RuntimeState.ServiceReads -eq 3 -and
+        $issue124RuntimeState.ProcessSnapshotReads -eq 2 -and
+        $issue124RuntimeState.StopRequests -eq 1 -and
+        $issue124RuntimeState.DeleteRequests -eq 0 -and
+        $issue124RuntimeState.ProcessTreeStopCalls -eq 0 -and
+        $issue124RuntimeState.MutationCalls -eq 0
+    )
+    $issue124RestoreSuppressed = (
+        $issue124Result -and
+        $issue124Result.status -ceq 'RESTORE_FAILED' -and
+        $issue124Result.actionErrorType -ceq 'CvrNativeProcessException' -and
+        $issue124Result.actionFailurePhase -ceq 'action' -and
+        $issue124State.RestoreCalls -eq 0 -and
+        $issue124State.VerifyCalls -eq 0 -and
+        -not $issue124RestoreMarkerExists -and
+        -not $issue124VerifyMarkerExists
+    )
+    $issue124PublicStopPass = (
+        $issue124StopTyped -and
+        $issue124RuntimeAdapterPass -and
+        $issue124RestoreSuppressed -and
+        $issue124NoDependentMutation -and
+        -not $issue124MutationMarkerExists -and
+        $issue124StatePreserved
+    )
+    $issue124Summary = 'status={0} actionType={1} callError={2} stopType={3} stopRole={4} treeStopped={5} serviceReads={6} stopRequests={7} deleteRequests={8} mutationCalls={9} restoreCalls={10} verifyCalls={11} noDependentMutation={12} statePreserved={13}' -f
+        $(if ($issue124Result) { $issue124Result.status } else { '<no-result>' }),
+        $(if ($issue124Result) { $issue124Result.actionErrorType } else { '<none>' }),
+        $issue124ErrorType,
+        $(if ($issue124StopException) { $issue124StopException.GetType().Name } else { '<none>' }),
+        $(if ($issue124StopException) { [string]$issue124StopException.Role } else { '<none>' }),
+        $(if ($issue124StopException) { [bool]$issue124StopException.TreeStopped } else { '<none>' }),
+        $issue124RuntimeState.ServiceReads,$issue124RuntimeState.StopRequests,$issue124RuntimeState.DeleteRequests,
+        $issue124RuntimeState.MutationCalls,$issue124State.RestoreCalls,$issue124State.VerifyCalls,
+        $issue124NoDependentMutation,$issue124StatePreserved
     Write-Host ('Issue 124 public transaction fixture: ' + $issue124Summary)
+    Write-Host ('STCVRC_CASE issue=124 case=public-scm-stop-refusal result={0} stopTyped={1} stopRole={2} stopReason={3} treeStopped={4} serviceReads={5} stopRequests={6} deleteRequests={7} processTreeStopCalls={8} mutationCalls={9} restoreCalls={10} verifyCalls={11} noDependentMutation={12} statePreserved={13}' -f
+        $(if ($issue124PublicStopPass) { 'PASS' } else { 'FAIL' }),
+        $issue124StopTyped,
+        $(if ($issue124StopException) { [string]$issue124StopException.Role } else { '<none>' }),
+        $(if ($issue124StopException) { [string]$issue124StopException.Reason } else { '<none>' }),
+        $(if ($issue124StopException) { [bool]$issue124StopException.TreeStopped } else { '<none>' }),
+        $issue124RuntimeState.ServiceReads,$issue124RuntimeState.StopRequests,$issue124RuntimeState.DeleteRequests,
+        $issue124RuntimeState.ProcessTreeStopCalls,$issue124RuntimeState.MutationCalls,
+        $issue124State.RestoreCalls,$issue124State.VerifyCalls,$issue124NoDependentMutation,$issue124StatePreserved
+    )
     try {
-        Assert-PreflightTest (`
-            $issue124Result -and`
-            $issue124Result.status -ceq 'RESTORE_FAILED' -and`
-            $issue124Result.actionErrorType -ceq 'CvrNativeProcessException' -and`
-            $issue124Result.actionFailurePhase -ceq 'action' -and`
-            $issue124State.RestoreCalls -eq 0 -and`
-            $issue124State.VerifyCalls -eq 0 -and`
-            -not $issue124RestoreMarkerExists -and`
-            -not $issue124VerifyMarkerExists -and`
-            $issue124SentinelChanged -and`
-            $issue124StatePreserved`
-        ) ('Typed unconfirmed process stop did not suppress dependent restore/verify callbacks: ' + $issue124Summary)
+        Assert-PreflightTest $issue124PublicStopPass ('Typed unconfirmed SCM stop did not block the real stopped-mutation adapter and dependent transaction callbacks: ' + $issue124Summary)
     } finally {
         $null = Restore-CvrIdleFilePreimage -Entry $operatorCaptureReceipt.rollbackState.gui -Role 'gui' -ExpectedPath $guiPath -ExpectedLocalRoot $localRoot -ExpectedDirectory $programFilesDirectory -ExpectedSha256 $expectedPins.gui258
         Assert-PreflightTestSnapshot $issue124Before $issue124Targets
