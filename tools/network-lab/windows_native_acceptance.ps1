@@ -114,37 +114,10 @@ $script:fixtureSshKeyHash = $null
 $script:fixtureSshKeyAlias = $null
 function Add-Failure { param([string]$Message) $failures.Add($Message); Write-Host "ASSERTION FAILED: $Message" -ForegroundColor Red }
 
-function Get-CvrNativeGuiWindowObservation {
-    param(
-        [Parameter(Mandatory)][ValidateRange(1,2147483647)][int]$ProcessId,
-        [Parameter(Mandatory)][long]$ExpectedProcessStartTimeUtcTicks,
-        [Parameter(Mandatory)][IntPtr]$MainWindowHandle,
-        [Parameter(Mandatory)][ValidateSet('true','false','unknown')][string]$HandlePresent
-    )
-    $unknownObservation = [PSCustomObject]@{
-        ProcessIdentity = 'unknown'
-        Lookup = 'unknown'
-        TopLevelWindowPresent = 'unknown'
-        HandleMatch = 'unknown'
-    }
-    if ($ExpectedProcessStartTimeUtcTicks -le 0) { return $unknownObservation }
-
-    $process = $null
+function Initialize-CvrNativeGuiWindowProbe {
+    if ('Stcvrc.CvrGuiWindowProbe' -as [type]) { return }
     try {
-        $process = [Diagnostics.Process]::GetProcessById($ProcessId)
-        $process.Refresh()
-        if ($process.HasExited -or [long]$process.StartTime.ToUniversalTime().Ticks -ne $ExpectedProcessStartTimeUtcTicks) {
-            return $unknownObservation
-        }
-    } catch {
-        return $unknownObservation
-    } finally {
-        if ($process) { $process.Dispose() }
-    }
-
-    if (-not ('Stcvrc.CvrGuiWindowProbe' -as [type])) {
-        try {
-            Add-Type -TypeDefinition @'
+        Add-Type -TypeDefinition @'
 using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -220,6 +193,7 @@ namespace Stcvrc
                         uint windowProcessId = 0;
                         if (GetWindowThreadProcessId(window, out windowProcessId) == 0)
                         {
+                            callbackFailed = true;
                             return true;
                         }
                         if (windowProcessId == (uint)processId)
@@ -262,10 +236,40 @@ namespace Stcvrc
     }
     }
 '@ -ErrorAction Stop
-        } catch {
+    } catch {
+        throw 'Native GUI window probe initialization failed.'
+    }
+}
+
+function Get-CvrNativeGuiWindowObservation {
+    param(
+        [Parameter(Mandatory)][ValidateRange(1,2147483647)][int]$ProcessId,
+        [Parameter(Mandatory)][long]$ExpectedProcessStartTimeUtcTicks,
+        [Parameter(Mandatory)][IntPtr]$MainWindowHandle,
+        [Parameter(Mandatory)][ValidateSet('true','false','unknown')][string]$HandlePresent
+    )
+    $unknownObservation = [PSCustomObject]@{
+        ProcessIdentity = 'unknown'
+        Lookup = 'unknown'
+        TopLevelWindowPresent = 'unknown'
+        HandleMatch = 'unknown'
+    }
+    if ($ExpectedProcessStartTimeUtcTicks -le 0) { return $unknownObservation }
+
+    $process = $null
+    try {
+        $process = [Diagnostics.Process]::GetProcessById($ProcessId)
+        $process.Refresh()
+        if ($process.HasExited -or [long]$process.StartTime.ToUniversalTime().Ticks -ne $ExpectedProcessStartTimeUtcTicks) {
             return $unknownObservation
         }
+    } catch {
+        return $unknownObservation
+    } finally {
+        if ($process) { $process.Dispose() }
     }
+
+    if (-not ('Stcvrc.CvrGuiWindowProbe' -as [type])) { return $unknownObservation }
 
     try {
         $nativeObservation = [Stcvrc.CvrGuiWindowProbe]::Observe(
@@ -2243,6 +2247,7 @@ try {
         Install-CvrRecoveryService -CorePreimagePath $RecoveryServiceCorePreimagePath
     }
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=$devtoolsPort"
+    Initialize-CvrNativeGuiWindowProbe
     $guiRole = "gui-$expectedVersion"
     $guiWatch = [Diagnostics.Stopwatch]::StartNew()
     $script:guiNativeJob = Start-CvrNativeJobProcess -Role $guiRole -FilePath $guiPath -ExpectedSha256 $expectedGuiSha -ArgumentList @() -WorkingDirectory (Get-Location).ProviderPath -DeadlineWatch $guiWatch -DeadlineMilliseconds 600000 -CleanupTimeoutMilliseconds 10000 -VisibleWindow
@@ -2255,20 +2260,22 @@ try {
     } catch {}
     $windowWatch=[Diagnostics.Stopwatch]::StartNew()
     $deadline=[DateTime]::UtcNow.AddSeconds(40); $windowReady=$false
+    $diagnosticCaptureAt=$deadline.AddSeconds(-2)
+    $diagnosticProcessAlive='unknown'; $diagnosticSessionMatch='unknown'; $diagnosticHandlePresent='unknown'; $diagnosticTitlePresent='unknown'
+    $diagnosticMainWindowHandle=[IntPtr]::Zero
+    $diagnosticWindowObservation=[PSCustomObject]@{
+        ProcessIdentity='unknown'
+        Lookup='unknown'
+        TopLevelWindowPresent='unknown'
+        HandleMatch='unknown'
+    }
     while ([DateTime]::UtcNow -lt $deadline) {
         $gui.Refresh()
         if ($gui.HasExited) { throw 'Installed CVR GUI exited during startup.' }
         if ($gui.MainWindowHandle -ne [IntPtr]::Zero -and -not [string]::IsNullOrWhiteSpace($gui.MainWindowTitle)) { $windowReady=$true; break }
-        Start-Sleep -Milliseconds 500
-    }
-    if (-not $windowReady) {
-        $diagnosticProcessAlive='unknown'; $diagnosticSessionMatch='unknown'; $diagnosticHandlePresent='unknown'; $diagnosticTitlePresent='unknown'
-        $diagnosticMainWindowHandle=[IntPtr]::Zero
-        try {
-            $gui.Refresh()
-            if ($gui.HasExited) { $diagnosticProcessAlive='false' } else { $diagnosticProcessAlive='true' }
-        } catch {}
-        if ($diagnosticProcessAlive -eq 'true') {
+        if ([DateTime]::UtcNow -ge $diagnosticCaptureAt -and [DateTime]::UtcNow -lt $deadline -and ($deadline-[DateTime]::UtcNow).TotalMilliseconds -ge 1000) {
+            $diagnosticProcessAlive='true'; $diagnosticSessionMatch='unknown'; $diagnosticHandlePresent='unknown'; $diagnosticTitlePresent='unknown'
+            $diagnosticMainWindowHandle=[IntPtr]::Zero
             try {
                 $currentProcess=[Diagnostics.Process]::GetCurrentProcess()
                 try {
@@ -2282,18 +2289,25 @@ try {
             try {
                 if ([string]::IsNullOrWhiteSpace($gui.MainWindowTitle)) { $diagnosticTitlePresent='false' } else { $diagnosticTitlePresent='true' }
             } catch {}
+            $diagnosticWindowObservation=[PSCustomObject]@{
+                ProcessIdentity='unknown'
+                Lookup='unknown'
+                TopLevelWindowPresent='unknown'
+                HandleMatch='unknown'
+            }
+            $remainingDiagnosticMilliseconds=($deadline-[DateTime]::UtcNow).TotalMilliseconds
+            if ($diagnosticProcessAlive -eq 'true' -and
+                $diagnosticSessionMatch -eq 'same' -and
+                $script:guiProcessStartTimeUtcTicks -is [long] -and
+                $script:guiProcessStartTimeUtcTicks -gt 0 -and
+                $remainingDiagnosticMilliseconds -ge 1000) {
+                $diagnosticWindowObservation=Get-CvrNativeGuiWindowObservation -ProcessId ([int]$gui.Id) -ExpectedProcessStartTimeUtcTicks ([long]$script:guiProcessStartTimeUtcTicks) -MainWindowHandle $diagnosticMainWindowHandle -HandlePresent $diagnosticHandlePresent
+            }
         }
-        $diagnosticWindowObservation=[PSCustomObject]@{
-            ProcessIdentity='unknown'
-            Lookup='unknown'
-            TopLevelWindowPresent='unknown'
-            HandleMatch='unknown'
-        }
-        if ($diagnosticProcessAlive -eq 'true' -and
-            $script:guiProcessStartTimeUtcTicks -is [long] -and
-            $script:guiProcessStartTimeUtcTicks -gt 0) {
-            $diagnosticWindowObservation=Get-CvrNativeGuiWindowObservation -ProcessId ([int]$gui.Id) -ExpectedProcessStartTimeUtcTicks ([long]$script:guiProcessStartTimeUtcTicks) -MainWindowHandle $diagnosticMainWindowHandle -HandlePresent $diagnosticHandlePresent
-        }
+        $remainingMilliseconds=($deadline-[DateTime]::UtcNow).TotalMilliseconds
+        if ($remainingMilliseconds -gt 0) { Start-Sleep -Milliseconds ([int][Math]::Min(500,[Math]::Ceiling($remainingMilliseconds))) }
+    }
+    if (-not $windowReady) {
         Write-Host (Get-CvrNativeGuiWindowTimeoutDiagnostic -ProcessAlive $diagnosticProcessAlive -SessionMatch $diagnosticSessionMatch -HandlePresent $diagnosticHandlePresent -TitlePresent $diagnosticTitlePresent -WindowObservation $diagnosticWindowObservation -ElapsedMilliseconds ([long]$windowWatch.ElapsedMilliseconds))
         throw 'Installed CVR GUI did not expose a native window on windows-2022.'
     }
