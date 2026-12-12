@@ -346,6 +346,11 @@ try {
         [PSCustomObject]@{ Name='desired-duplicate-core-intent'; Json='{"core_should_be_running":true,"core_should_be_running":false,"generation":1,"updated_at":1}' }
         [PSCustomObject]@{ Name='desired-generation-over-u64'; Json='{"core_should_be_running":false,"generation":18446744073709551616,"updated_at":1}' }
         [PSCustomObject]@{ Name='desired-generation-fractional'; Json='{"core_should_be_running":false,"generation":1.5,"updated_at":1}' }
+        [PSCustomObject]@{ Name='desired-generation-decimal-lexeme'; Json='{"core_should_be_running":false,"generation":1.0,"updated_at":1}' }
+        [PSCustomObject]@{ Name='desired-generation-negative-zero-lexeme'; Json='{"core_should_be_running":false,"generation":-0,"updated_at":1}' }
+        [PSCustomObject]@{ Name='desired-generation-exponent-lexeme'; Json='{"core_should_be_running":false,"generation":1e0,"updated_at":1}' }
+        [PSCustomObject]@{ Name='desired-writer-u64-decimal-lexeme'; Json='{"core_should_be_running":false,"last_writer_config":{"directory":"synthetic-logs","max_log_size":1.0,"max_log_files":1},"generation":1,"updated_at":1}' }
+        [PSCustomObject]@{ Name='desired-clash-writer-u64-decimal-lexeme'; Json='{"core_should_be_running":false,"last_clash_config":{"core_config":{"core_path":"synthetic-core","core_ipc_path":"synthetic-ipc","config_path":"synthetic-config","config_dir":"synthetic-config-dir"},"log_config":{"directory":"synthetic-logs","max_log_size":1.0,"max_log_files":1}},"generation":1,"updated_at":1}' }
     )
     foreach ($case in $rawDesiredNegativeCases) {
         Reset-CvrFixtureState

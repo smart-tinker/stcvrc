@@ -7,9 +7,27 @@ function Get-CvrIdleServiceOwnerKey {
     } finally { $sha.Dispose() }
 }
 
-function Test-CvrIdleServiceJsonSchemaPropertyDuplicates {
+function Test-CvrIdleServiceJsonU64NumberElement {
     [CmdletBinding()]
-    param([Parameter(Mandatory=$true)][ValidateNotNull()][System.Xml.XmlDocument]$Document)
+    param([Parameter(Mandatory=$true)][ValidateNotNull()][System.Xml.XmlElement]$Element)
+    if ($Element.GetAttribute('type') -cne 'number') { return $false }
+    $lexeme = [string]$Element.InnerText
+    if ($lexeme.Length -eq 0 -or $lexeme.Length -gt 20) { return $false }
+    if ($lexeme.Length -gt 1 -and $lexeme[0] -eq [char]'0') { return $false }
+    foreach ($character in $lexeme.ToCharArray()) {
+        $digit = [int]$character
+        if ($digit -lt 48 -or $digit -gt 57) { return $false }
+    }
+    if ($lexeme.Length -lt 20) { return $true }
+    return ([string]::CompareOrdinal($lexeme, '18446744073709551615') -le 0)
+}
+
+function Test-CvrIdleServiceJsonSchemaPreflight {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory=$true)][ValidateNotNull()][System.Xml.XmlDocument]$Document,
+        [Parameter(Mandatory=$true)][ValidateSet('ActiveOwner','DesiredState')][string]$StateKind
+    )
     $schemaNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     foreach ($name in @(
         'core_should_be_running','last_clash_config','last_writer_config','generation','updated_at',
@@ -26,10 +44,27 @@ function Test-CvrIdleServiceJsonSchemaPropertyDuplicates {
         $node = $pending.Pop()
         if ($node.GetAttribute('type') -ceq 'object') {
             $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            $isDocumentRoot = $node.ParentNode -is [System.Xml.XmlDocument]
+            $isWriterConfig = $false
+            if ($StateKind -ceq 'DesiredState') {
+                $isWriterConfig = ($node.LocalName -ceq 'last_writer_config' -and $isDocumentRoot) -or
+                    ($node.LocalName -ceq 'log_config' -and
+                        $node.ParentNode -is [System.Xml.XmlElement] -and
+                        $node.ParentNode.LocalName -ceq 'last_clash_config' -and
+                        $node.ParentNode.ParentNode -is [System.Xml.XmlElement] -and
+                        $node.ParentNode.ParentNode.ParentNode -is [System.Xml.XmlDocument])
+            }
             foreach ($child in $node.ChildNodes) {
                 if ($child -isnot [System.Xml.XmlElement]) { continue }
                 $name = $child.LocalName
                 if ($schemaNames.Contains($name) -and -not $seen.Add($name)) { return $false }
+                $isRootU64 = $isDocumentRoot -and
+                    ($name -ceq 'generation' -or ($StateKind -ceq 'DesiredState' -and $name -ceq 'updated_at'))
+                $isWriterU64 = $isWriterConfig -and ($name -ceq 'max_log_size' -or $name -ceq 'max_log_files')
+                if (($isRootU64 -or $isWriterU64) -and
+                    -not (Test-CvrIdleServiceJsonU64NumberElement -Element $child)) {
+                    return $false
+                }
             }
         }
         foreach ($child in $node.ChildNodes) {
@@ -41,7 +76,10 @@ function Test-CvrIdleServiceJsonSchemaPropertyDuplicates {
 
 function Read-CvrIdleServiceJsonState {
     [CmdletBinding()]
-    param([Parameter(Mandatory=$true)][ValidateNotNullOrEmpty()][string]$LiteralPath)
+    param(
+        [Parameter(Mandatory=$true)][ValidateNotNullOrEmpty()][string]$LiteralPath,
+        [Parameter(Mandatory=$true)][ValidateSet('ActiveOwner','DesiredState')][string]$StateKind
+    )
     $maximumBytes = 262144
     try {
         $fileInfo = [IO.FileInfo]::new($LiteralPath)
@@ -89,7 +127,7 @@ function Read-CvrIdleServiceJsonState {
         $document = [System.Xml.XmlDocument]::new()
         $document.XmlResolver = $null
         $document.Load($reader)
-        if (-not (Test-CvrIdleServiceJsonSchemaPropertyDuplicates -Document $document)) {
+        if (-not (Test-CvrIdleServiceJsonSchemaPreflight -Document $document -StateKind $StateKind)) {
             return [PSCustomObject]@{ Status='Invalid'; Value=$null }
         }
     } catch {
@@ -187,7 +225,7 @@ function Assert-CvrIdleServiceDesiredState {
         [Parameter(Mandatory=$true)][ValidateNotNullOrEmpty()][string]$ExpectedOwnerSid
     )
     $expectedOwnerKey = Get-CvrIdleServiceOwnerKey -Sid $ExpectedOwnerSid
-    $activeOwnerState = Read-CvrIdleServiceJsonState -LiteralPath (Join-Path $ServiceDataRoot 'active-owner.json')
+    $activeOwnerState = Read-CvrIdleServiceJsonState -LiteralPath (Join-Path $ServiceDataRoot 'active-owner.json') -StateKind 'ActiveOwner'
     if ($activeOwnerState.Status -ceq 'Unreadable') { throw 'Idle service active owner is unreadable.' }
     if ($activeOwnerState.Status -ceq 'Invalid') { throw 'Idle service active owner is invalid.' }
 
@@ -229,7 +267,7 @@ function Assert-CvrIdleServiceDesiredState {
     }
 
     $desiredPath = Join-Path (Join-Path (Join-Path $ServiceDataRoot 'users') $expectedOwnerKey) 'desired-state.json'
-    $desiredState = Read-CvrIdleServiceJsonState -LiteralPath $desiredPath
+    $desiredState = Read-CvrIdleServiceJsonState -LiteralPath $desiredPath -StateKind 'DesiredState'
     if ($desiredState.Status -ceq 'Unreadable') { throw 'Idle service saved intent is unreadable.' }
     if ($desiredState.Status -ceq 'Invalid') { throw 'Idle service saved intent is invalid.' }
     if ($desiredState.Status -ceq 'Ready') {
