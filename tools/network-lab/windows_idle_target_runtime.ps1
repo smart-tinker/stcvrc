@@ -311,18 +311,20 @@ function Invoke-CvrOverlayReinstallAction {
         $overlayInterval = [PSCustomObject]@{ phase='overlay'; startUtc=$started; endUtc=[DateTime]::MaxValue }
         $script:overlayIntervals.Add($overlayInterval)
         $guiJob = Start-CvrRuntimeJob -Role 'overlay-gui-2.5.10'
-        if ($guiJob.Job.RootHasExited) { throw 'Pinned CVR GUI process exited before overlay started.' }
+        $guiBefore = Get-CvrNativeJobProcessSnapshot -NativeProcess $guiJob
+        if ($guiBefore.RootExited) { throw 'Pinned CVR GUI process exited before overlay started.' }
 
         $installerJob = Start-CvrRuntimeJob -Role 'installer-2.5.10' -InstallerArguments @('/S','/P','/UPDATE','/NS')
         $installerResult = Complete-CvrRuntimeJob -Process $installerJob
-        if (-not $guiJob.Job.RootHasExited) { throw 'Expected the pinned CVR GUI process to exit during overlay.' }
-        $guiExitUtc = $guiJob.Job.RootExitUtc
+        $guiAfter = Get-CvrNativeJobProcessSnapshot -NativeProcess $guiJob
+        if (-not $guiAfter.RootExited) { throw 'Expected the pinned CVR GUI process to exit during overlay.' }
+        $guiExitUtc = $guiAfter.RootExitUtc
         if ($guiExitUtc -eq [DateTime]::MinValue -or
-            $guiExitUtc -lt $installerJob.Job.StartedUtc -or
+            $guiExitUtc -lt $installerResult.StartedUtc -or
             $guiExitUtc -ge $installerResult.RootExitUtc) {
             throw 'Expected the pinned CVR GUI process to exit while the overlay installer was running.'
         }
-        $guiResult = $guiJob.Job.WaitForTree(5000)
+        $guiResult = Complete-CvrRuntimeJob -Process $guiJob
         if (-not $guiResult.TreeStopped) {
             Set-CvrRuntimeStopUnconfirmed
             throw 'Pinned CVR GUI process tree stop was not proven after overlay.'
@@ -720,444 +722,18 @@ function Stop-CvrRunnerRuntime {
 
 # Bounded process containment and exact identity stop proof for staged runtime phases.
 function Initialize-CvrRuntimeProcessContainment {
-    if ($null -eq ('Stcvrc.CvrJobProcess' -as [type])) {
-        Add-Type -TypeDefinition @'
-namespace Stcvrc
-{
-    public sealed class CvrJobStartException : System.Exception
-    {
-        public string Stage { get; private set; }
-        public bool StopUnconfirmed { get; private set; }
-        public CvrJobStartException(string stage, bool stopUnconfirmed) : base("CVR process start failed at " + stage + ".")
-        {
-            Stage = stage;
-            StopUnconfirmed = stopUnconfirmed;
+    $nativeWaitsPath = Join-Path $PSScriptRoot 'windows_native_waits.ps1'
+    if (-not (Get-Command Initialize-CvrNativeProcessContainment -CommandType Function -ErrorAction SilentlyContinue)) {
+        if (-not (Test-Path -LiteralPath $nativeWaitsPath -PathType Leaf)) {
+            throw 'The staged shared native process engine is unavailable.'
         }
+        $nativeWaitsItem = Get-Item -LiteralPath $nativeWaitsPath -Force -ErrorAction Stop
+        if (([int]$nativeWaitsItem.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw 'The staged shared native process engine is not a regular file.'
+        }
+        . $nativeWaitsPath
     }
-
-    public sealed class CvrJobWaitResult
-    {
-        public bool TimedOut { get; internal set; }
-        public bool TreeStopped { get; internal set; }
-        public bool RootExited { get; internal set; }
-        public bool HasExitCode { get; internal set; }
-        public int ExitCode { get; internal set; }
-        public uint ActiveProcesses { get; internal set; }
-        public string FailureReason { get; internal set; }
-        public System.DateTime StartedUtc { get; internal set; }
-        public System.DateTime FinishedUtc { get; internal set; }
-        public System.DateTime RootExitUtc { get; internal set; }
-    }
-
-    public sealed class CvrExistingProcessStopResult
-    {
-        public string Outcome { get; internal set; }
-        public int ErrorCode { get; internal set; }
-    }
-
-    public sealed class CvrJobProcess : System.IDisposable
-    {
-        private const uint CREATE_SUSPENDED = 0x00000004;
-        private const uint CREATE_NO_WINDOW = 0x08000000;
-        private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
-        private const uint WAIT_OBJECT_0 = 0;
-        private const uint TERMINATION_CODE = 0xE0000001;
-        private const int JobObjectBasicAccountingInformation = 1;
-        private const int JobObjectExtendedLimitInformation = 9;
-        private System.IntPtr _job;
-        private System.IntPtr _process;
-        private System.IntPtr _thread;
-        private readonly int _processId;
-        private readonly System.DateTime _startedUtc;
-        private bool _disposed;
-        private bool _treeStopped;
-        private const uint PROCESS_TERMINATE = 0x0001;
-        private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
-        private const uint SYNCHRONIZE = 0x00100000;
-
-        private CvrJobProcess(System.IntPtr job, System.IntPtr process, System.IntPtr thread, int processId, System.DateTime startedUtc)
-        {
-            _job = job; _process = process; _thread = thread; _processId = processId;
-            _startedUtc = startedUtc;
-        }
-
-        public int RootProcessId { get { return _processId; } }
-        public System.DateTime StartedUtc { get { return _startedUtc; } }
-        public bool RootHasExited { get { return RootIsSignaled(); } }
-        public uint ActiveProcessCount { get { uint active; return TryGetActiveCount(out active) ? active : System.UInt32.MaxValue; } }
-        public bool TreeStopped { get { uint active; return _treeStopped && RootIsSignaled() && TryGetActiveCount(out active) && active == 0; } }
-        public System.DateTime RootExitUtc
-        {
-            get { System.DateTime? value = ReadProcessTime(_process, true); return value.HasValue ? value.Value : System.DateTime.MinValue; }
-        }
-
-        public static CvrJobProcess Start(string executablePath, string[] arguments, string workingDirectory)
-        {
-            if (System.String.IsNullOrWhiteSpace(executablePath) || !System.IO.Path.IsPathRooted(executablePath))
-                throw new System.ArgumentException("An absolute executable path is required.");
-            string fullPath = System.IO.Path.GetFullPath(executablePath);
-            if (System.String.IsNullOrWhiteSpace(workingDirectory))
-                throw new System.ArgumentException("A working directory is required.");
-            string fullWorkingDirectory = System.IO.Path.GetFullPath(workingDirectory);
-            System.IntPtr job = CreateJobObjectW(System.IntPtr.Zero, null);
-            if (job == System.IntPtr.Zero) throw new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error());
-            try
-            {
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
-                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                int size = System.Runtime.InteropServices.Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
-                System.IntPtr memory = System.Runtime.InteropServices.Marshal.AllocHGlobal(size);
-                try
-                {
-                    System.Runtime.InteropServices.Marshal.StructureToPtr(limits, memory, false);
-                    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, memory, (uint)size))
-                        throw new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error());
-                }
-                finally { System.Runtime.InteropServices.Marshal.FreeHGlobal(memory); }
-
-                string commandLine = QuoteArgument(fullPath);
-                if (arguments != null) foreach (string argument in arguments) commandLine += " " + QuoteArgument(argument ?? System.String.Empty);
-                System.Text.StringBuilder mutableCommandLine = new System.Text.StringBuilder(commandLine);
-                STARTUPINFO startup = new STARTUPINFO();
-                startup.cb = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(STARTUPINFO));
-                PROCESS_INFORMATION info;
-                if (!CreateProcessW(fullPath, mutableCommandLine, System.IntPtr.Zero, System.IntPtr.Zero, false,
-                    CREATE_SUSPENDED | CREATE_NO_WINDOW, System.IntPtr.Zero, fullWorkingDirectory, ref startup, out info))
-                    throw new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error());
-
-                System.DateTime? startedUtc = ReadProcessTime(info.hProcess, false);
-                if (!startedUtc.HasValue)
-                {
-                    bool stopped = TerminateSuspendedRoot(info.hProcess);
-                    CloseHandle(info.hThread); CloseHandle(info.hProcess); CloseHandle(job); job = System.IntPtr.Zero;
-                    throw new CvrJobStartException("process-identity", !stopped);
-                }
-
-                if (!AssignProcessToJobObject(job, info.hProcess))
-                {
-                    bool stopped = TerminateSuspendedRoot(info.hProcess);
-                    CloseHandle(info.hThread); CloseHandle(info.hProcess); CloseHandle(job); job = System.IntPtr.Zero;
-                    throw new CvrJobStartException("job-assignment", !stopped);
-                }
-                uint priorSuspendCount = ResumeThread(info.hThread);
-                if (priorSuspendCount != 1)
-                {
-                    bool stopped = TerminateAssignedJob(job, info.hProcess);
-                    CloseHandle(info.hThread); CloseHandle(info.hProcess); CloseHandle(job); job = System.IntPtr.Zero;
-                    throw new CvrJobStartException("thread-resume", !stopped);
-                }
-                return new CvrJobProcess(job, info.hProcess, info.hThread, unchecked((int)info.dwProcessId), startedUtc.Value);
-            }
-            catch
-            {
-                if (job != System.IntPtr.Zero) CloseHandle(job);
-                throw;
-            }
-        }
-
-        public CvrJobWaitResult WaitForTree(int timeoutMilliseconds)
-        {
-            if (_disposed) throw new System.ObjectDisposedException("CvrJobProcess");
-            if (timeoutMilliseconds < 1 || timeoutMilliseconds > 120000) throw new System.ArgumentOutOfRangeException("timeoutMilliseconds");
-            System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
-            while (watch.ElapsedMilliseconds < timeoutMilliseconds)
-            {
-                uint active;
-                if (!TryGetActiveCount(out active)) return TerminateAndWaitCore(false, "job-query");
-                if (RootIsSignaled() && active == 0)
-                {
-                    _treeStopped = true;
-                    return MakeResult(false, true, "none", active);
-                }
-                System.Threading.Thread.Sleep(50);
-            }
-            return TerminateAndWaitCore(true, "none");
-        }
-
-        public CvrJobWaitResult TerminateAndWait()
-        {
-            if (_disposed) throw new System.ObjectDisposedException("CvrJobProcess");
-            return TerminateAndWaitCore(false, "none");
-        }
-
-        private CvrJobWaitResult TerminateAndWaitCore(bool timedOut, string priorFailure)
-        {
-            string failure = priorFailure;
-            if ((_job == System.IntPtr.Zero || !TerminateJobObject(_job, TERMINATION_CODE)) && failure == "none")
-                failure = "job-termination";
-            System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
-            while (watch.ElapsedMilliseconds < 15000)
-            {
-                uint active;
-                if (TryGetActiveCount(out active) && RootIsSignaled() && active == 0)
-                {
-                    _treeStopped = true;
-                    return MakeResult(timedOut, true, failure, active);
-                }
-                System.Threading.Thread.Sleep(50);
-            }
-            uint finalActive;
-            if (TryGetActiveCount(out finalActive) && RootIsSignaled() && finalActive == 0)
-            {
-                _treeStopped = true;
-                return MakeResult(timedOut, true, failure, finalActive);
-            }
-            if (failure == "none") failure = "tree-stop-unconfirmed";
-            if (!TryGetActiveCount(out finalActive)) finalActive = System.UInt32.MaxValue;
-            return MakeResult(timedOut, false, failure, finalActive);
-        }
-
-        private CvrJobWaitResult MakeResult(bool timedOut, bool stopped, string failure, uint active)
-        {
-            CvrJobWaitResult result = new CvrJobWaitResult();
-            result.TimedOut = timedOut; result.TreeStopped = stopped; result.RootExited = RootIsSignaled();
-            result.ActiveProcesses = active; result.FailureReason = failure;
-            result.StartedUtc = _startedUtc; result.FinishedUtc = System.DateTime.UtcNow;
-            System.DateTime? exitTime = ReadProcessTime(_process, true);
-            result.RootExitUtc = exitTime.HasValue ? exitTime.Value : System.DateTime.MinValue;
-            uint code;
-            if (result.RootExited && GetExitCodeProcess(_process, out code))
-            {
-                result.HasExitCode = true; result.ExitCode = unchecked((int)code);
-            }
-            return result;
-        }
-
-        public static CvrExistingProcessStopResult RequestTerminateExisting(int processId, long expectedCreationFileTimeUtc, string expectedImagePath)
-        {
-            CvrExistingProcessStopResult result = new CvrExistingProcessStopResult();
-            result.Outcome = "unavailable";
-            result.ErrorCode = 0;
-            if (processId <= 0 || expectedCreationFileTimeUtc <= 0 || System.String.IsNullOrWhiteSpace(expectedImagePath))
-            {
-                result.Outcome = "identity-mismatch";
-                return result;
-            }
-            System.IntPtr process = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, false, unchecked((uint)processId));
-            if (process == System.IntPtr.Zero)
-            {
-                result.ErrorCode = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
-                result.Outcome = result.ErrorCode == 87 ? "not-found" : "unavailable";
-                return result;
-            }
-            try
-            {
-                FILETIME created, exited, kernel, user;
-                if (!GetProcessTimes(process, out created, out exited, out kernel, out user))
-                {
-                    result.ErrorCode = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
-                    return result;
-                }
-                long creationTicks = ((long)created.dwHighDateTime << 32) | created.dwLowDateTime;
-                long creationDifference = creationTicks - expectedCreationFileTimeUtc;
-                if (creationDifference < 0) creationDifference = -creationDifference;
-                // Win32_Process CreationDate is exposed at microsecond precision; tolerate only its sub-microsecond conversion loss.
-                if (creationDifference > 10)
-                {
-                    result.Outcome = "identity-mismatch";
-                    return result;
-                }
-                System.Text.StringBuilder imagePath = new System.Text.StringBuilder(32768);
-                uint imagePathLength = (uint)imagePath.Capacity;
-                if (!QueryFullProcessImageNameW(process, 0, imagePath, ref imagePathLength))
-                {
-                    result.ErrorCode = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
-                    return result;
-                }
-                string actual = NormalizeImagePath(imagePath.ToString());
-                string expected = NormalizeImagePath(expectedImagePath);
-                if (!System.String.Equals(actual, expected, System.StringComparison.OrdinalIgnoreCase))
-                {
-                    result.Outcome = "identity-mismatch";
-                    return result;
-                }
-                if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0)
-                {
-                    result.Outcome = "already-exited";
-                    return result;
-                }
-                if (!TerminateProcess(process, TERMINATION_CODE))
-                {
-                    result.ErrorCode = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
-                    if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0)
-                    {
-                        result.Outcome = "already-exited";
-                        return result;
-                    }
-                    return result;
-                }
-                result.Outcome = "request-sent";
-                return result;
-            }
-            finally { CloseHandle(process); }
-        }
-
-        private static string NormalizeImagePath(string path)
-        {
-            if (System.String.IsNullOrWhiteSpace(path)) return System.String.Empty;
-            if (path.StartsWith(@"\\?\", System.StringComparison.Ordinal)) path = path.Substring(4);
-            return System.IO.Path.GetFullPath(path).TrimEnd(System.IO.Path.DirectorySeparatorChar);
-        }
-
-        private bool RootIsSignaled()
-        {
-            return _process != System.IntPtr.Zero && WaitForSingleObject(_process, 0) == WAIT_OBJECT_0;
-        }
-
-        private bool TryGetActiveCount(out uint active)
-        {
-            active = System.UInt32.MaxValue;
-            if (_job == System.IntPtr.Zero) return false;
-            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
-            uint returned;
-            int size = System.Runtime.InteropServices.Marshal.SizeOf(typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION));
-            if (!QueryInformationJobObject(_job, JobObjectBasicAccountingInformation, out info, (uint)size, out returned)) return false;
-            active = info.ActiveProcesses;
-            return true;
-        }
-
-        private static bool TerminateSuspendedRoot(System.IntPtr process)
-        {
-            TerminateProcess(process, TERMINATION_CODE);
-            return WaitForSingleObject(process, 5000) == WAIT_OBJECT_0;
-        }
-
-        private static bool TerminateAssignedJob(System.IntPtr job, System.IntPtr process)
-        {
-            TerminateJobObject(job, TERMINATION_CODE);
-            System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
-            while (watch.ElapsedMilliseconds < 15000)
-            {
-                uint active;
-                if (QueryActiveCount(job, out active) && WaitForSingleObject(process, 0) == WAIT_OBJECT_0 && active == 0) return true;
-                System.Threading.Thread.Sleep(50);
-            }
-            uint finalActive;
-            return QueryActiveCount(job, out finalActive) && WaitForSingleObject(process, 0) == WAIT_OBJECT_0 && finalActive == 0;
-        }
-
-        private static bool QueryActiveCount(System.IntPtr job, out uint active)
-        {
-            active = System.UInt32.MaxValue;
-            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
-            uint returned;
-            int size = System.Runtime.InteropServices.Marshal.SizeOf(typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION));
-            if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation, out info, (uint)size, out returned)) return false;
-            active = info.ActiveProcesses;
-            return true;
-        }
-
-        private static System.DateTime? ReadProcessTime(System.IntPtr process, bool exitTime)
-        {
-            if (process == System.IntPtr.Zero) return null;
-            FILETIME created, exited, kernel, user;
-            if (!GetProcessTimes(process, out created, out exited, out kernel, out user)) return null;
-            FILETIME value = exitTime ? exited : created;
-            long ticks = ((long)value.dwHighDateTime << 32) | value.dwLowDateTime;
-            if (ticks <= 0) return null;
-            try { return System.DateTime.FromFileTimeUtc(ticks); } catch { return null; }
-        }
-
-        private static string QuoteArgument(string argument)
-        {
-            if (argument.Length > 0 && argument.IndexOfAny(new char[] { ' ', '\t', '\n', '\v', '"' }) < 0) return argument;
-            System.Text.StringBuilder quoted = new System.Text.StringBuilder();
-            quoted.Append('"');
-            int slashes = 0;
-            foreach (char ch in argument)
-            {
-                if (ch == '\\') { slashes++; continue; }
-                if (ch == '"') { quoted.Append('\\', slashes * 2 + 1); quoted.Append('"'); slashes = 0; continue; }
-                if (slashes > 0) { quoted.Append('\\', slashes); slashes = 0; }
-                quoted.Append(ch);
-            }
-            if (slashes > 0) quoted.Append('\\', slashes * 2);
-            quoted.Append('"');
-            return quoted.ToString();
-        }
-
-        public void Dispose()
-        {
-            if (_disposed) return;
-            if (!_treeStopped && _job != System.IntPtr.Zero) TerminateAndWaitCore(false, "dispose-cleanup");
-            _disposed = true;
-            if (_thread != System.IntPtr.Zero) { CloseHandle(_thread); _thread = System.IntPtr.Zero; }
-            if (_process != System.IntPtr.Zero) { CloseHandle(_process); _process = System.IntPtr.Zero; }
-            if (_job != System.IntPtr.Zero) { CloseHandle(_job); _job = System.IntPtr.Zero; }
-        }
-
-        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
-        private struct STARTUPINFO
-        {
-            public uint cb;
-            public string lpReserved;
-            public string lpDesktop;
-            public string lpTitle;
-            public uint dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
-            public ushort wShowWindow, cbReserved2;
-            public System.IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
-        }
-        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
-        private struct PROCESS_INFORMATION { public System.IntPtr hProcess, hThread; public uint dwProcessId, dwThreadId; }
-        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
-        private struct FILETIME { public uint dwLowDateTime, dwHighDateTime; }
-        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
-        private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
-        {
-            public long PerProcessUserTimeLimit, PerJobUserTimeLimit;
-            public uint LimitFlags;
-            public System.UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize;
-            public uint ActiveProcessLimit;
-            public System.UIntPtr Affinity;
-            public uint PriorityClass, SchedulingClass;
-        }
-        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
-        private struct IO_COUNTERS { public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount; }
-        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
-        private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-        {
-            public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
-            public IO_COUNTERS IoInfo;
-            public System.UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
-        }
-        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
-        private struct JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
-        {
-            public long TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime;
-            public uint TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses;
-        }
-        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
-        private static extern System.IntPtr OpenProcess(uint desiredAccess, bool inheritHandle, uint processId);
-        [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true, EntryPoint = "QueryFullProcessImageNameW")]
-        private static extern bool QueryFullProcessImageNameW(System.IntPtr process, uint flags, System.Text.StringBuilder imageFileName, ref uint size);
-        [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true, EntryPoint = "CreateJobObjectW")]
-        private static extern System.IntPtr CreateJobObjectW(System.IntPtr attributes, string name);
-        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool SetInformationJobObject(System.IntPtr job, int infoClass, System.IntPtr info, uint length);
-        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool QueryInformationJobObject(System.IntPtr job, int infoClass, out JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info, uint length, out uint returned);
-        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool AssignProcessToJobObject(System.IntPtr job, System.IntPtr process);
-        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
-        private static extern uint ResumeThread(System.IntPtr thread);
-        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool TerminateJobObject(System.IntPtr job, uint exitCode);
-        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool TerminateProcess(System.IntPtr process, uint exitCode);
-        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
-        private static extern uint WaitForSingleObject(System.IntPtr handle, uint milliseconds);
-        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool GetExitCodeProcess(System.IntPtr process, out uint exitCode);
-        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool GetProcessTimes(System.IntPtr process, out FILETIME creation, out FILETIME exit, out FILETIME kernel, out FILETIME user);
-        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool CloseHandle(System.IntPtr handle);
-        [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true, EntryPoint = "CreateProcessW")]
-        private static extern bool CreateProcessW(string app, System.Text.StringBuilder commandLine, System.IntPtr processAttributes, System.IntPtr threadAttributes, bool inheritHandles, uint flags, System.IntPtr environment, string currentDirectory, ref STARTUPINFO startup, out PROCESS_INFORMATION processInformation);
-    }
-}
-'@
-    }
+    Initialize-CvrNativeProcessContainment
 }
 
 function Set-CvrRuntimeStopUnconfirmed {
@@ -1353,71 +929,59 @@ function Start-CvrRuntimeJob {
     }
     if (-not $path) { throw 'Pinned runtime executable path is unavailable.' }
     $path = Assert-CvrRuntimeFilePin -Path $path -ExpectedSha256 ([string]$expectedSha)
+    $nativeRole = $Role
+    if ($Role -like 'helper-2.5.8-*') { $nativeRole = 'helper-2.5.8' }
+    elseif ($Role -like 'helper-2.5.10-*') { $nativeRole = 'helper-2.5.10' }
+    elseif ($Role -ceq 'overlay-gui-2.5.10') { $nativeRole = 'gui-2.5.10' }
+    $deadlineWatch = [Diagnostics.Stopwatch]::StartNew()
+    $deadlineMilliseconds = if ($Role -ceq 'overlay-gui-2.5.10') { 150000 } else { $timeoutSeconds * 1000 }
     Write-Host ("CVR runtime job start role={0} timeoutSeconds={1}" -f $Role,$timeoutSeconds)
     try {
-        $job = [Stcvrc.CvrJobProcess]::Start($path,[string[]]$arguments.ToArray(),[IO.Path]::GetDirectoryName($path))
-        return [PSCustomObject]@{ Role=$Role; Job=$job; TimeoutSeconds=$timeoutSeconds }
+        $process = Start-CvrNativeJobProcess -Role $nativeRole -FilePath $path -ExpectedSha256 ([string]$expectedSha) -ArgumentList ([string[]]$arguments.ToArray()) -WorkingDirectory ([IO.Path]::GetDirectoryName($path)) -DeadlineWatch $deadlineWatch -DeadlineMilliseconds $deadlineMilliseconds -CleanupTimeoutMilliseconds 10000 -VisibleWindow:($Role -ceq 'overlay-gui-2.5.10')
+        $process | Add-Member -MemberType NoteProperty -Name RuntimeRole -Value $Role -Force
+        $process | Add-Member -MemberType NoteProperty -Name TimeoutSeconds -Value $timeoutSeconds -Force
+        return $process
     } catch {
-        $startError = $_.Exception.GetBaseException()
-        $startStage = 'create-process'
-        $startUnconfirmed = $false
-        if ($startError.GetType().FullName -ceq 'Stcvrc.CvrJobStartException') {
-            if ([string]$startError.Stage -in @('process-identity','job-assignment','thread-resume')) { $startStage = [string]$startError.Stage }
-            $startUnconfirmed = [bool]$startError.StopUnconfirmed
-            if ($startUnconfirmed) { Set-CvrRuntimeStopUnconfirmed }
-        }
-        $startType = $startError.GetType().Name
-        if ($startType -notmatch '^[A-Za-z][A-Za-z0-9_.]{0,63}$') { $startType = 'OtherException' }
-        Write-Host ("CVR runtime job start-failure role={0} stage={1} type={2} stopUnconfirmed={3} hresult=0x{4}" -f $Role,$startStage,$startType,$startUnconfirmed,([int]$startError.HResult).ToString('X8')) -ForegroundColor Red
+        if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) { Set-CvrRuntimeStopUnconfirmed }
         throw
     }
 }
 
 function Complete-CvrRuntimeJob {
     param([Parameter(Mandatory)]$Process)
+    $role = if ($Process.RuntimeRole) { [string]$Process.RuntimeRole } else { [string]$Process.Role }
     try {
-        $result = $Process.Job.WaitForTree([int]$Process.TimeoutSeconds * 1000)
+        return Complete-CvrNativeJobProcess -NativeProcess $Process -OperationTimeoutMilliseconds ([int]$Process.TimeoutSeconds * 1000)
     } catch {
+        $failure = $_.Exception
+        if ($failure -is [Stcvrc.CvrNativeProcessException]) {
+            if (-not [bool]$failure.TreeStopped) { Set-CvrRuntimeStopUnconfirmed }
+            throw $failure
+        }
         Set-CvrRuntimeStopUnconfirmed
-        $waitError = $_.Exception.GetBaseException()
-        $waitType = $waitError.GetType().Name
-        if ($waitType -notmatch '^[A-Za-z][A-Za-z0-9_.]{0,63}$') { $waitType = 'OtherException' }
-        Write-Host ("CVR runtime job wait-failure role={0} type={1} hresult=0x{2}" -f [string]$Process.Role,$waitType,([int]$waitError.HResult).ToString('X8')) -ForegroundColor Red
-        throw 'CVR process-tree wait failed before stop could be proven.'
+        throw (New-CvrNativeProcessException -Role $role -Reason 'job-query' -TreeStopped $false -TimedOut $false -ElapsedMilliseconds ([long]$Process.DeadlineWatch.ElapsedMilliseconds))
     }
-    $reason = [string]$result.FailureReason
-    if ($reason -notin @('none','job-query','job-termination','tree-stop-unconfirmed')) { $reason = 'unknown' }
-    $exitCode = if ($result.HasExitCode) { [string][int]$result.ExitCode } else { 'unknown' }
-    Write-Host ("CVR runtime job result role={0} timedOut={1} treeStopped={2} rootExited={3} activeProcesses={4} exitCode={5} reason={6}" -f [string]$Process.Role,[bool]$result.TimedOut,[bool]$result.TreeStopped,[bool]$result.RootExited,[uint32]$result.ActiveProcesses,$exitCode,$reason) -ForegroundColor DarkGray
-    if (-not $result.TreeStopped) {
-        Set-CvrRuntimeStopUnconfirmed
-        Write-Host ('CVR process-tree proof rootExited={0} activeProcesses={1} reason={2}' -f $result.RootExited,$result.ActiveProcesses,$reason) -ForegroundColor Red
-        throw 'CVR process tree stop was not proven.'
-    }
-    if ($result.TimedOut) { throw 'Pinned CVR process exceeded its fixed wait and was stopped.' }
-    if ($result.FailureReason -cne 'none') { throw 'Pinned CVR process completion could not be fully verified.' }
-    if (-not $result.HasExitCode) { throw 'Pinned CVR process exit code is unavailable.' }
-    if ($result.ExitCode -ne 0) { throw "Pinned CVR process exited with code $($result.ExitCode)." }
-    return $result
 }
 
 function Close-CvrRuntimeJob {
     param([AllowNull()]$Process)
-    if (-not $Process -or -not $Process.Job) { return }
-    try {
-        if (-not $Process.Job.TreeStopped) {
-            $result = $Process.Job.TerminateAndWait()
-            if (-not $result.TreeStopped) {
-                Set-CvrRuntimeStopUnconfirmed
-                throw 'CVR process-tree cleanup was not proven.'
-            }
+    if (-not $Process -or $Process.Closed) { return }
+    if (-not $Process.Completed) {
+        try {
+            $cleanup = Stop-CvrNativeProcessTree -NativeProcess $Process -GraceWaitMilliseconds 1000
+        } catch {
+            Set-CvrRuntimeStopUnconfirmed
+            if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $_) { throw $_.Exception }
+            throw (New-CvrNativeProcessException -Role ([string]$Process.Role) -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false -ElapsedMilliseconds ([long]$Process.DeadlineWatch.ElapsedMilliseconds))
         }
-    } catch {
-        Set-CvrRuntimeStopUnconfirmed
-        throw
-    } finally {
-        $Process.Job.Dispose()
+        if (-not [bool]$cleanup.confirmed) {
+            Set-CvrRuntimeStopUnconfirmed
+            if ($cleanup.exception -is [Stcvrc.CvrNativeProcessException] -and -not [bool]$cleanup.exception.TreeStopped) { throw $cleanup.exception }
+            throw (New-CvrNativeProcessException -Role ([string]$Process.Role) -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut ([bool]$cleanup.result.TimedOut) -ElapsedMilliseconds ([long]$Process.DeadlineWatch.ElapsedMilliseconds))
+        }
+        return
     }
+    Close-CvrNativeJobProcess -NativeProcess $Process
 }
 
 function Invoke-CvrRuntimeJob {
@@ -1427,9 +991,25 @@ function Invoke-CvrRuntimeJob {
         [string]$CorePath,
         [string]$CoreSha256
     )
-    $process = Start-CvrRuntimeJob -Role $Role -InstallerArguments $InstallerArguments -CorePath $CorePath -CoreSha256 $CoreSha256
-    try { return Complete-CvrRuntimeJob -Process $process }
-    finally { Close-CvrRuntimeJob -Process $process }
+    $process = $null
+    $result = $null
+    $actionFailure = $null
+    $cleanupFailure = $null
+    try {
+        $process = Start-CvrRuntimeJob -Role $Role -InstallerArguments $InstallerArguments -CorePath $CorePath -CoreSha256 $CoreSha256
+        $result = Complete-CvrRuntimeJob -Process $process
+    } catch {
+        $actionFailure = $_.Exception
+    }
+    if ($process) {
+        try { Close-CvrRuntimeJob -Process $process }
+        catch { $cleanupFailure = $_.Exception }
+    }
+    if ($actionFailure -and (Test-CvrNativeJobStopUnconfirmed -ErrorValue $actionFailure)) { throw $actionFailure }
+    if ($cleanupFailure -and (Test-CvrNativeJobStopUnconfirmed -ErrorValue $cleanupFailure)) { throw $cleanupFailure }
+    if ($actionFailure) { throw $actionFailure }
+    if ($cleanupFailure) { throw $cleanupFailure }
+    return $result
 }
 
 function Get-CvrRuntimeProcessSnapshot {

@@ -1212,17 +1212,3 @@ exit ([int]$operatorExitCode)
     }
 }
 Write-Output 'Windows public Capture/Plan/Preflight and staged typed-stop transaction checks passed with synthetic owner, service, process, state, stage-pin, rollback, and cleanup inputs.'
-) { $cleanupType124 = 'OtherException' }
-                Write-Host ("STCVRC_CASE issue=124 case=staged-unconfirmed-stop cleanup=FAIL type={0}" -f $cleanupType124)
-                throw 'Synthetic legacy state cleanup failed.'
-            }
-        }
-    }
-    if (-not $legacyStopPass124) { throw 'Staged typed-stop transaction behavior was not verified.' }
-
-} finally {
-    if (Test-Path -LiteralPath $fixtureRoot -PathType Container) {
-        Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction Stop
-    }
-}
-Write-Output 'Windows public Capture/Plan/Preflight and staged typed-stop transaction checks passed with synthetic owner, service, process, state, stage-pin, rollback, and cleanup inputs.'
