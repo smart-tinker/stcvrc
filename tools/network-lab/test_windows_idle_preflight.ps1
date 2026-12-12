@@ -4,10 +4,56 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'windows_legacy_state_transaction.ps1')
 . (Join-Path $PSScriptRoot 'windows_native_waits.ps1')
 . (Join-Path $PSScriptRoot 'windows_idle_transaction.ps1')
+. (Join-Path $PSScriptRoot 'windows_idle_capture_operator.ps1')
 
 function Assert-PreflightTest([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
+
+$diagnosticChild = [PSCustomObject]@{
+    ExitCode = 2
+    StdOut = '{"status":"INCOMPLETE","reason":"fresh-observation","result":"UNKNOWN","exitCode":2,"timedOut":false,"childStopped":true,"childExitCode":0,"failureStage":"post-preflight-observation","failureType":"RuntimeException","failureCause":"rule-count","failureLine":123,"path":"SYNTHETIC_PRIVATE_PATH","failureMessage":"SYNTHETIC_PRIVATE_ERROR"}'
+    StdErr = 'SYNTHETIC_PRIVATE_STDERR'
+}
+$diagnostic = Get-CvrIdleOperatorFailureSummary -Child $diagnosticChild
+Assert-PreflightTest ($diagnostic -ceq 'status=INCOMPLETE reason=fresh-observation result=UNKNOWN resultExit=2 timedOut=false childStopped=true childExit=0 processExit=2 stderrPresent=true failureStage=post-preflight-observation failureType=RuntimeException failureCause=rule-count failureLine=123') 'Idle operator failure summary must expose only safe stage, type, and line fields.'
+Assert-PreflightTest ($diagnostic -notmatch 'SYNTHETIC_PRIVATE') 'Idle operator failure summary must not expose raw output.'
+$rollbackDiagnostic = Get-CvrIdleOperatorFailureSummary -Child ([PSCustomObject]@{
+    ExitCode = 2
+    StdOut = '{"status":"INCOMPLETE","reason":"rollback-state","failureStage":"rollback-service-preimage","failureType":"IOException","failureLine":77,"failureMessage":"SYNTHETIC_PRIVATE_ERROR"}'
+    StdErr = ''
+})
+Assert-PreflightTest ($rollbackDiagnostic -ceq 'status=INCOMPLETE reason=rollback-state result=unknown resultExit=unknown timedOut=unknown childStopped=unknown childExit=unknown processExit=2 stderrPresent=false failureStage=rollback-service-preimage failureType=IOException failureCause=unknown failureLine=77') 'Rollback failure summary must retain only its allowlisted stage, type, and line.'
+Assert-PreflightTest ($rollbackDiagnostic -notmatch 'SYNTHETIC_PRIVATE') 'Rollback failure summary must not expose raw error text.'
+
+$aclCodeDiagnostic = Get-CvrIdleOperatorFailureSummary -Child ([PSCustomObject]@{
+    ExitCode = 2
+    StdOut = '{"failureCause":"acl-read-0x80070005"}'
+    StdErr = ''
+})
+Assert-PreflightTest ($aclCodeDiagnostic -match 'failureCause=acl-read-0x80070005') 'Safe ACL read HRESULT was not retained.'
+
+$aclDetailedDiagnostic = Get-CvrIdleOperatorFailureSummary -Child ([PSCustomObject]@{
+    ExitCode = 2
+    StdOut = '{"failureCause":"acl-read-PermissionDenied-GetAcl_AccessDenied-0x80070005"}'
+    StdErr = ''
+})
+Assert-PreflightTest ($aclDetailedDiagnostic -match 'failureCause=acl-read-PermissionDenied-GetAcl_AccessDenied-0x80070005') 'Safe ACL category and error ID were not retained.'
+
+$invalidDiagnostic = Get-CvrIdleOperatorFailureSummary -Child ([PSCustomObject]@{
+    ExitCode = 2
+    StdOut = 'SYNTHETIC_PRIVATE_PATH'
+    StdErr = ''
+})
+Assert-PreflightTest ($invalidDiagnostic -ceq 'status=unknown reason=unknown result=unknown resultExit=unknown timedOut=unknown childStopped=unknown childExit=unknown processExit=2 stderrPresent=false failureStage=unknown failureType=unknown failureCause=unknown failureLine=unknown') 'Invalid child output must have a fixed, redacted diagnostic.'
+
+$unsafeDiagnostic = Get-CvrIdleOperatorFailureSummary -Child ([PSCustomObject]@{
+    ExitCode = 2
+    StdOut = '{"failureStage":"SYNTHETIC_PRIVATE_PATH","failureType":"SYNTHETIC_PRIVATE_ERROR","failureCause":"SYNTHETIC_PRIVATE_REASON","failureLine":"123"}'
+    StdErr = ''
+})
+Assert-PreflightTest ($unsafeDiagnostic -ceq 'status=unknown reason=unknown result=unknown resultExit=unknown timedOut=unknown childStopped=unknown childExit=unknown processExit=2 stderrPresent=false failureStage=unknown failureType=unknown failureCause=unknown failureLine=unknown') 'Unsafe failure location fields were not redacted.'
+Assert-PreflightTest ($unsafeDiagnostic -notmatch 'SYNTHETIC_PRIVATE') 'Unsafe failure location fields exposed private data.'
 
 function New-PreflightTestDirectory([string]$Path) {
     $null = New-Item -ItemType Directory -Path $Path -ErrorAction Stop
@@ -447,6 +493,8 @@ try {
     New-PreflightTestDirectory $localRoot
     New-PreflightTestDirectory $stageFilesRoot
     New-PreflightTestDirectory $payloadRoot
+    New-PreflightTestDirectory (Join-Path $payloadRoot 'cvr-2.5.10')
+    New-PreflightTestDirectory (Join-Path $payloadRoot 'cvr-2.5.8')
 
     $pinBytes = [ordered]@{
         gui258 = [byte[]]@(2, 5, 8, 1)
@@ -467,13 +515,15 @@ try {
     $payloadFileNames = @{
         candidateCore = 'verge-mihomo.exe'
         updateInstaller = 'Clash.Verge_2.5.10_x64-setup.exe'
+        updateHelper = 'cvr-2.5.10\clash-verge-service-install.exe'
         recoveryInstaller = 'Clash.Verge_2.5.8_x64-setup.exe'
+        recoveryHelper = 'cvr-2.5.8\clash-verge-service-install.exe'
     }
     foreach ($name in $pinBytes.Keys) {
         if ($payloadFileNames.ContainsKey($name)) {
             $fileName = $payloadFileNames[$name]
             $path = Join-Path $payloadRoot $fileName
-            $archivePath = 'payload/' + $fileName
+            $archivePath = 'payload/' + $fileName.Replace('\','/')
         } else {
             $fileName = if ($pinFileNames.ContainsKey($name)) { $pinFileNames[$name] } else { $name + '.bin' }
             $path = Join-Path $stageFilesRoot $fileName
@@ -517,11 +567,15 @@ try {
     [IO.File]::WriteAllText($manifestPath, (ConvertTo-Json -InputObject $manifest -Depth 5 -Compress), [Text.UTF8Encoding]::new($false))
     $manifestSha256 = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
     $stageRoot = [IO.Path]::GetFullPath($packageRoot)
+    . (Join-Path $networkLabStageRoot 'windows_idle_target_runtime.ps1')
+    . (Join-Path $networkLabStageRoot 'windows_idle_preflight_target_operator.ps1')
 
     $programFilesDirectory = Join-Path $fixtureRoot 'program-files'
     $serviceDirectory = Join-Path $fixtureRoot 'service-core'
     $null = New-Item -ItemType Directory -Path $programFilesDirectory -ErrorAction Stop
+    $null = Set-CvrIdleCaptureAcl -Path $programFilesDirectory -Directory
     $null = New-Item -ItemType Directory -Path $serviceDirectory -ErrorAction Stop
+    $null = Set-CvrIdleCaptureAcl -Path $serviceDirectory -Directory
     $guiPath = Join-Path $programFilesDirectory 'Clash Verge.exe'
     $serviceExePath = Join-Path $serviceExeDirectory 'clash-verge-service.exe'
     Write-PreflightTestFile -Path $guiPath -Bytes $pinBytes.gui258 -Protected
@@ -841,7 +895,7 @@ exit ([int]$operatorExitCode)
         [string]$validOperatorResult.sourceManifestSha256 -ceq $manifestSha256 -and
         [string]$validOperatorResult.receiptId -match '^[0-9a-f]{32}$' -and
         [string]::IsNullOrEmpty($validOperator.StdErr)
-    ) 'The public Capture operator did not complete Capture/Plan/Preflight with distinct PASS evidence.'
+    ) ('The public Capture operator did not complete Capture/Plan/Preflight with distinct PASS evidence. ' + (Get-CvrIdleOperatorFailureSummary -Child $validOperator))
     $validOperatorPrivacyAudit = Get-CaptureOperatorPublicAudit -StdOut $validOperator.StdOut -StdErr $validOperator.StdErr -ExpectedStatus 'COMPLETE' -ProtectedValues @($stageRoot,$seedPath,$targetIdentity,$pinPaths.serviceExe258,$programFilesPath,[string]$seedRequest.Observer.ExpectedOwnerSid)
     Assert-PreflightTest (
         $validOperatorPrivacyAudit.singleJsonRecord -and $validOperatorPrivacyAudit.schemaMatch -and
