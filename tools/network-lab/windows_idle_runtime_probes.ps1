@@ -27,6 +27,79 @@ function Get-CvrRuntimeProbeSha256([byte[]]$Bytes) {
     }
 }
 
+function Assert-CvrRuntimeProbeDeadline {
+    param(
+        [Parameter(Mandatory = $true)][DateTime]$Deadline,
+        [Parameter(Mandatory = $true)][Threading.CancellationTokenSource]$Cancellation
+    )
+    if ([DateTime]::UtcNow -ge $Deadline) {
+        $Cancellation.Cancel()
+        Stop-CvrRuntimeProbe 'http-timeout'
+    }
+}
+
+function Wait-CvrRuntimeProbeTask {
+    param(
+        [Parameter(Mandatory = $true)][Threading.Tasks.Task]$Task,
+        [Parameter(Mandatory = $true)][DateTime]$Deadline,
+        [Parameter(Mandatory = $true)][Threading.CancellationTokenSource]$Cancellation
+    )
+    Assert-CvrRuntimeProbeDeadline -Deadline $Deadline -Cancellation $Cancellation
+    while (-not $Task.IsCompleted) {
+        $remaining = ($Deadline - [DateTime]::UtcNow).TotalMilliseconds
+        if ($remaining -le 0) {
+            $Cancellation.Cancel()
+            Stop-CvrRuntimeProbe 'http-timeout'
+        }
+        $waitMilliseconds = [int][Math]::Floor($remaining)
+        if ($waitMilliseconds -gt 0) {
+            try {
+                $completed = $Task.Wait($waitMilliseconds)
+            } catch {
+                Assert-CvrRuntimeProbeDeadline -Deadline $Deadline -Cancellation $Cancellation
+                throw
+            }
+            if (-not $completed) {
+                Assert-CvrRuntimeProbeDeadline -Deadline $Deadline -Cancellation $Cancellation
+                continue
+            }
+        } else {
+            [Threading.Thread]::Yield() | Out-Null
+        }
+        Assert-CvrRuntimeProbeDeadline -Deadline $Deadline -Cancellation $Cancellation
+    }
+    Assert-CvrRuntimeProbeDeadline -Deadline $Deadline -Cancellation $Cancellation
+    try {
+        $taskResult = $Task.GetAwaiter().GetResult()
+    } catch {
+        Assert-CvrRuntimeProbeDeadline -Deadline $Deadline -Cancellation $Cancellation
+        throw
+    }
+    Assert-CvrRuntimeProbeDeadline -Deadline $Deadline -Cancellation $Cancellation
+    return $taskResult
+}
+
+function New-CvrRuntimeProbeHttpSuccess {
+    param(
+        [Parameter(Mandatory = $true)][object]$Probe,
+        [Parameter(Mandatory = $true)][int]$CoreProcessId,
+        [Parameter(Mandatory = $true)][string]$BodySha256,
+        [Parameter(Mandatory = $true)][DateTime]$Deadline,
+        [Parameter(Mandatory = $true)][Threading.CancellationTokenSource]$Cancellation
+    )
+    Assert-CvrRuntimeProbeDeadline -Deadline $Deadline -Cancellation $Cancellation
+    $success = [PSCustomObject]@{
+        Protocol = [string]$Probe.protocol
+        Passed = [bool]$true
+        ObservedAtUtcMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        ProcessId = $CoreProcessId
+        ResponseSha256 = $BodySha256
+        Route = 'explicit-core-proxy'
+    }
+    Assert-CvrRuntimeProbeDeadline -Deadline $Deadline -Cancellation $Cancellation
+    return $success
+}
+
 function Assert-CvrRuntimeProbeProtectedItem {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
@@ -458,58 +531,22 @@ function Read-CvrRuntimeProbeBody {
     $memory = [IO.MemoryStream]::new()
     $buffer = [byte[]]::new(4096)
     try {
-        $script:httpPhase = 'body-read'
         while ($true) {
-            $remaining = ($Deadline - [DateTime]::UtcNow).TotalMilliseconds
-            if ($remaining -le 0) {
-                $Cancellation.Cancel()
-                Stop-CvrRuntimeProbe 'http-timeout'
-            }
+            Assert-CvrRuntimeProbeDeadline -Deadline $Deadline -Cancellation $Cancellation
+            $script:httpPhase = 'body-read'
             $readTask = $Stream.ReadAsync($buffer, 0, $buffer.Length, $Cancellation.Token)
-            if ([DateTime]::UtcNow -ge $Deadline) {
-                $Cancellation.Cancel()
-                Stop-CvrRuntimeProbe 'http-timeout'
-            }
-            $remaining = ($Deadline - [DateTime]::UtcNow).TotalMilliseconds
-            if ($remaining -le 0) {
-                $Cancellation.Cancel()
-                Stop-CvrRuntimeProbe 'http-timeout'
-            }
-            $waitMilliseconds = [int][Math]::Floor($remaining)
-            if ($waitMilliseconds -gt 0) {
-                if (-not $readTask.Wait($waitMilliseconds)) {
-                    $Cancellation.Cancel()
-                    Stop-CvrRuntimeProbe 'http-timeout'
-                }
-            } elseif (-not $readTask.IsCompleted) {
-                $Cancellation.Cancel()
-                Stop-CvrRuntimeProbe 'http-timeout'
-            }
-            if ([DateTime]::UtcNow -ge $Deadline) {
-                $Cancellation.Cancel()
-                Stop-CvrRuntimeProbe 'http-timeout'
-            }
-            $read = [int]$readTask.GetAwaiter().GetResult()
-            if ([DateTime]::UtcNow -ge $Deadline) {
-                $Cancellation.Cancel()
-                Stop-CvrRuntimeProbe 'http-timeout'
-            }
+            $read = [int](Wait-CvrRuntimeProbeTask -Task $readTask -Deadline $Deadline -Cancellation $Cancellation)
+            Assert-CvrRuntimeProbeDeadline -Deadline $Deadline -Cancellation $Cancellation
             if ($read -eq 0) { break }
             $script:httpPhase = 'body-size'
             if ($memory.Length + $read -gt 65536) { Stop-CvrRuntimeProbe 'http-response' }
             $script:httpPhase = 'body-read'
             $memory.Write($buffer, 0, $read)
         }
-        if ([DateTime]::UtcNow -ge $Deadline) {
-            $Cancellation.Cancel()
-            Stop-CvrRuntimeProbe 'http-timeout'
-        }
+        Assert-CvrRuntimeProbeDeadline -Deadline $Deadline -Cancellation $Cancellation
         $script:httpPhase = 'body-digest'
         $bodySha = Get-CvrRuntimeProbeSha256 -Bytes ([byte[]]$memory.ToArray())
-        if ([DateTime]::UtcNow -ge $Deadline) {
-            $Cancellation.Cancel()
-            Stop-CvrRuntimeProbe 'http-timeout'
-        }
+        Assert-CvrRuntimeProbeDeadline -Deadline $Deadline -Cancellation $Cancellation
         return $bodySha
     } finally {
         $memory.Dispose()
@@ -582,46 +619,43 @@ function Invoke-CvrRuntimeProbeHttp {
     $deadline = [DateTime]::UtcNow.AddMilliseconds([int]$Probe.timeoutMs)
     try {
         $script:httpPhase = 'send-wait'
+        Assert-CvrRuntimeProbeDeadline -Deadline $deadline -Cancellation $cancel
         $send = $client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $cancel.Token)
-        $remaining = [int][Math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
-        if (-not $send.Wait($remaining)) {
-            $cancel.Cancel()
-            Stop-CvrRuntimeProbe 'http-timeout'
-        }
+        $response = Wait-CvrRuntimeProbeTask -Task $send -Deadline $deadline -Cancellation $cancel
         $script:httpPhase = 'send-result'
-        try { $response = $send.GetAwaiter().GetResult() } catch { Stop-CvrRuntimeProbe 'http-response' }
+        Assert-CvrRuntimeProbeDeadline -Deadline $deadline -Cancellation $cancel
         $script:httpPhase = 'response-headers'
+        Assert-CvrRuntimeProbeDeadline -Deadline $deadline -Cancellation $cancel
         if ([int]$response.StatusCode -ne [int]$Probe.expectedStatus -or
             ($response.Content.Headers.ContentLength -and [long]$response.Content.Headers.ContentLength -gt 65536)) {
             Stop-CvrRuntimeProbe 'http-response'
         }
+        Assert-CvrRuntimeProbeDeadline -Deadline $deadline -Cancellation $cancel
         $script:httpPhase = 'stream-open'
         $streamTask = $response.Content.ReadAsStreamAsync()
-        $remaining = [int][Math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
-        if (-not $streamTask.Wait($remaining)) {
-            $cancel.Cancel()
-            Stop-CvrRuntimeProbe 'http-timeout'
-        }
+        $bodyStream = Wait-CvrRuntimeProbeTask -Task $streamTask -Deadline $deadline -Cancellation $cancel
         $script:httpPhase = 'stream-result'
-        $bodyStream = $streamTask.GetAwaiter().GetResult()
+        Assert-CvrRuntimeProbeDeadline -Deadline $deadline -Cancellation $cancel
         try {
             $script:httpPhase = 'body-read'
             $bodySha = Read-CvrRuntimeProbeBody -Stream $bodyStream -Deadline $deadline -Cancellation $cancel
         } finally {
             if ($bodyStream) { $bodyStream.Dispose() }
         }
+        Assert-CvrRuntimeProbeDeadline -Deadline $deadline -Cancellation $cancel
         if ($bodySha -cne [string]$Probe.expectedBodySha256) { Stop-CvrRuntimeProbe 'http-response' }
+        Assert-CvrRuntimeProbeDeadline -Deadline $deadline -Cancellation $cancel
         $script:httpPhase = 'listener-recheck'
-        $null = Assert-CvrRuntimeProbeListener -Transport 'tcp' -Address $proxyAddress -Port ([int]$Probe.proxyPort) -ExpectedProcessId $CoreProcessId
-        $script:httpPhase = 'verified'
-        return [PSCustomObject]@{
-            Protocol = [string]$Probe.protocol
-            Passed = [bool]$true
-            ObservedAtUtcMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-            ProcessId = $CoreProcessId
-            ResponseSha256 = $bodySha
-            Route = 'explicit-core-proxy'
+        Assert-CvrRuntimeProbeDeadline -Deadline $deadline -Cancellation $cancel
+        try {
+            $null = Assert-CvrRuntimeProbeListener -Transport 'tcp' -Address $proxyAddress -Port ([int]$Probe.proxyPort) -ExpectedProcessId $CoreProcessId
+        } catch {
+            Assert-CvrRuntimeProbeDeadline -Deadline $deadline -Cancellation $cancel
+            throw
         }
+        Assert-CvrRuntimeProbeDeadline -Deadline $deadline -Cancellation $cancel
+        $script:httpPhase = 'verified'
+        return New-CvrRuntimeProbeHttpSuccess -Probe $Probe -CoreProcessId $CoreProcessId -BodySha256 $bodySha -Deadline $deadline -Cancellation $cancel
     } catch {
         if ($_.Exception.Message -match '^CVR_RUNTIME_PROBE:') { throw }
         if ($_.Exception.GetBaseException() -is [OperationCanceledException] -or

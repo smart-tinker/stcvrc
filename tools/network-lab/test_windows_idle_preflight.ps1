@@ -714,6 +714,8 @@ param(
     [Parameter(Mandatory=$true)][string]$Challenge,
     [Parameter(Mandatory=$true)][string]$NoDnsResponsePath,
     [string]$ExpectedTarget = '',
+    [string]$ExpectedHoldHeadersTarget = '',
+    [string]$ClientClosedPath = '',
     [string]$TargetMatchPath = '',
     [string]$ChallengeMatchPath = ''
 )
@@ -751,6 +753,8 @@ try {
                     $expectedRequestLine = 'GET ' + $ExpectedTarget + ' HTTP/1.1'
                     $requestLineMatches = [bool]($requestLine -ceq $expectedRequestLine)
                     $challengeMatches = [bool]($headerText -cmatch $expectedHeader)
+                    $holdHeadersRequestLine = 'GET ' + $ExpectedHoldHeadersTarget + ' HTTP/1.1'
+                    $holdHeaders = [bool]($ExpectedHoldHeadersTarget -and ($requestLine -ceq $holdHeadersRequestLine) -and $challengeMatches)
                     if ($TargetMatchPath) { [IO.File]::WriteAllText($TargetMatchPath,$requestLineMatches.ToString().ToLowerInvariant(),[Text.UTF8Encoding]::new($false)) }
                     if ($ChallengeMatchPath) { [IO.File]::WriteAllText($ChallengeMatchPath,$challengeMatches.ToString().ToLowerInvariant(),[Text.UTF8Encoding]::new($false)) }
                     if ($requestLineMatches -and $challengeMatches) { $body = 'core-probe:' + $Challenge } else { $body = 'core-invalid-request' }
@@ -761,13 +765,29 @@ try {
                     $httpCount++
                     [IO.File]::WriteAllText($HttpCountPath,[string]$httpCount,[Text.UTF8Encoding]::new($false))
                 }
-                $bodyBytes = [Text.Encoding]::UTF8.GetBytes($body)
-                $lineBreak = [string]([char]13) + [string]([char]10)
-                $responseText = 'HTTP/1.1 200 OK' + $lineBreak + 'Content-Type: text/plain' + $lineBreak + 'Content-Length: ' + [string]$bodyBytes.Length + $lineBreak + 'Connection: close' + $lineBreak + $lineBreak
-                $responseHeader = [Text.Encoding]::ASCII.GetBytes($responseText)
-                $stream.Write($responseHeader,0,$responseHeader.Length)
-                $stream.Write($bodyBytes,0,$bodyBytes.Length)
-                $stream.Flush()
+                if ($holdHeaders) {
+                    $stream.ReadTimeout = 45000
+                    $clientClosed = $false
+                    try {
+                        $clientClosed = ($stream.ReadByte() -lt 0)
+                    } catch [Net.Sockets.SocketException] {
+                        $clientClosed = $true
+                    } catch [IO.IOException] {
+                        $clientClosed = $true
+                    }
+                    if ($ClientClosedPath) {
+                        $closedObservation = [PSCustomObject]@{ closed = [bool]$clientClosed }
+                        [IO.File]::WriteAllText($ClientClosedPath,(ConvertTo-Json -InputObject $closedObservation -Compress),[Text.UTF8Encoding]::new($false))
+                    }
+                } else {
+                    $bodyBytes = [Text.Encoding]::UTF8.GetBytes($body)
+                    $lineBreak = [string]([char]13) + [string]([char]10)
+                    $responseText = 'HTTP/1.1 200 OK' + $lineBreak + 'Content-Type: text/plain' + $lineBreak + 'Content-Length: ' + [string]$bodyBytes.Length + $lineBreak + 'Connection: close' + $lineBreak + $lineBreak
+                    $responseHeader = [Text.Encoding]::ASCII.GetBytes($responseText)
+                    $stream.Write($responseHeader,0,$responseHeader.Length)
+                    $stream.Write($bodyBytes,0,$bodyBytes.Length)
+                    $stream.Flush()
+                }
             } finally {
                 $client.Dispose()
             }
@@ -816,6 +836,8 @@ param(
     [Parameter(Mandatory=$true)][string]$NoDnsResponsePath,
     [Parameter(Mandatory=$true)][string]$ChildPidPath,
     [Parameter(Mandatory=$true)][string]$ExpectedTarget,
+    [Parameter(Mandatory=$true)][string]$ExpectedHoldHeadersTarget,
+    [Parameter(Mandatory=$true)][string]$ClientClosedPath,
     [Parameter(Mandatory=$true)][string]$TargetMatchPath,
     [Parameter(Mandatory=$true)][string]$ChallengeMatchPath
 )
@@ -830,6 +852,7 @@ $parts = @(
     '-HttpCountPath',(Quote-Arg $HttpCountPath),'-DnsCountPath',(Quote-Arg $DnsCountPath),
     '-Challenge',(Quote-Arg $Challenge),'-NoDnsResponsePath',(Quote-Arg $NoDnsResponsePath),
     '-ExpectedTarget',(Quote-Arg $ExpectedTarget),
+    '-ExpectedHoldHeadersTarget',(Quote-Arg $ExpectedHoldHeadersTarget),'-ClientClosedPath',(Quote-Arg $ClientClosedPath),
     '-TargetMatchPath',(Quote-Arg $TargetMatchPath),'-ChallengeMatchPath',(Quote-Arg $ChallengeMatchPath)
 )
 $startInfo = New-Object System.Diagnostics.ProcessStartInfo
@@ -861,6 +884,8 @@ exit $child.ExitCode
     $corePidPath = Join-Path $runtimeProbeServerRoot 'core-pid.txt'
     $coreTargetMatchPath = Join-Path $runtimeProbeServerRoot 'core-target-match.txt'
     $coreChallengeMatchPath = Join-Path $runtimeProbeServerRoot 'core-challenge-match.txt'
+    $coreClientClosedPath = Join-Path $runtimeProbeServerRoot 'core-client-closed.json'
+    $holdHeadersTarget = ('http://probe.invalid:{0}/hold-headers' -f [int]$sentinelPorts.tcpPort)
     $runtimeProbeStopPaths = @($coreStopPath,$sentinelStopPath)
     foreach ($countPath in @($coreHttpCountPath,$coreDnsCountPath,$sentinelHttpCountPath,$sentinelDnsCountPath)) {
         [IO.File]::WriteAllText($countPath,'0',[Text.UTF8Encoding]::new($false))
@@ -880,6 +905,7 @@ exit $child.ExitCode
         '-DnsCountPath',$coreDnsCountPath,'-Challenge',$runtimeProbeChallenge,
         '-NoDnsResponsePath',$noDnsResponsePath,'-ChildPidPath',$corePidPath,
         '-ExpectedTarget',('http://probe.invalid:{0}/direct-sentinel' -f [int]$sentinelPorts.tcpPort),
+        '-ExpectedHoldHeadersTarget',$holdHeadersTarget,'-ClientClosedPath',$coreClientClosedPath,
         '-TargetMatchPath',$coreTargetMatchPath,'-ChallengeMatchPath',$coreChallengeMatchPath
     )
     $null = $runtimeProbeProcesses.Add($serviceProcess)
@@ -1130,23 +1156,39 @@ exit $child.ExitCode
     $deadlineFunctionAsts = @($deadlineProbeAst.FindAll({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-            [string]$node.Name -cin @('Stop-CvrRuntimeProbe','Get-CvrRuntimeProbeSha256','Read-CvrRuntimeProbeBody')
+            [string]$node.Name -cin @('Stop-CvrRuntimeProbe','Get-CvrRuntimeProbeSha256','Assert-CvrRuntimeProbeDeadline','Wait-CvrRuntimeProbeTask','Read-CvrRuntimeProbeBody','New-CvrRuntimeProbeHttpSuccess')
     }, $true))
     $deadlineFunctionTexts = @{}
     foreach ($deadlineFunctionAst in $deadlineFunctionAsts) {
         $deadlineFunctionTexts[[string]$deadlineFunctionAst.Name] = [string]$deadlineFunctionAst.Extent.Text
     }
     Assert-PreflightTest (
-        $deadlineFunctionTexts.Count -eq 3 -and
+        $deadlineFunctionTexts.Count -eq 6 -and
         $deadlineFunctionTexts.ContainsKey('Stop-CvrRuntimeProbe') -and
         $deadlineFunctionTexts.ContainsKey('Get-CvrRuntimeProbeSha256') -and
-        $deadlineFunctionTexts.ContainsKey('Read-CvrRuntimeProbeBody')
-    ) 'Staged runtime probe body reader or its canonical helpers were not found.'
+        $deadlineFunctionTexts.ContainsKey('Assert-CvrRuntimeProbeDeadline') -and
+        $deadlineFunctionTexts.ContainsKey('Wait-CvrRuntimeProbeTask') -and
+        $deadlineFunctionTexts.ContainsKey('Read-CvrRuntimeProbeBody') -and
+        $deadlineFunctionTexts.ContainsKey('New-CvrRuntimeProbeHttpSuccess')
+    ) 'Staged runtime probe deadline, body-reader, or success helpers were not found.'
+    $deadlineInvokeAsts = @($deadlineProbeAst.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+            [string]$node.Name -ceq 'Invoke-CvrRuntimeProbeHttp'
+    }, $true))
+    Assert-PreflightTest ($deadlineInvokeAsts.Count -eq 1) 'Staged full HTTP runtime probe function was not found.'
+    $deadlineInvokeText = [string]$deadlineInvokeAsts[0].Extent.Text
+    $listenerRecheckPosition = $deadlineInvokeText.LastIndexOf('Assert-CvrRuntimeProbeListener')
+    $successGuardPosition = $deadlineInvokeText.LastIndexOf('New-CvrRuntimeProbeHttpSuccess')
+    Assert-PreflightTest ($listenerRecheckPosition -ge 0 -and $successGuardPosition -gt $listenerRecheckPosition) 'HTTP success guard must run after the listener owner recheck.'
     $deadlineReaderBody = @'
 param($TestStream,[datetime]$TestDeadline,[Threading.CancellationTokenSource]$TestCancellation)
 __STOP_FUNCTION__
 __SHA_FUNCTION__
+__ASSERT_FUNCTION__
+__WAIT_FUNCTION__
 __BODY_FUNCTION__
+__SUCCESS_FUNCTION__
 $readerResult = $null
 $reason = 'none'
 try {
@@ -1169,8 +1211,52 @@ return [PSCustomObject]@{
 '@
     $deadlineReaderBody = $deadlineReaderBody.Replace('__STOP_FUNCTION__',$deadlineFunctionTexts['Stop-CvrRuntimeProbe'])
     $deadlineReaderBody = $deadlineReaderBody.Replace('__SHA_FUNCTION__',$deadlineFunctionTexts['Get-CvrRuntimeProbeSha256'])
+    $deadlineReaderBody = $deadlineReaderBody.Replace('__ASSERT_FUNCTION__',$deadlineFunctionTexts['Assert-CvrRuntimeProbeDeadline'])
+    $deadlineReaderBody = $deadlineReaderBody.Replace('__WAIT_FUNCTION__',$deadlineFunctionTexts['Wait-CvrRuntimeProbeTask'])
     $deadlineReaderBody = $deadlineReaderBody.Replace('__BODY_FUNCTION__',$deadlineFunctionTexts['Read-CvrRuntimeProbeBody'])
-    $deadlineReaderScript = [scriptblock]::Create($deadlineReaderBody)
+    $deadlineReaderBody = $deadlineReaderBody.Replace('__SUCCESS_FUNCTION__',$deadlineFunctionTexts['New-CvrRuntimeProbeHttpSuccess'])
+    $deadlineOperationBody = @'
+param([datetime]$TestDeadline)
+__STOP_FUNCTION__
+__ASSERT_FUNCTION__
+__WAIT_FUNCTION__
+__SUCCESS_FUNCTION__
+$completion = [Threading.Tasks.TaskCompletionSource[object]]::new()
+$completion.SetResult([object]::new())
+$taskCancellation = [Threading.CancellationTokenSource]::new()
+$taskReturned = $false
+$taskTimedOut = $false
+try {
+    $null = Wait-CvrRuntimeProbeTask -Task $completion.Task -Deadline $TestDeadline -Cancellation $taskCancellation
+    $taskReturned = $true
+} catch {
+    $taskTimedOut = ([string]$_.Exception.GetBaseException().Message -ceq 'CVR_RUNTIME_PROBE:http-timeout')
+}
+$taskCancellation.Dispose()
+$successCancellation = [Threading.CancellationTokenSource]::new()
+$successReturned = $false
+$successTimedOut = $false
+try {
+    $null = New-CvrRuntimeProbeHttpSuccess -Probe ([PSCustomObject]@{ protocol = 'http' }) -CoreProcessId 1 -BodySha256 ('0' * 64) -Deadline $TestDeadline -Cancellation $successCancellation
+    $successReturned = $true
+} catch {
+    $successTimedOut = ([string]$_.Exception.GetBaseException().Message -ceq 'CVR_RUNTIME_PROBE:http-timeout')
+}
+$successCancelled = [bool]$successCancellation.IsCancellationRequested
+$successCancellation.Dispose()
+return [PSCustomObject]@{
+    TaskTimedOut = $taskTimedOut
+    TaskReturned = $taskReturned
+    SuccessTimedOut = $successTimedOut
+    SuccessReturned = $successReturned
+    SuccessCancelled = $successCancelled
+}
+'@
+    $deadlineOperationBody = $deadlineOperationBody.Replace('__STOP_FUNCTION__',$deadlineFunctionTexts['Stop-CvrRuntimeProbe'])
+    $deadlineOperationBody = $deadlineOperationBody.Replace('__ASSERT_FUNCTION__',$deadlineFunctionTexts['Assert-CvrRuntimeProbeDeadline'])
+    $deadlineOperationBody = $deadlineOperationBody.Replace('__WAIT_FUNCTION__',$deadlineFunctionTexts['Wait-CvrRuntimeProbeTask'])
+    $deadlineOperationBody = $deadlineOperationBody.Replace('__SUCCESS_FUNCTION__',$deadlineFunctionTexts['New-CvrRuntimeProbeHttpSuccess'])
+    $deadlineOperationScript = [scriptblock]::Create($deadlineOperationBody)
     function Invoke-PreflightRuntimeBodyDeadlineCase([IO.Stream]$Stream,[DateTime]$Deadline) {
         $cancellation = [Threading.CancellationTokenSource]::new()
         try { return & $deadlineReaderScript $Stream $Deadline $cancellation }
@@ -1185,37 +1271,48 @@ using System.Threading;
 using System.Threading.Tasks;
 public sealed class CvrRuntimeProbeDeadlineTestStream : MemoryStream
 {
-    private readonly int _delayMilliseconds;
+    private readonly bool _returnDataOnCancellation;
+    private readonly byte _lateByte;
     public int ReadCount { get; private set; }
-    public CvrRuntimeProbeDeadlineTestStream(byte[] bytes, int delayMilliseconds) : base(bytes)
+    public CvrRuntimeProbeDeadlineTestStream(byte[] bytes, bool returnDataOnCancellation) : base(bytes)
     {
-        _delayMilliseconds = delayMilliseconds;
+        _returnDataOnCancellation = returnDataOnCancellation;
+        _lateByte = bytes.Length == 0 ? (byte)0 : bytes[0];
     }
     public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
     {
         ReadCount++;
-        if (ReadCount == 1) Thread.Sleep(_delayMilliseconds);
+        if (ReadCount == 1)
+        {
+            var completion = new TaskCompletionSource<int>();
+            cancellationToken.Register(() =>
+            {
+                if (_returnDataOnCancellation) buffer[offset] = _lateByte;
+                completion.TrySetResult(_returnDataOnCancellation ? 1 : 0);
+            });
+            return completion.Task;
+        }
         return base.ReadAsync(buffer, offset, count, cancellationToken);
     }
 }
 '@
     $null = Add-Type -TypeDefinition $deadlineStreamSource -ErrorAction Stop
 
-    $expiredStream = [CvrRuntimeProbeDeadlineTestStream]::new([byte[]]@(65,66,67),0)
+    $expiredStream = [CvrRuntimeProbeDeadlineTestStream]::new([byte[]]@(65,66,67),$false)
     $expiredDeadline = Invoke-PreflightRuntimeBodyDeadlineCase -Stream $expiredStream -Deadline ([DateTime]::UtcNow.AddMilliseconds(-1))
     $expiredNoDigest = -not [bool]$expiredDeadline.Completed
     $expiredNoRead = ([int]$expiredDeadline.ReadCount -eq 0 -and [long]$expiredDeadline.Position -eq 0)
     $expiredPassed = ([bool]$expiredDeadline.TimedOut -and [bool]$expiredDeadline.CancellationRequested -and $expiredNoDigest -and $expiredNoRead)
     Write-Output ('STCVRC_CASE issue=102 case=expired-before-read result={0} timedOut={1} cancelled={2} noDigest={3} noRead={4}' -f $(if($expiredPassed){'PASS'}else{'FAIL'}),$expiredDeadline.TimedOut,$expiredDeadline.CancellationRequested,$expiredNoDigest,$expiredNoRead)
 
-    $lateDataStream = [CvrRuntimeProbeDeadlineTestStream]::new([byte[]]@(65),1500)
+    $lateDataStream = [CvrRuntimeProbeDeadlineTestStream]::new([byte[]]@(65),$true)
     $lateDataDeadline = Invoke-PreflightRuntimeBodyDeadlineCase -Stream $lateDataStream -Deadline ([DateTime]::UtcNow.AddMilliseconds(1000))
     $lateDataNoDigest = -not [bool]$lateDataDeadline.Completed
     $lateDataSingleRead = ([int]$lateDataDeadline.ReadCount -eq 1)
     $lateDataPassed = ([bool]$lateDataDeadline.TimedOut -and [bool]$lateDataDeadline.CancellationRequested -and $lateDataNoDigest -and $lateDataSingleRead)
     Write-Output ('STCVRC_CASE issue=102 case=late-data result={0} timedOut={1} cancelled={2} noDigest={3} singleRead={4}' -f $(if($lateDataPassed){'PASS'}else{'FAIL'}),$lateDataDeadline.TimedOut,$lateDataDeadline.CancellationRequested,$lateDataNoDigest,$lateDataSingleRead)
 
-    $lateEofStream = [CvrRuntimeProbeDeadlineTestStream]::new([byte[]]@(),1500)
+    $lateEofStream = [CvrRuntimeProbeDeadlineTestStream]::new([byte[]]@(),$false)
     $lateEofDeadline = Invoke-PreflightRuntimeBodyDeadlineCase -Stream $lateEofStream -Deadline ([DateTime]::UtcNow.AddMilliseconds(1000))
     $lateEofNoDigest = -not [bool]$lateEofDeadline.Completed
     $lateEofSingleRead = ([int]$lateEofDeadline.ReadCount -eq 1)
@@ -1223,6 +1320,48 @@ public sealed class CvrRuntimeProbeDeadlineTestStream : MemoryStream
     Write-Output ('STCVRC_CASE issue=102 case=late-eof result={0} timedOut={1} cancelled={2} noDigest={3} singleRead={4}' -f $(if($lateEofPassed){'PASS'}else{'FAIL'}),$lateEofDeadline.TimedOut,$lateEofDeadline.CancellationRequested,$lateEofNoDigest,$lateEofSingleRead)
     if (-not ($expiredPassed -and $lateDataPassed -and $lateEofPassed)) {
         throw 'Runtime probe body reader accepted data or EOF outside its absolute deadline.'
+    }
+    $expiredSuccessDeadline = [DateTime]::UtcNow.AddMilliseconds(-1)
+    $operationDeadlineResult = & $deadlineOperationScript $expiredSuccessDeadline
+    $successGuardPassed = (
+        [bool]$operationDeadlineResult.TaskTimedOut -and -not [bool]$operationDeadlineResult.TaskReturned -and
+        [bool]$operationDeadlineResult.SuccessTimedOut -and -not [bool]$operationDeadlineResult.SuccessReturned -and
+        [bool]$operationDeadlineResult.SuccessCancelled -and $successGuardPosition -gt $listenerRecheckPosition
+    )
+    Write-Output ('STCVRC_CASE issue=102 case=full-operation-deadline result={0} taskTimedOut={1} taskReturned={2} finalTimedOut={3} finalReturned={4} cancelled={5} afterOwnerCheck={6}' -f $(if($successGuardPassed){'PASS'}else{'FAIL'}),$operationDeadlineResult.TaskTimedOut,$operationDeadlineResult.TaskReturned,$operationDeadlineResult.SuccessTimedOut,$operationDeadlineResult.SuccessReturned,$operationDeadlineResult.SuccessCancelled,($successGuardPosition -gt $listenerRecheckPosition))
+    if (-not $successGuardPassed) {
+        throw 'Runtime probe accepted completed work after the overall deadline.'
+    }
+
+    $fullHttpDeadlineRequest = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $probeRequest -Depth 10 -Compress) -ErrorAction Stop
+    $fullHttpDeadlineRequest.probes[1].url = $holdHeadersTarget
+    $fullHttpTimeoutUnchanged = ([int]$fullHttpDeadlineRequest.probes[1].timeoutMs -eq [int]$probeRequest.probes[1].timeoutMs)
+    $fullHttpDeadlineCountsBefore = Get-PreflightRuntimeProbeCounterSnapshot
+    $fullHttpDeadline = Invoke-PreflightRuntimeProbeCase -Name 'full-http-deadline' -Request $fullHttpDeadlineRequest
+    $clientClosedObservation = Wait-PreflightRuntimeProbeJson -Path $coreClientClosedPath -Primary $coreProcess -TimeoutSeconds 10
+    $fullHttpDeadlineCountsAfter = Get-PreflightRuntimeProbeCounterSnapshot
+    $fullHttpDeadlinePhase = Get-PreflightRuntimeProbeHttpPhase -StandardError ([string]$fullHttpDeadline.StdErr)
+    $fullHttpNoDigest = (
+        -not $fullHttpDeadline.Document.PSObject.Properties['probes'] -and
+        -not $fullHttpDeadline.Document.PSObject.Properties['responseSha256']
+    )
+    $fullHttpDeadlinePassed = (
+        $fullHttpDeadline.ExitCode -eq 1 -and
+        [string]$fullHttpDeadline.Document.status -ceq 'FAIL' -and
+        [string]$fullHttpDeadline.Document.reason -ceq 'http-timeout' -and
+        [bool]$fullHttpDeadline.Document.timedOut -and
+        $fullHttpDeadlinePhase -ceq 'send-wait' -and
+        [bool]$clientClosedObservation.closed -and
+        $fullHttpTimeoutUnchanged -and
+        $fullHttpNoDigest -and
+        (Get-PreflightRuntimeProbeCounterDelta $fullHttpDeadlineCountsBefore $fullHttpDeadlineCountsAfter 'coreDns') -eq 1 -and
+        (Get-PreflightRuntimeProbeCounterDelta $fullHttpDeadlineCountsBefore $fullHttpDeadlineCountsAfter 'sentinelDns') -eq 0 -and
+        (Get-PreflightRuntimeProbeCounterDelta $fullHttpDeadlineCountsBefore $fullHttpDeadlineCountsAfter 'coreHttp') -eq 1 -and
+        (Get-PreflightRuntimeProbeCounterDelta $fullHttpDeadlineCountsBefore $fullHttpDeadlineCountsAfter 'sentinelHttp') -eq 0
+    )
+    Write-Output ('STCVRC_CASE issue=102 case=full-http-deadline result={0} timedOut={1} phase={2} clientClosed={3} timeoutUnchanged={4} noDigest={5} coreDns={6} coreHttp={7} sentinelDns={8} sentinelHttp={9}' -f $(if($fullHttpDeadlinePassed){'PASS'}else{'FAIL'}),$fullHttpDeadline.Document.timedOut,$fullHttpDeadlinePhase,$clientClosedObservation.closed,$fullHttpTimeoutUnchanged,$fullHttpNoDigest,(Get-PreflightRuntimeProbeCounterDelta $fullHttpDeadlineCountsBefore $fullHttpDeadlineCountsAfter 'coreDns'),(Get-PreflightRuntimeProbeCounterDelta $fullHttpDeadlineCountsBefore $fullHttpDeadlineCountsAfter 'coreHttp'),(Get-PreflightRuntimeProbeCounterDelta $fullHttpDeadlineCountsBefore $fullHttpDeadlineCountsAfter 'sentinelDns'),(Get-PreflightRuntimeProbeCounterDelta $fullHttpDeadlineCountsBefore $fullHttpDeadlineCountsAfter 'sentinelHttp'))
+    if (-not $fullHttpDeadlinePassed) {
+        throw 'Runtime probe exceeded its whole-operation HTTP deadline or did not cancel the owned proxy request.'
     }
     Stop-PreflightRuntimeProbeProcesses -Processes $runtimeProbeProcesses -StopPaths $runtimeProbeStopPaths
     $runtimeProbeStopPaths = @()
