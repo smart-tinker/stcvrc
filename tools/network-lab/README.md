@@ -47,9 +47,10 @@ The Windows idle Preflight capture and plan writers require the caller's exact s
 
 Use the operator and helper files from the exact verified release stage. The external
 `source-manifest.json` SHA-256 comes from the verified package record; keep it
-outside the stage and pass it separately. The stage manifest must list the
-operator and its five required helper files. Keep the stage root and its
-`local` directory protected with the ACL enforced by the helpers.
+outside the stage and pass it separately. The stage manifest must contain every tool path in SOURCE_FILES from the exact
+stage packager at the verified source commit, including windows_native_waits.ps1
+and windows_idle_runtime_probes.ps1, plus the pinned payload records. Keep the
+`local` directory protected with the ACL enforced by the helpers. Requests are data-only; the stage does not package caller-supplied callback code, and native Apply/recovery callback integration remains pending #135.
 
 Prepare `local\capture-seed.json` under the protected stage-local directory.
 It contains the existing Capture inputs (`Capture`, `ExpectedTargetIdentity`,

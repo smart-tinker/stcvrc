@@ -821,6 +821,38 @@ class CIContractTests(unittest.TestCase):
         self.assertIn("source-manifest.json", assembly)
         self.assertIn("max_bytes=268435456", assembly)
         self.assertIn("All eight assets matched exact byte readback.", assembly)
+        self.assertIn("github.event_name == 'workflow_dispatch'", assembly)
+        self.assertIn("github.ref == 'refs/heads/main'", assembly)
+        source_list = packager.split("SOURCE_FILES = (", 1)[1].split(")", 1)[0]
+        self.assertEqual(source_list.count('"tools/network-lab/'), 15)
+        self.assertIn("windows_native_waits.ps1", source_list)
+        self.assertIn("windows_idle_runtime_probes.ps1", source_list)
+        self.assertNotIn("idle-target-candidate-traffic.md", packager)
+        for module, version in {
+            "github.com/gobwas/ws": "v1.5.0",
+            "github.com/insomniacslk/dhcp": "v0.0.0-20260719225207-c76316d4aa82",
+            "golang.org/x/crypto": "v0.60.0",
+            "golang.org/x/net": "v0.64.0",
+            "golang.org/x/sync": "v0.25.0",
+            "golang.org/x/sys": "v0.50.0",
+            "golang.org/x/term": "v0.48.0",
+            "golang.org/x/text": "v0.44.0",
+            "golang.org/x/tools": "v0.52.0",
+            "golang.org/x/mod": "v0.42.0",
+            "golang.org/x/telemetry": "v0.0.0-20261009151841-97e8ea77aa2a",
+        }.items():
+            self.assertIn(f'"{module}": "{version}"', packager)
+        self.assertGreaterEqual(workflow.count("'windows_idle_runtime_probes.ps1'"), 2)
+        windows_job = workflow.split("\n  cvr-windows-payload:\n", 1)[1].split("\n  assemble-draft-rc:\n", 1)[0]
+        self.assertLess(windows_job.index("Verify and extract pinned CVR installers"), windows_job.index("Package protected stage for native idle transaction"))
+        self.assertLess(windows_job.index("Package protected stage for native idle transaction"), windows_job.index("Install, native acceptance, then recover to 2.5.8"))
+        self.assertIn("steps.stage.outcome == 'success'", windows_job)
+        self.assertIn("CVR_258_SERVICE_INSTALL_HELPER_PATH=", windows_job)
+        self.assertIn("CVR_2510_SERVICE_INSTALL_HELPER_PATH=", windows_job)
+        self.assertIn("--recovery-ipc-archive", assembly)
+        self.assertIn("--update-ipc-archive", assembly)
+        self.assertIn("ZIP_STORED", assembly)
+        self.assertIn("1980, 1, 1, 0, 0, 0", assembly)
 
 
 if __name__ == "__main__":
