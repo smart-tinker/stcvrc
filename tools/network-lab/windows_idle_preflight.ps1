@@ -80,7 +80,9 @@ function Invoke-CvrIdlePreflightWorker {
             $plan.coreShouldBeRunning -isnot [bool] -or $plan.coreShouldBeRunning) {
             throw 'plan binding'
         }
-        if ($plan.expectedPins -isnot [PSCustomObject] -or @($plan.expectedPins.PSObject.Properties).Count -ne 9 -or
+        if (-not $plan.PSObject.Properties['installDirectory'] -or
+            $plan.installDirectory -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$plan.installDirectory) -or
+            $plan.expectedPins -isnot [PSCustomObject] -or @($plan.expectedPins.PSObject.Properties).Count -ne 9 -or
             $plan.pinnedFiles -isnot [PSCustomObject] -or @($plan.pinnedFiles.PSObject.Properties).Count -ne 9 -or
             $plan.idleObservation -isnot [PSCustomObject] -or
             $plan.corePair -isnot [PSCustomObject] -or
@@ -100,6 +102,9 @@ function Invoke-CvrIdlePreflightWorker {
         if ((Get-CvrPreflightSha256 -Bytes $receiptBytes) -ine [string]$plan.captureReceiptSha256) { throw 'receipt pin' }
         $receipt = ConvertFrom-Json -InputObject ([Text.UTF8Encoding]::new($false, $true).GetString($receiptBytes)) -ErrorAction Stop
         if ($receipt -isnot [PSCustomObject] -or
+            -not $receipt.PSObject.Properties['installDirectory'] -or
+            $receipt.installDirectory -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$receipt.installDirectory) -or
+            [string]$receipt.installDirectory -cne [string]$plan.installDirectory -or
             [string]$receipt.targetIdentity -cne [string]$plan.targetIdentity -or
             [string]$receipt.capturedAtUtc -cne [string]$plan.capturedAtUtc -or
             $receipt.coreShouldBeRunning -isnot [bool] -or $receipt.coreShouldBeRunning -cne $plan.coreShouldBeRunning -or
@@ -124,6 +129,7 @@ function Invoke-CvrIdlePreflightWorker {
         }
         $capture = [PSCustomObject]@{
             targetIdentity = [string]$plan.targetIdentity
+            installDirectory = [string]$plan.installDirectory
             capturedAtUtc = [DateTime]::Parse([string]$plan.capturedAtUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
             coreShouldBeRunning = [bool]$plan.coreShouldBeRunning
             idleObservation = $observation

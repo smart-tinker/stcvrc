@@ -253,7 +253,9 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         self.assertIn("Invoke-CvrStateTransaction", helper)
         self.assertIn("Assert-CvrInstallerChangedLegacyPreimage", helper)
         self.assertIn("Restore-CvrLegacyState", helper)
-        self.assertIn("if ((Get-Acl -LiteralPath $entry.path).Sddl -cne $entry.sddl)", helper)
+        self.assertIn("$acl.SetSecurityDescriptorSddlForm([string]$entry.sddl)", helper)
+        self.assertIn("if ((Get-Acl -LiteralPath $path -ErrorAction Stop).Sddl -cne [string]$entry.sddl)", helper)
+        self.assertIn("Set-Acl -LiteralPath $path -AclObject $acl -ErrorAction Stop", helper)
         self.assertIn("Get-CvrCorePairPreimage", source)
         self.assertIn("Restore-CvrCorePairPreimage", source)
         self.assertIn("Set-CvrSyntheticSplitCorePreimage", source)
@@ -867,9 +869,9 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
             with self.subTest(assertion=assertion):
                 self.assertIn(assertion, source[verify_callback:invoke])
 
-        action = adapter.index("& $ActionScript")
-        restore = adapter.index("& $RestoreScript")
-        verify = adapter.index("& $VerifyScript")
+        action = adapter.index("Invoke-CvrIdleCallback -Callback $ActionScript")
+        restore = adapter.index("Invoke-CvrIdleCallback -Callback $RestoreScript")
+        verify = adapter.index("Invoke-CvrIdleCallback -Callback $VerifyScript")
         self.assertLess(action, restore)
         self.assertLess(restore, verify)
         self.assertIn("$intent.Value -isnot [bool] -or $intent.Value", adapter)
