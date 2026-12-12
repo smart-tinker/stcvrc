@@ -716,7 +716,10 @@ function Stop-CvrRunnerRuntime {
         $stopType = $stopError.GetType().Name
         if ($stopType -notmatch '^[A-Za-z][A-Za-z0-9_.]{0,63}$') { $stopType = 'OtherException' }
         Write-Host ("CVR runner stop diagnostic stage={0} type={1} hresult=0x{2}" -f $stopStage, $stopType, ([int]$stopError.HResult).ToString('X8')) -ForegroundColor Red
-        throw
+        if ($stopError.GetType().FullName -ceq 'Stcvrc.CvrNativeProcessException' -and -not [bool]$stopError.TreeStopped) {
+            throw $stopError
+        }
+        throw (New-CvrNativeProcessException -Role 'sc-stop' -Reason 'runner-stop-unconfirmed' -TreeStopped $false -TimedOut $false)
     }
 }
 
