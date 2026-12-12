@@ -2428,9 +2428,6 @@ exit ([int]$operatorExitCode)
         $(if ($coreHelperCallError) { $coreHelperCallError.GetType().Name } else { '<none>' })
     )
 
-    Remove-CvrSyntheticLegacyPreimage -Fixture $legacyFixture
-    $legacyFixture = $null
-    $script:legacyStateFixture = $null
     Assert-PreflightTest ($installerRestorePass -and $coreHelperPass) 'Typed recovery installer or legacy core-helper stop refusal was lost or allowed dependent restore work.'
 
     # Issue 123: exercise staged installer and overlay wrappers with typed body and cleanup failures.
@@ -2639,11 +2636,110 @@ exit ([int]$operatorExitCode)
     $issue123OverlayGuiTypedState.InstallDirectory = [IO.Path]::GetFullPath($programFilesDirectory)
     $issue123OverlayGuiTypedState.ExpectedBodyException = New-CvrNativeProcessException -Role 'installer-2.5.10' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false
     $issue123OverlayGuiTypedState.CleanupFailures['installer-2.5.10'] = [IO.IOException]::new('synthetic overlay installer cleanup failure')
-    $issue123OverlayGuiTypedState.CleanupFailures['overlay-gui-2.5.10'] = New-CvrNativeProcessException -Role 'overlay-gui-2.5.10' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false
-    $issue123InstallerPass = Invoke-Issue123StagedCase -State $issue123InstallerState -StageRoot $networkLabStageRoot -SnapshotPaths $issue123Targets -ExpectedStartRoles 'installer-2.5.8' -ExpectedCloseRoles 'installer-2.5.8' -ExpectedSnapshotCalls 0
-    $issue123OverlayInstallerTypedPass = Invoke-Issue123StagedCase -State $issue123OverlayInstallerTypedState -StageRoot $networkLabStageRoot -SnapshotPaths $issue123Targets -ExpectedStartRoles 'overlay-gui-2.5.10,installer-2.5.10' -ExpectedCloseRoles 'installer-2.5.10,overlay-gui-2.5.10' -ExpectedSnapshotCalls 1
-    $issue123OverlayGuiTypedPass = Invoke-Issue123StagedCase -State $issue123OverlayGuiTypedState -StageRoot $networkLabStageRoot -SnapshotPaths $issue123Targets -ExpectedStartRoles 'overlay-gui-2.5.10,installer-2.5.10' -ExpectedCloseRoles 'installer-2.5.10,overlay-gui-2.5.10' -ExpectedSnapshotCalls 1
-    Assert-PreflightTest ($issue123InstallerPass -and $issue123OverlayInstallerTypedPass -and $issue123OverlayGuiTypedPass) 'Staged installer or overlay did not retain its first typed unconfirmed-stop failure while attempting every owned cleanup before restore or verify.'
+    $issue123OverlayGuiTypedState.CleanupFailures['overlay-gui-2.5.10'] = New-CvrNativeProcessException -Role 'gui-2.5.10' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false
+    $issue123StagedPass = ($issue123InstallerPass -and $issue123OverlayInstallerTypedPass -and $issue123OverlayGuiTypedPass)
+    # Issue 124: execute the production recovery catch bodies with typed and ordinary failures.
+    $recoveryOperatorPath124 = Join-Path $PSScriptRoot 'windows_idle_preflight_target_operator.ps1'
+    $recoveryOperatorTokens124 = $null
+    $recoveryOperatorParseErrors124 = $null
+    $recoveryOperatorAst124 = [System.Management.Automation.Language.Parser]::ParseFile($recoveryOperatorPath124,[ref]$recoveryOperatorTokens124,[ref]$recoveryOperatorParseErrors124)
+    if ($recoveryOperatorParseErrors124.Count -ne 0) { throw 'Recovery operator source did not parse for the typed catch fixture.' }
+    $recoveryAcceptanceAst124 = $recoveryOperatorAst124.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -ceq 'Invoke-CvrIdlePreflightTargetAcceptance'
+    },$true)
+    if (-not $recoveryAcceptanceAst124) { throw 'Packaged recovery acceptance function was not found.' }
+    $coreRestoreTries124 = @(
+        $recoveryAcceptanceAst124.FindAll({
+            param($node)
+            $node -is [System.Management.Automation.Language.TryStatementAst] -and
+            $node.Body.Extent.Text.Contains('Restore-CvrCorePairPreimage')
+        },$true) | Sort-Object { $_.Extent.StartOffset }
+    )
+    $serviceRestoreTries124 = @(
+        $recoveryAcceptanceAst124.FindAll({
+            param($node)
+            $node -is [System.Management.Automation.Language.TryStatementAst] -and
+            $node.Body.Extent.Text.Contains("Install-CvrIdleService -Version '2.5.8'")
+        },$true)
+    )
+    Assert-PreflightTest (
+        $coreRestoreTries124.Count -eq 2 -and
+        $coreRestoreTries124[0].CatchClauses.Count -eq 1 -and
+        $coreRestoreTries124[1].CatchClauses.Count -eq 1 -and
+        $serviceRestoreTries124.Count -eq 1 -and
+        $serviceRestoreTries124[0].CatchClauses.Count -eq 1
+    ) 'Expected each packaged core-preimage and recovery-service catch to be available for the behavior fixture.'
+    $recoveryCatchProbeModule = New-Module -Name 'CvrIssue124RecoveryCatchProbe' -ArgumentList @($PSScriptRoot,$recoveryOperatorPath124) -ScriptBlock {
+        param([string]$TestSourceRoot,[string]$OperatorPath)
+        . (Join-Path $TestSourceRoot 'windows_native_waits.ps1')
+        . $OperatorPath
+        $script:issue124RecoveryProbe = $null
+        function InvokeCvrIssue124RecoveryCatchProbe {
+            param([string]$CatchBody,[object]$ExpectedException)
+            $restoreErrors = [Collections.Generic.List[string]]::new()
+            $script:issue124RecoveryProbe = [PSCustomObject]@{
+                ExpectedException = $ExpectedException
+                ObservedException = $null
+                NextOperationCalls = 0
+            }
+            $probeSource = 'try { throw $script:issue124RecoveryProbe.ExpectedException } catch ' + $CatchBody +
+                [Environment]::NewLine + '$script:issue124RecoveryProbe.NextOperationCalls++'
+            $probeScript = [System.Management.Automation.ScriptBlock]::Create($probeSource)
+            try { & $probeScript } catch {
+                $script:issue124RecoveryProbe.ObservedException = $_.Exception.GetBaseException()
+            }
+            return [PSCustomObject]@{
+                ObservedException = $script:issue124RecoveryProbe.ObservedException
+                NextOperationCalls = [int]$script:issue124RecoveryProbe.NextOperationCalls
+                RestoreErrorCount = [int]$restoreErrors.Count
+            }
+        }
+        Export-ModuleMember -Function InvokeCvrIssue124RecoveryCatchProbe
+    }
+    try {
+        $recoveryCatchProbeApi = Import-Module -ModuleInfo $recoveryCatchProbeModule -AsCustomObject -Force -ErrorAction Stop
+        $expectedRecoveryStop124 = New-CvrNativeProcessException -Role 'helper-2.5.8' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false
+        $recoveryCatchBodies124 = @(
+            $coreRestoreTries124[0].CatchClauses[0].Body.Extent.Text
+            $coreRestoreTries124[1].CatchClauses[0].Body.Extent.Text
+            $serviceRestoreTries124[0].CatchClauses[0].Body.Extent.Text
+        )
+        $recoveryCatchNames124 = @('restore-preimage-core-pair','restore-final-core-pair','restore-idle-service')
+        $recoveryCatchPass124 = $true
+        for ($catchIndex124 = 0; $catchIndex124 -lt $recoveryCatchBodies124.Count; $catchIndex124++) {
+            $catchResult124 = $recoveryCatchProbeApi.InvokeCvrIssue124RecoveryCatchProbe($recoveryCatchBodies124[$catchIndex124],$expectedRecoveryStop124)
+            $sameTypedStop124 = (
+                $catchResult124.ObservedException -is [Stcvrc.CvrNativeProcessException] -and
+                [object]::ReferenceEquals($catchResult124.ObservedException,$expectedRecoveryStop124)
+            )
+            $catchPass124 = $sameTypedStop124 -and $catchResult124.NextOperationCalls -eq 0
+            $recoveryCatchPass124 = $recoveryCatchPass124 -and $catchPass124
+            Write-Host ('STCVRC_CASE issue=124 case={0} result={1} sameTypedException={2} nextOperations={3} restoreErrors={4}' -f
+                $recoveryCatchNames124[$catchIndex124],$(if($catchPass124){'PASS'}else{'RED'}),$sameTypedStop124,$catchResult124.NextOperationCalls,$catchResult124.RestoreErrorCount)
+        }
+        $ordinaryRecoveryProbe124 = $catchResult124 = $recoveryCatchProbeApi.InvokeCvrIssue124RecoveryCatchProbe(
+            $recoveryCatchBodies124[0],
+            [IO.IOException]::new('synthetic ordinary recovery failure')
+        )
+        $ordinaryRecoveryPass124 = (
+            $null -eq $ordinaryRecoveryProbe124.ObservedException -and
+            $ordinaryRecoveryProbe124.NextOperationCalls -eq 1 -and
+            $ordinaryRecoveryProbe124.RestoreErrorCount -eq 1
+        )
+        Write-Host ('STCVRC_CASE issue=124 case=ordinary-recovery-catch result={0} nextOperations={1} restoreErrors={2}' -f
+            $(if($ordinaryRecoveryPass124){'PASS'}else{'RED'}),$ordinaryRecoveryProbe124.NextOperationCalls,$ordinaryRecoveryProbe124.RestoreErrorCount)
+    } finally {
+        Remove-Module -Name 'CvrIssue124RecoveryCatchProbe' -Force -ErrorAction SilentlyContinue
+    }
+    $issue124RecoveryCatchPass = $recoveryCatchPass124 -and $ordinaryRecoveryPass124
+    Assert-PreflightTest ($issue123StagedPass -and $issue124RecoveryCatchPass) 'Staged cleanup or packaged recovery catches lost the first typed unconfirmed-stop failure or continued into a dependent operation.'
+    Remove-CvrSyntheticLegacyPreimage -Fixture $legacyFixture
+    $legacyFixture = $null
+    $script:legacyStateFixture = $null
+
+
     Remove-Item -LiteralPath $overlayGuiPath123 -Force -ErrorAction Stop
 
     # Issue 124: exercise the staged transaction helpers with a typed, unconfirmed stop.
