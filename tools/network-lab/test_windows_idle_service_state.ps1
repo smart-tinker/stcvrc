@@ -1,0 +1,164 @@
+$ErrorActionPreference = 'Stop'
+
+$installerPath = Join-Path $PSScriptRoot 'windows_install_update.ps1'
+if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
+    throw 'Synthetic idle-service test cannot locate the installer source.'
+}
+$tokens = $null
+$parseErrors = $null
+$installerAst = [System.Management.Automation.Language.Parser]::ParseFile($installerPath, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors.Count -gt 0) {
+    throw 'Synthetic idle-service test cannot parse the installer source.'
+}
+$installFunctions = @($installerAst.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -ceq 'Install-CvrIdleService'
+}, $true))
+if ($installFunctions.Count -ne 1) {
+    throw 'Synthetic idle-service test cannot find the production install function.'
+}
+. ([ScriptBlock]::Create($installFunctions[0].Extent.Text))
+
+$script:fixtureSddl = 'D:P(A;;FA;;;SY)(A;;FA;;;BA)'
+$script:helperCalls = 0
+$script:serviceReads = 0
+$script:serviceData = $null
+$script:fakeHelper = [PSCustomObject]@{ path='synthetic-helper.exe'; sha256=('a' * 64) }
+
+function Get-CvrServiceInstallHelper {
+    param([string]$Version)
+    return $script:fakeHelper
+}
+function Invoke-CvrPinnedNativeHelper {
+    [CmdletBinding()]
+    param(
+        [string]$Version,
+        [string]$FilePath,
+        [string]$ExpectedSha256,
+        [string[]]$ArgumentList,
+        [int]$OperationTimeoutMilliseconds,
+        [int]$CleanupTimeoutMilliseconds
+    )
+    $script:helperCalls++
+}
+function Get-Service {
+    [CmdletBinding()]
+    param([string]$Name)
+    if ($Name -cne 'clash_verge_service') { throw 'Synthetic test received an unexpected service query.' }
+    $script:serviceReads++
+    if ($script:serviceReads -eq 1) { return $null }
+    return [PSCustomObject]@{ Status=[System.ServiceProcess.ServiceControllerStatus]::Running }
+}
+function Get-Acl {
+    [CmdletBinding()]
+    param([string]$LiteralPath)
+    return [PSCustomObject]@{ Sddl=$script:fixtureSddl }
+}
+function Set-Acl {
+    [CmdletBinding()]
+    param([string]$LiteralPath,[object]$AclObject)
+    throw 'Synthetic idle-service test must not change ACLs.'
+}
+function Get-CvrIdleBaselineObservation {
+    param(
+        [string]$Version,
+        [string]$InstallDirectory,
+        [object]$CoreShouldBeRunning,
+        [string]$ExpectedProgramFilesCoreSha256,
+        [string]$ExpectedServiceCoreSha256
+    )
+    return @{ CoreShouldBeRunning=$CoreShouldBeRunning }
+}
+
+$fixtureRoot = Join-Path ([IO.Path]::GetTempPath()) ('cvr-idle-service-state-' + [Guid]::NewGuid().ToString('N'))
+$script:serviceData = Join-Path $fixtureRoot 'service-state'
+$installDirectory = Join-Path $fixtureRoot 'install'
+$programFilesCore = Join-Path $fixtureRoot 'program-files-core.exe'
+$serviceBackup = Join-Path $fixtureRoot 'verge-mihomo.exe'
+$serviceCoreDirectory = Join-Path $script:serviceData 'cores'
+$serviceCore = Join-Path $serviceCoreDirectory 'verge-mihomo.exe'
+$syntheticBytes = [Text.Encoding]::UTF8.GetBytes('synthetic-core-preimage')
+$unusedSddl = $script:fixtureSddl
+
+try {
+    $null = New-Item -ItemType Directory -Path $fixtureRoot
+    $null = New-Item -ItemType Directory -Path $script:serviceData
+    $null = New-Item -ItemType Directory -Path $installDirectory
+    $null = New-Item -ItemType Directory -Path $serviceCoreDirectory
+    [IO.File]::WriteAllBytes($programFilesCore, $syntheticBytes)
+    [IO.File]::WriteAllBytes($serviceBackup, $syntheticBytes)
+    [IO.File]::WriteAllBytes($serviceCore, $syntheticBytes)
+
+    $coreSha = (Get-FileHash -LiteralPath $serviceBackup -Algorithm SHA256).Hash.ToLowerInvariant()
+    $programFilesEntry = [PSCustomObject]@{
+        path=$programFilesCore
+        sha256=$coreSha
+        sddl=$unusedSddl
+        acl=[PSCustomObject]@{}
+    }
+    $coreEntry = [PSCustomObject]@{
+        backup=$serviceBackup
+        sha256=$coreSha
+        sddl=$unusedSddl
+        acl=[PSCustomObject]@{}
+    }
+
+    $script:helperCalls = 0
+    $script:serviceReads = 0
+    $failure = $null
+    try {
+        $null = Install-CvrIdleService -Version '2.5.8' -InstallDirectory $installDirectory -ProgramFilesEntry $programFilesEntry -CoreEntry $coreEntry -CoreShouldBeRunning $false
+    } catch {
+        $failure = $_.Exception.Message
+    }
+    if ($failure -or $script:helperCalls -ne 1) {
+        throw 'No-owner synthetic baseline did not traverse the isolated production helper call exactly once.'
+    }
+
+    $sid = 'S-1-5-21-1357913579-2468024680-1122334455-1001'
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $ownerKey = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($sid)))).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+    $ownerDirectory = Join-Path (Join-Path $script:serviceData 'users') $ownerKey
+    $null = New-Item -ItemType Directory -Path $ownerDirectory -Force
+    $activeOwner = [ordered]@{
+        owner_key=$ownerKey
+        identity=[ordered]@{ Windows=[ordered]@{ sid=$sid } }
+        app_data_root='synthetic-appdata'
+        generation=[long]1
+        session_token_hash=''
+    }
+    $desiredState = [ordered]@{
+        core_should_be_running=$true
+        last_clash_config=$null
+        last_writer_config=$null
+        generation=[long]1
+        updated_at=[long]1
+    }
+    [IO.File]::WriteAllText((Join-Path $script:serviceData 'active-owner.json'),(ConvertTo-Json -InputObject $activeOwner -Depth 8 -Compress),[Text.Encoding]::UTF8)
+    [IO.File]::WriteAllText((Join-Path $ownerDirectory 'desired-state.json'),(ConvertTo-Json -InputObject $desiredState -Depth 8 -Compress),[Text.Encoding]::UTF8)
+
+    $script:helperCalls = 0
+    $script:serviceReads = 0
+    $failure = $null
+    try {
+        $null = Install-CvrIdleService -Version '2.5.8' -InstallDirectory $installDirectory -ProgramFilesEntry $programFilesEntry -CoreEntry $coreEntry -CoreShouldBeRunning $false
+    } catch {
+        $failure = $_.Exception.Message
+    }
+    if ($failure) {
+        throw 'Positive saved-intent fixture failed before reaching the helper boundary.'
+    }
+    if ($script:helperCalls -ne 1) {
+        throw 'Synthetic positive saved intent did not traverse the isolated production helper call exactly once.'
+    }
+    throw 'Expected behavioral RED: positive saved intent reached the pinned helper call.'
+} finally {
+    if (Test-Path -LiteralPath $fixtureRoot) {
+        Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction Stop
+    }
+}
