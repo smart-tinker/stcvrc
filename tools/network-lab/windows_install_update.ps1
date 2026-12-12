@@ -70,6 +70,10 @@ if (-not (Test-Path -LiteralPath $idleBaselineGuardScript -PathType Leaf)) { thr
 $idleTransactionScript = Join-Path $PSScriptRoot 'windows_idle_transaction.ps1'
 if (-not (Test-Path -LiteralPath $idleTransactionScript -PathType Leaf)) { throw 'The shared idle transaction helper is missing.' }
 . $idleTransactionScript
+$idleServiceStateScript = Join-Path $PSScriptRoot 'windows_idle_service_state.ps1'
+if (-not (Test-Path -LiteralPath $idleServiceStateScript -PathType Leaf)) { throw 'The shared idle-service state helper is missing.' }
+. $idleServiceStateScript
+if (-not (Get-Command -Name Assert-CvrIdleServiceDesiredState -CommandType Function -ErrorAction SilentlyContinue)) { throw 'The idle-service state guard function is unavailable in installer scope.' }
 if (-not (Get-Command -Name Assert-CvrIdleBaseline -CommandType Function -ErrorAction SilentlyContinue)) { throw 'The idle-baseline guard function is unavailable in installer scope.' }
 $profileDirectory = Join-Path $env:APPDATA 'io.github.clash-verge-rev.clash-verge-rev\profiles'
 if (Test-Path -LiteralPath (Split-Path -Parent $profileDirectory)) { throw 'Refusing preexisting CVR app data.' }
@@ -665,7 +669,10 @@ function Install-CvrIdleService {
         throw 'Refusing to replace a preexisting CVR service during idle capture.'
     }
     $helper = Get-CvrServiceInstallHelper -Version $Version
-    $null = Invoke-CvrPinnedNativeHelper -Version $Version -FilePath $helper.path -ExpectedSha256 $helper.sha256 -ArgumentList @('--install-service','--install-core',[string]$CoreEntry.backup,'--sha256',[string]$CoreEntry.sha256) -OperationTimeoutMilliseconds 60000 -CleanupTimeoutMilliseconds 10000
+    $expectedOwnerSid = [string]$identity.User.Value
+    $null = Invoke-CvrIdleServiceActionWithStateGuard -ServiceDataRoot $serviceData -ExpectedOwnerSid $expectedOwnerSid -Action {
+        $null = Invoke-CvrPinnedNativeHelper -Version $Version -FilePath $helper.path -ExpectedSha256 $helper.sha256 -ArgumentList @('--install-service','--install-core',[string]$CoreEntry.backup,'--sha256',[string]$CoreEntry.sha256) -OperationTimeoutMilliseconds 60000 -CleanupTimeoutMilliseconds 10000
+    }
 
     $serviceCore = Join-Path $serviceData 'cores\verge-mihomo.exe'
     if (-not (Test-Path -LiteralPath $serviceCore -PathType Leaf) -or
