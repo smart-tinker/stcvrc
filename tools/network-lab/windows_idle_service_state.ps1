@@ -62,6 +62,20 @@ function Assert-CvrIdleServiceDesiredState {
             [string]::IsNullOrWhiteSpace([string]$sidProperty.Value)) {
             throw 'Idle service active owner is invalid.'
         }
+        $generationProperty = $owner.PSObject.Properties['generation']
+        if ($null -ne $generationProperty) {
+            $generation = $generationProperty.Value
+            if (($generation -isnot [int]) -and ($generation -isnot [long]) -and ($generation -isnot [uint64])) {
+                throw 'Idle service active owner is invalid.'
+            }
+            if (($generation -isnot [uint64]) -and [long]$generation -lt 0) {
+                throw 'Idle service active owner is invalid.'
+            }
+        }
+        $sessionTokenHashProperty = $owner.PSObject.Properties['session_token_hash']
+        if ($null -ne $sessionTokenHashProperty -and $sessionTokenHashProperty.Value -isnot [string]) {
+            throw 'Idle service active owner is invalid.'
+        }
         if ([string]$keyProperty.Value -cne $expectedOwnerKey -or [string]$sidProperty.Value -cne $ExpectedOwnerSid) {
             throw 'Idle service active owner does not match the runner.'
         }
@@ -73,10 +87,10 @@ function Assert-CvrIdleServiceDesiredState {
     if ($desiredState.Status -ceq 'Invalid') { throw 'Idle service saved intent is invalid.' }
     if ($desiredState.Status -ceq 'Ready') {
         $intentProperty = $desiredState.Value.PSObject.Properties['core_should_be_running']
-        if ($null -ne $intentProperty) {
-            if ($intentProperty.Value -isnot [bool]) { throw 'Idle service saved intent is invalid.' }
-            if ([bool]$intentProperty.Value) { throw 'Idle service saved intent requests a running core.' }
+        if ($null -eq $intentProperty -or $intentProperty.Value -isnot [bool]) {
+            throw 'Idle service saved intent is invalid.'
         }
+        if ([bool]$intentProperty.Value) { throw 'Idle service saved intent requests a running core.' }
     }
     return [PSCustomObject]@{ ActiveOwnerPresent=[bool]$activeOwnerPresent; CoreShouldBeRunning=$false }
 }
