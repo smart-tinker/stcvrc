@@ -35,6 +35,7 @@ if ($parsedInstallFunctions.Count -ne 1) {
 $script:fixtureSddl = 'D:P(A;;FA;;;SY)(A;;FA;;;BA)'
 $script:helperCalls = 0
 $script:serviceReads = 0
+$script:helperBoundarySentinel = 'SyntheticPinnedHelperBoundaryReached'
 $script:serviceData = $null
 $script:fakeHelper = [PSCustomObject]@{ path='synthetic-helper.exe'; sha256=('a' * 64) }
 
@@ -53,6 +54,7 @@ function Invoke-CvrPinnedNativeHelper {
         [int]$CleanupTimeoutMilliseconds
     )
     $script:helperCalls++
+    throw $script:helperBoundarySentinel
 }
 function Get-Service {
     [CmdletBinding()]
@@ -118,14 +120,27 @@ try {
 
     $script:helperCalls = 0
     $script:serviceReads = 0
-    $failure = $null
+    $failureRecord = $null
     try {
         $null = Install-CvrIdleService -Version '2.5.8' -InstallDirectory $installDirectory -ProgramFilesEntry $programFilesEntry -CoreEntry $coreEntry -CoreShouldBeRunning $false
     } catch {
-        $failure = $_.Exception.Message
+        $failureRecord = $_
     }
-    if ($failure -or $script:helperCalls -ne 1) {
-        throw 'No-owner synthetic baseline did not traverse the isolated production helper call exactly once.'
+    if ($script:helperCalls -ne 1 -or -not $failureRecord -or
+        $failureRecord.Exception.Message -cne $script:helperBoundarySentinel) {
+        $exceptionType = if ($failureRecord -and $failureRecord.Exception) { $failureRecord.Exception.GetType().FullName } else { '' }
+        $allowedType = switch ($exceptionType) {
+            'System.Management.Automation.RuntimeException' { 'runtime'; break }
+            'System.Management.Automation.CommandNotFoundException' { 'command-not-found'; break }
+            'System.Management.Automation.ParameterBindingException' { 'parameter-binding'; break }
+            'System.Management.Automation.PSInvalidCastException' { 'invalid-cast'; break }
+            'System.IO.IOException' { 'io'; break }
+            'System.UnauthorizedAccessException' { 'access'; break }
+            default { 'other' }
+        }
+        $line = if ($failureRecord) { [int]$failureRecord.InvocationInfo.ScriptLineNumber } else { 0 }
+        $stage = if ($script:helperCalls -gt 0) { 'after-helper' } else { 'before-helper' }
+        throw "No-owner synthetic install failed; helperCalls=$($script:helperCalls) serviceReads=$($script:serviceReads) type=$allowedType line=$line stage=$stage."
     }
 
     $sid = 'S-1-5-21-1357913579-2468024680-1122334455-1001'
@@ -156,17 +171,27 @@ try {
 
     $script:helperCalls = 0
     $script:serviceReads = 0
-    $failure = $null
+    $failureRecord = $null
     try {
         $null = Install-CvrIdleService -Version '2.5.8' -InstallDirectory $installDirectory -ProgramFilesEntry $programFilesEntry -CoreEntry $coreEntry -CoreShouldBeRunning $false
     } catch {
-        $failure = $_.Exception.Message
+        $failureRecord = $_
     }
-    if ($failure) {
-        throw 'Positive saved-intent fixture failed before reaching the helper boundary.'
-    }
-    if ($script:helperCalls -ne 1) {
-        throw 'Synthetic positive saved intent did not traverse the isolated production helper call exactly once.'
+    if ($script:helperCalls -ne 1 -or -not $failureRecord -or
+        $failureRecord.Exception.Message -cne $script:helperBoundarySentinel) {
+        $exceptionType = if ($failureRecord -and $failureRecord.Exception) { $failureRecord.Exception.GetType().FullName } else { '' }
+        $allowedType = switch ($exceptionType) {
+            'System.Management.Automation.RuntimeException' { 'runtime'; break }
+            'System.Management.Automation.CommandNotFoundException' { 'command-not-found'; break }
+            'System.Management.Automation.ParameterBindingException' { 'parameter-binding'; break }
+            'System.Management.Automation.PSInvalidCastException' { 'invalid-cast'; break }
+            'System.IO.IOException' { 'io'; break }
+            'System.UnauthorizedAccessException' { 'access'; break }
+            default { 'other' }
+        }
+        $line = if ($failureRecord) { [int]$failureRecord.InvocationInfo.ScriptLineNumber } else { 0 }
+        $stage = if ($script:helperCalls -gt 0) { 'after-helper' } else { 'before-helper' }
+        throw "Positive saved-intent fixture failed; helperCalls=$($script:helperCalls) serviceReads=$($script:serviceReads) type=$allowedType line=$line stage=$stage."
     }
     throw 'Expected behavioral RED: positive saved intent reached the pinned helper call.'
 } finally {
