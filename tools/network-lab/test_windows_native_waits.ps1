@@ -1225,11 +1225,19 @@ $transactionBoundary116Root = $null
 $closureUnconfirmed116=$false
 $transactionBoundary116Counters = [PSCustomObject]@{stop=0;installer=0;coreRestore=0;legacyRestore=0;serviceInstall=0;verify=0}
 $transactionFunctions116 = @{}
+$phaseBoundariesBefore116 = Get-Variable -Name 'phaseBoundaries' -Scope Script -ErrorAction SilentlyContinue
+$nativeFailuresBefore116 = Get-Variable -Name 'nativeFailures' -Scope Script -ErrorAction SilentlyContinue
+if ($null -ne $phaseBoundariesBefore116 -or $null -ne $nativeFailuresBefore116) { throw 'Issue 116 fixture expected its phase-boundary collection and native-failures variable to be absent before setup.' }
+$phaseBoundariesOriginal116 = [Collections.Generic.List[object]]::new()
+[void]$phaseBoundariesOriginal116.Add('issue116-original-reference')
+$script:phaseBoundaries = $phaseBoundariesOriginal116
 $transactionVariableNames116 = @('serviceData','nativeScript','nativeIntervals','phaseBoundaries','nativeFailures','nativeProcessTreeClosureUnconfirmed','nativeProcessTreeClosureFailure')
 $transactionVariables116 = @{}
 foreach ($variableName116 in $transactionVariableNames116) {
     $priorVariable116 = Get-Variable -Name $variableName116 -Scope Script -ErrorAction SilentlyContinue
-    $transactionVariables116[$variableName116] = [PSCustomObject]@{Present=($null -ne $priorVariable116);Value=$(if ($null -ne $priorVariable116) {$priorVariable116.Value} else {$null})}
+    $variableSnapshot116 = [PSCustomObject]@{Present=($null -ne $priorVariable116);Value=$null}
+    if ($null -ne $priorVariable116) { $variableSnapshot116.Value = $priorVariable116.Value }
+    $transactionVariables116[$variableName116] = $variableSnapshot116
 }
 $transactionNames116 = @('Assert-CvrIdleBaseline','Stop-CvrRunnerRuntime','Invoke-CvrInstaller','Restore-CvrCorePairPreimage','Restore-CvrLegacyState','Install-CvrIdleService')
 $transactionNames116 += @('Invoke-CvrIdleTransaction','Invoke-NativePhase','Restore-CvrIdleTransaction','Get-CvrIdleCallbackFunctionContext','Invoke-CvrIdleCallback')
@@ -1344,7 +1352,7 @@ try {
             if ($priorVariable116.Present) {
                 Set-Variable -Name $variableName116 -Scope Script -Value $priorVariable116.Value
             } else {
-                Microsoft.PowerShell.Management\Remove-Variable -Name $variableName116 -Scope Script -ErrorAction SilentlyContinue
+                Microsoft.PowerShell.Utility\Remove-Variable -Name $variableName116 -Scope Script -ErrorAction SilentlyContinue
             }
             $restoredVariable116=Get-Variable -Name $variableName116 -Scope Script -ErrorAction SilentlyContinue
             if ($priorVariable116.Present) {
@@ -1352,6 +1360,14 @@ try {
             } elseif ($restoredVariable116) {$transactionVariablesRestored116=$false}
         } catch {$transactionVariablesRestored116=$false}
     }
+    try {
+        $restoredPhaseBoundaries116 = Get-Variable -Name 'phaseBoundaries' -Scope Script -ErrorAction SilentlyContinue
+        if (-not $restoredPhaseBoundaries116 -or -not [object]::ReferenceEquals($restoredPhaseBoundaries116.Value,$phaseBoundariesOriginal116)) { $transactionVariablesRestored116=$false }
+        $restoredNativeFailures116 = Get-Variable -Name 'nativeFailures' -Scope Script -ErrorAction SilentlyContinue
+        if ($null -eq $nativeFailuresBefore116 -and $restoredNativeFailures116) { $transactionVariablesRestored116=$false }
+        Microsoft.PowerShell.Utility\Remove-Variable -Name 'phaseBoundaries' -Scope Script -ErrorAction SilentlyContinue
+        if ($null -ne (Get-Variable -Name 'phaseBoundaries' -Scope Script -ErrorAction SilentlyContinue)) { $transactionVariablesRestored116=$false }
+    } catch { $transactionVariablesRestored116=$false }
 }
 Write-Host ("STCVRC_CASE issue=116 case=transaction-boundary typedLatch=$closureUnconfirmed116 noRollbackWrites=$($transactionBoundary116Counters.stop -eq 0 -and $transactionBoundary116Counters.installer -eq 0 -and $transactionBoundary116Counters.coreRestore -eq 0 -and $transactionBoundary116Counters.legacyRestore -eq 0 -and $transactionBoundary116Counters.serviceInstall -eq 0) actionFailure=$([bool]$transactionBoundary116Result.ActionFailure) restoreFailure=$([bool]$transactionBoundary116Result.RestoreFailure) result=$(if($transactionBoundary116Pass){'PASS'}else{'RED'})")
 Write-Host ("STCVRC_CASE issue=116 case=transaction-boundary-isolation functionsRestored=$transactionFunctionsRestored116 variablesRestored=$transactionVariablesRestored116 result=$(if($transactionFunctionsRestored116 -and $transactionVariablesRestored116){'PASS'}else{'RED'})")
