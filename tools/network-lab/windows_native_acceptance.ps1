@@ -419,6 +419,7 @@ function Wait-CvrNativeGuiWindowReady {
         HandleMatch = 'unknown'
     }
     $windowProbeTask = $null
+    $diagnosticObservationCaptured = $false
 
     while ([DateTime]::UtcNow -lt $DeadlineUtc) {
         [void](Update-CvrNativeGuiWindowProbeInitialization)
@@ -430,10 +431,10 @@ function Wait-CvrNativeGuiWindowReady {
             return $true
         }
 
-        if ($null -eq $windowProbeTask -and
-            $script:nativeGuiWindowProbeAvailable -and
+        if (-not $diagnosticObservationCaptured -and
             [DateTime]::UtcNow -ge $diagnosticCaptureAt -and
             [DateTime]::UtcNow -lt $DeadlineUtc) {
+            $diagnosticObservationCaptured = $true
             $diagnosticProcessAlive = 'true'
             $diagnosticMainWindowHandle = $mainWindowHandle
             $diagnosticHandlePresent = if ($mainWindowHandle -eq [IntPtr]::Zero) { 'false' } else { 'true' }
@@ -452,19 +453,23 @@ function Wait-CvrNativeGuiWindowReady {
             } finally {
                 if ($currentProcess) { $currentProcess.Dispose() }
             }
+        }
 
-            if ($diagnosticSessionMatch -eq 'same' -and $ExpectedProcessStartTimeUtcTicks -gt 0) {
-                try {
-                    $observeMethod = $script:nativeGuiWindowProbeType.GetMethod('ObserveAsync')
-                    $windowProbeTask = $observeMethod.Invoke($null, [object[]]@(
-                        [int]$Process.Id,
-                        $ExpectedProcessStartTimeUtcTicks,
-                        $diagnosticMainWindowHandle,
-                        ($diagnosticHandlePresent -eq 'true')
-                    ))
-                } catch {
-                    $windowProbeTask = $null
-                }
+        if ($null -eq $windowProbeTask -and
+            $diagnosticObservationCaptured -and
+            $script:nativeGuiWindowProbeAvailable -and
+            $diagnosticSessionMatch -eq 'same' -and
+            $ExpectedProcessStartTimeUtcTicks -gt 0) {
+            try {
+                $observeMethod = $script:nativeGuiWindowProbeType.GetMethod('ObserveAsync')
+                $windowProbeTask = $observeMethod.Invoke($null, [object[]]@(
+                    [int]$Process.Id,
+                    $ExpectedProcessStartTimeUtcTicks,
+                    $diagnosticMainWindowHandle,
+                    ($diagnosticHandlePresent -eq 'true')
+                ))
+            } catch {
+                $windowProbeTask = $null
             }
         }
 

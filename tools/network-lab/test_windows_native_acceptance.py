@@ -1195,14 +1195,6 @@ foreach ($name in $requiredFunctions) {
     Invoke-Expression $definition[0].Extent.Text
 }
 
-Initialize-CvrNativeGuiWindowProbe
-$probeInitDeadline = [DateTime]::UtcNow.AddSeconds(10)
-while (-not $script:nativeGuiWindowProbeAvailable -and [DateTime]::UtcNow -lt $probeInitDeadline) {
-    [void](Update-CvrNativeGuiWindowProbeInitialization)
-    if (-not $script:nativeGuiWindowProbeAvailable) { Start-Sleep -Milliseconds 50 }
-}
-if (-not $script:nativeGuiWindowProbeAvailable) { throw 'Synthetic GUI probe did not initialize.' }
-
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -1318,6 +1310,20 @@ try {
         Write-Output ('STCVRC_GUI_FIXTURE case={0} complete' -f $CaseName)
     }
 
+    $script:nativeGuiWindowProbeAvailable = $false
+    $script:nativeGuiWindowProbeType = $null
+    $script:nativeGuiWindowProbePowerShell = $null
+    $script:nativeGuiWindowProbeAsync = $null
+    Invoke-TimeoutFixture -CaseName 'probe-unavailable' -ExpectedStartTicks $processStartTicks
+
+    Initialize-CvrNativeGuiWindowProbe
+    $probeInitDeadline = [DateTime]::UtcNow.AddSeconds(10)
+    while (-not $script:nativeGuiWindowProbeAvailable -and [DateTime]::UtcNow -lt $probeInitDeadline) {
+        [void](Update-CvrNativeGuiWindowProbeInitialization)
+        if (-not $script:nativeGuiWindowProbeAvailable) { Start-Sleep -Milliseconds 50 }
+    }
+    if (-not $script:nativeGuiWindowProbeAvailable) { throw 'Synthetic GUI probe did not initialize.' }
+
     Invoke-TimeoutFixture -CaseName 'no-window' -ExpectedStartTicks $processStartTicks
 
     $hiddenWindow = [Stcvrc.CvrGuiWindowFixtureNative]::CreateHiddenOwnerlessWindow([uint32]$PID)
@@ -1345,18 +1351,18 @@ try {
         )
         self.assertEqual(result.returncode, 0, "Windows PowerShell 5.1 native window fixture failed.")
         self.assertEqual(result.stderr, "")
-        self.assertEqual(result.stdout.count("STCVRC_GUI_FIXTURE case="), 4)
+        self.assertEqual(result.stdout.count("STCVRC_GUI_FIXTURE case="), 5)
 
         diagnostic_lines = [
             line
             for line in result.stdout.splitlines()
             if line.startswith("STCVRC_GUI_WINDOW_READY ")
         ]
-        self.assertEqual(len(diagnostic_lines), 4)
+        self.assertEqual(len(diagnostic_lines), 5)
         normalized = [re.sub(r" elapsedMs=\d+$", "", line) for line in diagnostic_lines]
         self.assertEqual(
-            normalized[0],
             normalized[1],
+            normalized[2],
             "hidden windows must remain an unavailable-window observation",
         )
         for diagnostic_line in diagnostic_lines:
@@ -1365,17 +1371,20 @@ try {
             self.assertGreater(int(elapsed_match.group(1)), 0)
             self.assertLess(int(elapsed_match.group(1)), 3000)
 
-        self.assertIn("processAlive=true sessionMatch=same", diagnostic_lines[0])
-        self.assertIn("topLevelWindowPresent=false", diagnostic_lines[0])
-        self.assertIn("reason=window-unavailable", diagnostic_lines[0])
-        self.assertIn("topLevelWindowPresent=true", diagnostic_lines[2])
-        self.assertIn("mainHandleMatch=false", diagnostic_lines[2])
-        self.assertIn("windowLookup=ok", diagnostic_lines[2])
-        self.assertIn("reason=unknown", diagnostic_lines[2])
-        self.assertNotIn("window-lookup-error", diagnostic_lines[2])
-        self.assertIn("topLevelWindowPresent=unknown", diagnostic_lines[3])
-        self.assertIn("processIdentity=unknown", diagnostic_lines[3])
+        self.assertIn("processAlive=true sessionMatch=same handlePresent=false titlePresent=false", diagnostic_lines[0])
+        self.assertIn("topLevelWindowPresent=unknown", diagnostic_lines[0])
+        self.assertIn("mainHandleMatch=unknown windowLookup=unknown processIdentity=unknown reason=unknown", diagnostic_lines[0])
+        self.assertIn("processAlive=true sessionMatch=same", diagnostic_lines[1])
+        self.assertIn("topLevelWindowPresent=false", diagnostic_lines[1])
+        self.assertIn("reason=window-unavailable", diagnostic_lines[1])
+        self.assertIn("topLevelWindowPresent=true", diagnostic_lines[3])
+        self.assertIn("mainHandleMatch=false", diagnostic_lines[3])
+        self.assertIn("windowLookup=ok", diagnostic_lines[3])
         self.assertIn("reason=unknown", diagnostic_lines[3])
+        self.assertNotIn("window-lookup-error", diagnostic_lines[3])
+        self.assertIn("topLevelWindowPresent=unknown", diagnostic_lines[4])
+        self.assertIn("processIdentity=unknown", diagnostic_lines[4])
+        self.assertIn("reason=unknown", diagnostic_lines[4])
 
 
 
