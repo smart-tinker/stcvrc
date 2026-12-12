@@ -53,25 +53,79 @@ function Invoke-StagePack(
     $process = New-Object System.Diagnostics.Process
     $process.StartInfo = $startInfo
     $started = $false
+    $cleanupAttempted = $false
+    $diagnosticWritten = $false
+    $stdoutTask = $null
+    $stderrTask = $null
+    $watch = [Diagnostics.Stopwatch]::StartNew()
     try {
-        if (-not $process.Start()) { throw 'Python stage packager did not start.' }
+        $startSucceeded = $false
+        try { $startSucceeded = $process.Start() } catch {}
+        if (-not $startSucceeded) {
+            $elapsedMilliseconds = [long]$watch.ElapsedMilliseconds
+            Write-Host ("STCVRC_STAGE_PACK case={0} outcome=start-failed elapsedMs={1} waitLimitMs={2} childStarted=false childExited=unknown cleanupWaitMs=0 stdoutDrain=unknown stderrDrain=unknown" -f $CaseId, $elapsedMilliseconds, $TimeoutMilliseconds)
+            $diagnosticWritten = $true
+            throw "Python stage packager case $CaseId did not start."
+        }
         $started = $true
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         $stderrTask = $process.StandardError.ReadToEndAsync()
         if (-not $process.WaitForExit($TimeoutMilliseconds)) {
-            try { $process.Kill(); $null = $process.WaitForExit(5000) } catch {}
-            if (-not $process.HasExited) { throw 'Python stage packager stop could not be proven.' }
-            throw 'Python stage packager exceeded 30 seconds.'
+            $cleanupAttempted = $true
+            $cleanupWatch = [Diagnostics.Stopwatch]::StartNew()
+            try { $process.Kill() } catch {}
+            $cleanupRemainingMilliseconds = [int][Math]::Max(0, 5000 - [int]$cleanupWatch.ElapsedMilliseconds)
+            if (-not $process.HasExited -and $cleanupRemainingMilliseconds -gt 0) {
+                try { $null = $process.WaitForExit($cleanupRemainingMilliseconds) } catch {}
+            }
+            $childExited = $process.HasExited
+            $cleanupRemainingMilliseconds = [int][Math]::Max(0, 5000 - [int]$cleanupWatch.ElapsedMilliseconds)
+            if ($childExited -and $cleanupRemainingMilliseconds -gt 0) {
+                try {
+                    $streamTasks = [System.Threading.Tasks.Task[]]@($stdoutTask, $stderrTask)
+                    $null = [System.Threading.Tasks.Task]::WaitAll($streamTasks, $cleanupRemainingMilliseconds)
+                } catch {}
+            }
+            $stdoutDrain = if (-not $stdoutTask.IsCompleted) { 'pending' } elseif ($stdoutTask.IsCanceled) { 'canceled' } elseif ($stdoutTask.IsFaulted) { 'faulted' } else { 'complete' }
+            $stderrDrain = if (-not $stderrTask.IsCompleted) { 'pending' } elseif ($stderrTask.IsCanceled) { 'canceled' } elseif ($stderrTask.IsFaulted) { 'faulted' } else { 'complete' }
+            $cleanupWaitMilliseconds = [long]$cleanupWatch.ElapsedMilliseconds
+            $elapsedMilliseconds = [long]$watch.ElapsedMilliseconds
+            $childExitedValue = if ($childExited) { 'true' } else { 'false' }
+            Write-Host ("STCVRC_STAGE_PACK case={0} outcome=timeout elapsedMs={1} waitLimitMs={2} childStarted=true childExited={3} cleanupWaitMs={4} stdoutDrain={5} stderrDrain={6}" -f $CaseId, $elapsedMilliseconds, $TimeoutMilliseconds, $childExitedValue, $cleanupWaitMilliseconds, $stdoutDrain, $stderrDrain)
+            $diagnosticWritten = $true
+            if (-not $childExited) { throw 'Python stage packager stop could not be proven.' }
+            if ($stdoutDrain -ne 'complete' -or $stderrDrain -ne 'complete') { throw 'Python stage packager output streams did not drain within cleanup bound.' }
+            throw ("Python stage packager case {0} exceeded {1} ms." -f $CaseId, $TimeoutMilliseconds)
         }
         $output = @()
         $stdout = $stdoutTask.GetAwaiter().GetResult()
         $stderr = $stderrTask.GetAwaiter().GetResult()
         if ($stdout.Length -gt 0) { $output += $stdout }
         if ($stderr.Length -gt 0) { $output += $stderr }
-        return [PSCustomObject]@{ ExitCode = [int]$process.ExitCode; StdOut = $stdout; StdErr = $stderr; Output = $output }
+        $exitCode = [int]$process.ExitCode
+        $elapsedMilliseconds = [long]$watch.ElapsedMilliseconds
+        Write-Host ("STCVRC_STAGE_PACK case={0} outcome=exit elapsedMs={1} waitLimitMs={2} childStarted=true childExited=true cleanupWaitMs=0 exitCode={3} stdoutDrain=complete stderrDrain=complete" -f $CaseId, $elapsedMilliseconds, $TimeoutMilliseconds, $exitCode)
+        $diagnosticWritten = $true
+        return [PSCustomObject]@{ ExitCode = $exitCode; StdOut = $stdout; StdErr = $stderr; Output = $output }
     } finally {
-        if ($started -and -not $process.HasExited) {
-            try { $process.Kill(); $null = $process.WaitForExit(5000) } catch {}
+        $cleanupWaitMilliseconds = 0
+        if ($started -and -not $process.HasExited -and -not $cleanupAttempted) {
+            $cleanupAttempted = $true
+            $cleanupWatch = [Diagnostics.Stopwatch]::StartNew()
+            try { $process.Kill() } catch {}
+            $cleanupRemainingMilliseconds = [int][Math]::Max(0, 5000 - [int]$cleanupWatch.ElapsedMilliseconds)
+            if (-not $process.HasExited -and $cleanupRemainingMilliseconds -gt 0) {
+                try { $null = $process.WaitForExit($cleanupRemainingMilliseconds) } catch {}
+            }
+            $cleanupWaitMilliseconds = [long]$cleanupWatch.ElapsedMilliseconds
+        }
+        if ($started -and -not $diagnosticWritten) {
+            $childExitedValue = if ($process.HasExited) { 'true' } else { 'false' }
+            $stdoutDrain = if (-not $stdoutTask -or -not $stdoutTask.IsCompleted) { 'pending' } elseif ($stdoutTask.IsCanceled) { 'canceled' } elseif ($stdoutTask.IsFaulted) { 'faulted' } else { 'complete' }
+            $stderrDrain = if (-not $stderrTask -or -not $stderrTask.IsCompleted) { 'pending' } elseif ($stderrTask.IsCanceled) { 'canceled' } elseif ($stderrTask.IsFaulted) { 'faulted' } else { 'complete' }
+            $elapsedMilliseconds = [long]$watch.ElapsedMilliseconds
+            Write-Host ("STCVRC_STAGE_PACK case={0} outcome=aborted elapsedMs={1} waitLimitMs={2} childStarted=true childExited={3} cleanupWaitMs={4} stdoutDrain={5} stderrDrain={6}" -f $CaseId, $elapsedMilliseconds, $TimeoutMilliseconds, $childExitedValue, $cleanupWaitMilliseconds, $stdoutDrain, $stderrDrain)
+            $diagnosticWritten = $true
             if (-not $process.HasExited) { throw 'Python stage packager did not stop.' }
         }
         $process.Dispose()
@@ -86,7 +140,7 @@ function Assert-PackageRejected(
     [ValidateSet('reject-rc10-build','reject-dependency-pin','reject-source-sha','reject-source-bytes','reject-recovery-installer')]
     [string]$CaseId
 ) {
-    $result = Invoke-StagePack $Packager $SyntheticSource $SourceSha $BuildPath $InputsPath $CorePath $CoreSha $RecoveryPath $UpdatePath $OutputPath $RecordPath -CaseId $CaseId
+    $result = Invoke-StagePack $Packager $SyntheticSource $SourceSha $BuildPath $InputsPath $CorePath $CoreSha $RecoveryPath $UpdatePath $OutputPath $RecordPath -CaseId $CaseId -TimeoutMilliseconds 30000
     Assert-StageTest ($result.ExitCode -ne 0) "$Case was accepted by the RC11 stage packager."
     Assert-StageTest ($result.StdErr -match '(?m)^RC11 stage packaging failed: .+') "$Case did not return a packager rejection diagnostic on stderr."
     Assert-StageTest (-not (Test-Path -LiteralPath $OutputPath) -and -not (Test-Path -LiteralPath $RecordPath)) "$Case left a partial stage package."
@@ -216,17 +270,23 @@ try {
     } catch {
         $timeoutFailure = $_.Exception.Message
     }
-    Assert-StageTest ($timeoutFailure -ceq 'Python stage packager exceeded 30 seconds.') 'Synthetic child did not exercise the bounded Python timeout branch.'
+    Assert-StageTest ($timeoutFailure -ceq 'Python stage packager case synthetic-timeout exceeded 250 ms.') 'Synthetic child did not exercise the bounded Python timeout branch.'
     $timeoutMessages = @($timeoutCapture | ForEach-Object {
         if ($_ -is [System.Management.Automation.InformationRecord]) { [string]$_.MessageData }
         else { [string]$_ }
     })
     $timeoutDiagnostics = @($timeoutMessages | Where-Object { $_ -match '^STCVRC_STAGE_PACK ' })
     Assert-StageTest ($timeoutDiagnostics.Count -eq 1) 'Synthetic timeout did not emit exactly one sanitized stage-pack diagnostic.'
+    $timeoutDiagnosticMatch = [regex]::Match($timeoutDiagnostics[0], '^STCVRC_STAGE_PACK case=synthetic-timeout outcome=timeout elapsedMs=(\d+) waitLimitMs=250 childStarted=true childExited=true cleanupWaitMs=(\d+) stdoutDrain=complete stderrDrain=complete$')
+    Assert-StageTest $timeoutDiagnosticMatch.Success 'Synthetic timeout did not confirm this child exit and bounded stream drain.'
+    $timeoutElapsedMilliseconds = [long]$timeoutDiagnosticMatch.Groups[1].Value
+    $timeoutCleanupMilliseconds = [long]$timeoutDiagnosticMatch.Groups[2].Value
+    Assert-StageTest ($timeoutElapsedMilliseconds -ge 250 -and $timeoutElapsedMilliseconds -lt 7000) 'Synthetic timeout exceeded its short bounded fixture window.'
+    Assert-StageTest ($timeoutCleanupMilliseconds -ge 0 -and $timeoutCleanupMilliseconds -le 5000) 'Synthetic timeout exceeded the existing bounded cleanup wait.'
 
     $goodOutput = Join-Path $tempRoot 'RC11-WINDOWS-STAGE.zip'
     $goodRecord = Join-Path $tempRoot 'RC11-WINDOWS-STAGE.json'
-    $packed = Invoke-StagePack $packager $syntheticSource $sourceSha $buildPath $inputsPath $corePath $coreSha $recoveryPath $updatePath $goodOutput $goodRecord -CaseId 'positive-package'
+    $packed = Invoke-StagePack $packager $syntheticSource $sourceSha $buildPath $inputsPath $corePath $coreSha $recoveryPath $updatePath $goodOutput $goodRecord -CaseId 'positive-package' -TimeoutMilliseconds 30000
     Assert-StageTest ($packed.ExitCode -eq 0) ('Valid synthetic RC11 package was rejected: ' + ($packed.Output -join ' '))
     $record = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($goodRecord, [Text.UTF8Encoding]::new($false, $true))) -ErrorAction Stop
     Assert-StageTest ($record.schemaVersion -eq 1 -and $record.releaseTag -ceq 'stcvrc-1.19.33-rc.11' -and $record.sourceCommit -ceq $sourceSha) 'External stage record did not bind RC11 and its exact source.'
