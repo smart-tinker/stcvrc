@@ -1710,6 +1710,7 @@ function Invoke-CvrIdlePreflightTargetTransaction {
                 $failureLocation = [string]$_.Exception.GetBaseException().Data['STCVRC.CallbackLocation']
                 if ($failureLocation -match '^[A-Za-z0-9_.-]+\.ps1:[1-9]\d*$') { $handoffState.ActionFailureLocation = $failureLocation }
                 $handoffState.ActionFailureFrames = @($exception.Data['STCVRC.CallbackFrames'])
+                if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $exception) { throw }
                 throw 'candidate-action'
             }
         }.GetNewClosure()
