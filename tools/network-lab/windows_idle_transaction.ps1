@@ -176,7 +176,7 @@ function Invoke-CvrIdleTransaction {
     try { $actionResult = Invoke-CvrIdleCallback -Callback $ActionScript -FunctionContext $CallbackFunctions -Arguments @($capturedBaseline) }
     catch {
         $actionFailure = $_.Exception.Message
-        $actionException = $_.Exception
+        $actionException = $_.Exception.GetBaseException()
         if (-not $actionFailure) { $actionFailure = 'Action callback failed without a message.' }
     }
 
