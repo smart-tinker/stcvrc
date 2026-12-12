@@ -393,6 +393,9 @@ try {
 
     $rawDesiredNegativeCases = @(
         [PSCustomObject]@{ Name='desired-duplicate-core-intent'; Json='{"core_should_be_running":true,"core_should_be_running":false,"generation":1,"updated_at":1}' }
+        [PSCustomObject]@{ Name='desired-escaped-duplicate-core-intent'; Json='{"core_should_be_running":false,"\u0063ore_should_be_running":true,"generation":1,"updated_at":1}' }
+        [PSCustomObject]@{ Name='desired-root-array-single-object'; Json='[{"core_should_be_running":false,"generation":1,"updated_at":1}]' }
+        [PSCustomObject]@{ Name='desired-escaped-generation-decimal-lexeme'; Json='{"core_should_be_running":false,"g\u0065neration":1.0,"updated_at":1}' }
         [PSCustomObject]@{ Name='desired-generation-over-u64'; Json='{"core_should_be_running":false,"generation":18446744073709551616,"updated_at":1}' }
         [PSCustomObject]@{ Name='desired-generation-fractional'; Json='{"core_should_be_running":false,"generation":1.5,"updated_at":1}' }
         [PSCustomObject]@{ Name='desired-generation-decimal-lexeme'; Json='{"core_should_be_running":false,"generation":1.0,"updated_at":1}' }

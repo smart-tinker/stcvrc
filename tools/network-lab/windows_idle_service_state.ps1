@@ -37,7 +37,7 @@ function Test-CvrIdleServiceJsonSchemaPreflight {
     )) {
         $null = $schemaNames.Add($name)
     }
-    if ($null -eq $Document.DocumentElement) { return $false }
+    if ($null -eq $Document.DocumentElement -or $Document.DocumentElement.GetAttribute('type') -cne 'object') { return $false }
     $pending = [System.Collections.Generic.Stack[System.Xml.XmlElement]]::new()
     $pending.Push($Document.DocumentElement)
     while ($pending.Count -gt 0) {
@@ -58,6 +58,7 @@ function Test-CvrIdleServiceJsonSchemaPreflight {
             }
             foreach ($child in $node.ChildNodes) {
                 if ($child -isnot [System.Xml.XmlElement]) { continue }
+                if ($child.NamespaceURI.Length -gt 0) { return $false }
                 $name = $child.LocalName
                 if ($schemaNames.Contains($name) -and -not $seen.Add($name)) { return $false }
                 $isRootU64 = $isDocumentRoot -and
