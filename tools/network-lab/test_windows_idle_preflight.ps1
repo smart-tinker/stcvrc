@@ -1201,26 +1201,26 @@ public sealed class CvrRuntimeProbeDeadlineTestStream : MemoryStream
 '@
     $null = Add-Type -TypeDefinition $deadlineStreamSource -ErrorAction Stop
 
-    $expiredStream = [IO.MemoryStream]::new([byte[]]@(65,66,67))
+    $expiredStream = [CvrRuntimeProbeDeadlineTestStream]::new([byte[]]@(65,66,67),0)
     $expiredDeadline = Invoke-PreflightRuntimeBodyDeadlineCase -Stream $expiredStream -Deadline ([DateTime]::UtcNow.AddMilliseconds(-1))
     $expiredNoDigest = -not [bool]$expiredDeadline.Completed
-    $expiredNoRead = ([long]$expiredDeadline.Position -eq 0)
+    $expiredNoRead = ([int]$expiredDeadline.ReadCount -eq 0 -and [long]$expiredDeadline.Position -eq 0)
     $expiredPassed = ([bool]$expiredDeadline.TimedOut -and [bool]$expiredDeadline.CancellationRequested -and $expiredNoDigest -and $expiredNoRead)
     Write-Output ('STCVRC_CASE issue=102 case=expired-before-read result={0} timedOut={1} cancelled={2} noDigest={3} noRead={4}' -f $(if($expiredPassed){'PASS'}else{'FAIL'}),$expiredDeadline.TimedOut,$expiredDeadline.CancellationRequested,$expiredNoDigest,$expiredNoRead)
 
-    $lateDataStream = [CvrRuntimeProbeDeadlineTestStream]::new([byte[]]@(65),600)
-    $lateDataDeadline = Invoke-PreflightRuntimeBodyDeadlineCase -Stream $lateDataStream -Deadline ([DateTime]::UtcNow.AddMilliseconds(300))
+    $lateDataStream = [CvrRuntimeProbeDeadlineTestStream]::new([byte[]]@(65),1500)
+    $lateDataDeadline = Invoke-PreflightRuntimeBodyDeadlineCase -Stream $lateDataStream -Deadline ([DateTime]::UtcNow.AddMilliseconds(1000))
     $lateDataNoDigest = -not [bool]$lateDataDeadline.Completed
-    $lateDataReadStarted = ([int]$lateDataDeadline.ReadCount -eq 1)
-    $lateDataPassed = ([bool]$lateDataDeadline.TimedOut -and [bool]$lateDataDeadline.CancellationRequested -and $lateDataNoDigest -and $lateDataReadStarted)
-    Write-Output ('STCVRC_CASE issue=102 case=late-data result={0} timedOut={1} cancelled={2} noDigest={3} readStarted={4}' -f $(if($lateDataPassed){'PASS'}else{'FAIL'}),$lateDataDeadline.TimedOut,$lateDataDeadline.CancellationRequested,$lateDataNoDigest,$lateDataReadStarted)
+    $lateDataSingleRead = ([int]$lateDataDeadline.ReadCount -eq 1)
+    $lateDataPassed = ([bool]$lateDataDeadline.TimedOut -and [bool]$lateDataDeadline.CancellationRequested -and $lateDataNoDigest -and $lateDataSingleRead)
+    Write-Output ('STCVRC_CASE issue=102 case=late-data result={0} timedOut={1} cancelled={2} noDigest={3} singleRead={4}' -f $(if($lateDataPassed){'PASS'}else{'FAIL'}),$lateDataDeadline.TimedOut,$lateDataDeadline.CancellationRequested,$lateDataNoDigest,$lateDataSingleRead)
 
-    $lateEofStream = [CvrRuntimeProbeDeadlineTestStream]::new([byte[]]@(),600)
-    $lateEofDeadline = Invoke-PreflightRuntimeBodyDeadlineCase -Stream $lateEofStream -Deadline ([DateTime]::UtcNow.AddMilliseconds(300))
+    $lateEofStream = [CvrRuntimeProbeDeadlineTestStream]::new([byte[]]@(),1500)
+    $lateEofDeadline = Invoke-PreflightRuntimeBodyDeadlineCase -Stream $lateEofStream -Deadline ([DateTime]::UtcNow.AddMilliseconds(1000))
     $lateEofNoDigest = -not [bool]$lateEofDeadline.Completed
-    $lateEofReadStarted = ([int]$lateEofDeadline.ReadCount -eq 1)
-    $lateEofPassed = ([bool]$lateEofDeadline.TimedOut -and [bool]$lateEofDeadline.CancellationRequested -and $lateEofNoDigest -and $lateEofReadStarted)
-    Write-Output ('STCVRC_CASE issue=102 case=late-eof result={0} timedOut={1} cancelled={2} noDigest={3} readStarted={4}' -f $(if($lateEofPassed){'PASS'}else{'FAIL'}),$lateEofDeadline.TimedOut,$lateEofDeadline.CancellationRequested,$lateEofNoDigest,$lateEofReadStarted)
+    $lateEofSingleRead = ([int]$lateEofDeadline.ReadCount -eq 1)
+    $lateEofPassed = ([bool]$lateEofDeadline.TimedOut -and [bool]$lateEofDeadline.CancellationRequested -and $lateEofNoDigest -and $lateEofSingleRead)
+    Write-Output ('STCVRC_CASE issue=102 case=late-eof result={0} timedOut={1} cancelled={2} noDigest={3} singleRead={4}' -f $(if($lateEofPassed){'PASS'}else{'FAIL'}),$lateEofDeadline.TimedOut,$lateEofDeadline.CancellationRequested,$lateEofNoDigest,$lateEofSingleRead)
     if (-not ($expiredPassed -and $lateDataPassed -and $lateEofPassed)) {
         throw 'Runtime probe body reader accepted data or EOF outside its absolute deadline.'
     }
@@ -2094,4 +2094,4 @@ exit ([int]$operatorExitCode)
         }
     }
 }
-Write-Output 'Windows public Capture/Plan/Preflight, staged typed-stop transaction, and issue 124 public wrapper checks passed with synthetic owner, service, process, state, stage-pin, rollback, and cleanup inputs.'
+Write-Output 'Windows public Capture/Plan/Preflight, strict staged runtime body deadline, typed-stop transaction, and issue 124 wrapper checks passed with synthetic inputs.'

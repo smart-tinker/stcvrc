@@ -460,21 +460,57 @@ function Read-CvrRuntimeProbeBody {
     try {
         $script:httpPhase = 'body-read'
         while ($true) {
-            $remaining = [int][Math]::Max(1, ($Deadline - [DateTime]::UtcNow).TotalMilliseconds)
+            $remaining = ($Deadline - [DateTime]::UtcNow).TotalMilliseconds
+            if ($remaining -le 0) {
+                $Cancellation.Cancel()
+                Stop-CvrRuntimeProbe 'http-timeout'
+            }
             $readTask = $Stream.ReadAsync($buffer, 0, $buffer.Length, $Cancellation.Token)
-            if (-not $readTask.Wait($remaining)) {
+            if ([DateTime]::UtcNow -ge $Deadline) {
+                $Cancellation.Cancel()
+                Stop-CvrRuntimeProbe 'http-timeout'
+            }
+            $remaining = ($Deadline - [DateTime]::UtcNow).TotalMilliseconds
+            if ($remaining -le 0) {
+                $Cancellation.Cancel()
+                Stop-CvrRuntimeProbe 'http-timeout'
+            }
+            $waitMilliseconds = [int][Math]::Floor($remaining)
+            if ($waitMilliseconds -gt 0) {
+                if (-not $readTask.Wait($waitMilliseconds)) {
+                    $Cancellation.Cancel()
+                    Stop-CvrRuntimeProbe 'http-timeout'
+                }
+            } elseif (-not $readTask.IsCompleted) {
+                $Cancellation.Cancel()
+                Stop-CvrRuntimeProbe 'http-timeout'
+            }
+            if ([DateTime]::UtcNow -ge $Deadline) {
                 $Cancellation.Cancel()
                 Stop-CvrRuntimeProbe 'http-timeout'
             }
             $read = [int]$readTask.GetAwaiter().GetResult()
+            if ([DateTime]::UtcNow -ge $Deadline) {
+                $Cancellation.Cancel()
+                Stop-CvrRuntimeProbe 'http-timeout'
+            }
             if ($read -eq 0) { break }
             $script:httpPhase = 'body-size'
             if ($memory.Length + $read -gt 65536) { Stop-CvrRuntimeProbe 'http-response' }
             $script:httpPhase = 'body-read'
             $memory.Write($buffer, 0, $read)
         }
+        if ([DateTime]::UtcNow -ge $Deadline) {
+            $Cancellation.Cancel()
+            Stop-CvrRuntimeProbe 'http-timeout'
+        }
         $script:httpPhase = 'body-digest'
-        return (Get-CvrRuntimeProbeSha256 -Bytes ([byte[]]$memory.ToArray()))
+        $bodySha = Get-CvrRuntimeProbeSha256 -Bytes ([byte[]]$memory.ToArray())
+        if ([DateTime]::UtcNow -ge $Deadline) {
+            $Cancellation.Cancel()
+            Stop-CvrRuntimeProbe 'http-timeout'
+        }
+        return $bodySha
     } finally {
         $memory.Dispose()
     }
