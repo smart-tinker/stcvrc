@@ -23,7 +23,12 @@ function Read-ZipEntryBytes([IO.Compression.ZipArchiveEntry]$Entry) {
 function Invoke-StagePack(
     [string]$Packager, [string]$SyntheticSource, [string]$SourceSha,
     [string]$BuildPath, [string]$InputsPath, [string]$CorePath, [string]$CoreSha,
-    [string]$RecoveryPath, [string]$UpdatePath, [string]$OutputPath, [string]$RecordPath
+    [string]$RecoveryPath, [string]$UpdatePath, [string]$OutputPath, [string]$RecordPath,
+    [Parameter(Mandatory = $true)]
+    [ValidateSet('positive-package','reject-rc10-build','reject-dependency-pin','reject-source-sha','reject-source-bytes','reject-recovery-installer','synthetic-timeout')]
+    [string]$CaseId,
+    [ValidateRange(1, 30000)]
+    [int]$TimeoutMilliseconds = 30000
 ) {
     $python = (Get-Command python.exe -ErrorAction Stop).Source
     $packArgs = @(
@@ -53,7 +58,7 @@ function Invoke-StagePack(
         $started = $true
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         $stderrTask = $process.StandardError.ReadToEndAsync()
-        if (-not $process.WaitForExit(30000)) {
+        if (-not $process.WaitForExit($TimeoutMilliseconds)) {
             try { $process.Kill(); $null = $process.WaitForExit(5000) } catch {}
             if (-not $process.HasExited) { throw 'Python stage packager stop could not be proven.' }
             throw 'Python stage packager exceeded 30 seconds.'
@@ -76,9 +81,12 @@ function Assert-PackageRejected(
     [string]$Packager, [string]$SyntheticSource, [string]$SourceSha,
     [string]$BuildPath, [string]$InputsPath, [string]$CorePath, [string]$CoreSha,
     [string]$RecoveryPath, [string]$UpdatePath, [string]$OutputPath, [string]$RecordPath,
-    [string]$Case
+    [string]$Case,
+    [Parameter(Mandatory = $true)]
+    [ValidateSet('reject-rc10-build','reject-dependency-pin','reject-source-sha','reject-source-bytes','reject-recovery-installer')]
+    [string]$CaseId
 ) {
-    $result = Invoke-StagePack $Packager $SyntheticSource $SourceSha $BuildPath $InputsPath $CorePath $CoreSha $RecoveryPath $UpdatePath $OutputPath $RecordPath
+    $result = Invoke-StagePack $Packager $SyntheticSource $SourceSha $BuildPath $InputsPath $CorePath $CoreSha $RecoveryPath $UpdatePath $OutputPath $RecordPath -CaseId $CaseId
     Assert-StageTest ($result.ExitCode -ne 0) "$Case was accepted by the RC11 stage packager."
     Assert-StageTest ($result.StdErr -match '(?m)^RC11 stage packaging failed: .+') "$Case did not return a packager rejection diagnostic on stderr."
     Assert-StageTest (-not (Test-Path -LiteralPath $OutputPath) -and -not (Test-Path -LiteralPath $RecordPath)) "$Case left a partial stage package."
@@ -196,9 +204,29 @@ try {
         )
     }
     [IO.File]::WriteAllText($inputsPath, (ConvertTo-Json -InputObject $inputs -Depth 10), [Text.UTF8Encoding]::new($false))
+    $timeoutPackager = Join-Path $tempRoot 'timeout-child.py'
+    [IO.File]::WriteAllText($timeoutPackager, ([string]::Join([string][char]10, @('import time', 'time.sleep(60)', ''))), [Text.UTF8Encoding]::new($false))
+    $timeoutOutputPath = Join-Path $tempRoot 'timeout-stage.zip'
+    $timeoutRecordPath = Join-Path $tempRoot 'timeout-stage.json'
+    $timeoutCapture = [Collections.Generic.List[object]]::new()
+    $timeoutFailure = $null
+    try {
+        Invoke-StagePack $timeoutPackager $syntheticSource $sourceSha $buildPath $inputsPath $corePath $coreSha $recoveryPath $updatePath $timeoutOutputPath $timeoutRecordPath -CaseId 'synthetic-timeout' -TimeoutMilliseconds 250 6>&1 |
+            ForEach-Object { $timeoutCapture.Add($_) }
+    } catch {
+        $timeoutFailure = $_.Exception.Message
+    }
+    Assert-StageTest ($timeoutFailure -ceq 'Python stage packager exceeded 30 seconds.') 'Synthetic child did not exercise the bounded Python timeout branch.'
+    $timeoutMessages = @($timeoutCapture | ForEach-Object {
+        if ($_ -is [System.Management.Automation.InformationRecord]) { [string]$_.MessageData }
+        else { [string]$_ }
+    })
+    $timeoutDiagnostics = @($timeoutMessages | Where-Object { $_ -match '^STCVRC_STAGE_PACK ' })
+    Assert-StageTest ($timeoutDiagnostics.Count -eq 1) 'Synthetic timeout did not emit exactly one sanitized stage-pack diagnostic.'
+
     $goodOutput = Join-Path $tempRoot 'RC11-WINDOWS-STAGE.zip'
     $goodRecord = Join-Path $tempRoot 'RC11-WINDOWS-STAGE.json'
-    $packed = Invoke-StagePack $packager $syntheticSource $sourceSha $buildPath $inputsPath $corePath $coreSha $recoveryPath $updatePath $goodOutput $goodRecord
+    $packed = Invoke-StagePack $packager $syntheticSource $sourceSha $buildPath $inputsPath $corePath $coreSha $recoveryPath $updatePath $goodOutput $goodRecord -CaseId 'positive-package'
     Assert-StageTest ($packed.ExitCode -eq 0) ('Valid synthetic RC11 package was rejected: ' + ($packed.Output -join ' '))
     $record = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($goodRecord, [Text.UTF8Encoding]::new($false, $true))) -ErrorAction Stop
     Assert-StageTest ($record.schemaVersion -eq 1 -and $record.releaseTag -ceq 'stcvrc-1.19.33-rc.11' -and $record.sourceCommit -ceq $sourceSha) 'External stage record did not bind RC11 and its exact source.'
@@ -307,7 +335,7 @@ try {
     [IO.File]::WriteAllText($badBuildPath, (ConvertTo-Json -InputObject $badBuild -Depth 8), [Text.UTF8Encoding]::new($false))
     $badReleaseZip = Join-Path $tempRoot 'wrong-release.zip'
     $badReleaseRecord = Join-Path $tempRoot 'wrong-release.json'
-    Assert-PackageRejected $packager $syntheticSource $sourceSha $badBuildPath $inputsPath $corePath $coreSha $recoveryPath $updatePath $badReleaseZip $badReleaseRecord 'RC10 build identity'
+    Assert-PackageRejected $packager $syntheticSource $sourceSha $badBuildPath $inputsPath $corePath $coreSha $recoveryPath $updatePath $badReleaseZip $badReleaseRecord 'RC10 build identity' 'reject-rc10-build'
 
     $badDependencyBuildPath = Join-Path $tempRoot 'wrong-dependency-build.json'
     $badDependencyBuild = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $build -Depth 8) -ErrorAction Stop
@@ -318,24 +346,24 @@ try {
     [IO.File]::WriteAllText($badDependencyBuildPath, (ConvertTo-Json -InputObject $badDependencyBuild -Depth 8), [Text.UTF8Encoding]::new($false))
     $badDependencyZip = Join-Path $tempRoot 'wrong-dependency.zip'
     $badDependencyRecord = Join-Path $tempRoot 'wrong-dependency.json'
-    Assert-PackageRejected $packager $syntheticSource $sourceSha $badDependencyBuildPath $inputsPath $corePath $coreSha $recoveryPath $updatePath $badDependencyZip $badDependencyRecord 'wrong dependency pin'
+    Assert-PackageRejected $packager $syntheticSource $sourceSha $badDependencyBuildPath $inputsPath $corePath $coreSha $recoveryPath $updatePath $badDependencyZip $badDependencyRecord 'wrong dependency pin' 'reject-dependency-pin'
 
     $wrongSourceSha = if ($sourceSha[0] -ceq '0') { '1' + $sourceSha.Substring(1) } else { '0' + $sourceSha.Substring(1) }
     $wrongSourceZip = Join-Path $tempRoot 'wrong-source.zip'
     $wrongSourceRecord = Join-Path $tempRoot 'wrong-source.json'
-    Assert-PackageRejected $packager $syntheticSource $wrongSourceSha $buildPath $inputsPath $corePath $coreSha $recoveryPath $updatePath $wrongSourceZip $wrongSourceRecord 'source SHA mismatch'
+    Assert-PackageRejected $packager $syntheticSource $wrongSourceSha $buildPath $inputsPath $corePath $coreSha $recoveryPath $updatePath $wrongSourceZip $wrongSourceRecord 'source SHA mismatch' 'reject-source-sha'
 
     $sourceTamperPath = Join-Path $syntheticSource 'tools\network-lab\windows_idle_preflight.ps1'
     [IO.File]::AppendAllText($sourceTamperPath, 'uncommitted source bytes', [Text.UTF8Encoding]::new($false))
     $sourceTamperZip = Join-Path $tempRoot 'tampered-source.zip'
     $sourceTamperRecord = Join-Path $tempRoot 'tampered-source.json'
-    Assert-PackageRejected $packager $syntheticSource $sourceSha $buildPath $inputsPath $corePath $coreSha $recoveryPath $updatePath $sourceTamperZip $sourceTamperRecord 'source bytes differing from exact commit'
+    Assert-PackageRejected $packager $syntheticSource $sourceSha $buildPath $inputsPath $corePath $coreSha $recoveryPath $updatePath $sourceTamperZip $sourceTamperRecord 'source bytes differing from exact commit' 'reject-source-bytes'
 
     $badInstaller = Join-Path $tempRoot 'tampered-recovery.exe'
     [IO.File]::WriteAllBytes($badInstaller, [byte[]]@(1, 2, 3, 4))
     $wrongInstallerZip = Join-Path $tempRoot 'wrong-installer.zip'
     $wrongInstallerRecord = Join-Path $tempRoot 'wrong-installer.json'
-    Assert-PackageRejected $packager $syntheticSource $sourceSha $buildPath $inputsPath $corePath $coreSha $badInstaller $updatePath $wrongInstallerZip $wrongInstallerRecord 'recovery installer mismatch'
+    Assert-PackageRejected $packager $syntheticSource $sourceSha $buildPath $inputsPath $corePath $coreSha $badInstaller $updatePath $wrongInstallerZip $wrongInstallerRecord 'recovery installer mismatch' 'reject-recovery-installer'
 
     Write-Host 'RC11 stage package, external pins, Windows protection, wrong-digest, tamper and identity negatives passed.'
 } finally {
