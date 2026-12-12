@@ -76,10 +76,15 @@ function Invoke-StagePack(
         if ($processExited) {
             $timeoutPhase = 'output-drain'
             $remainingWaitMilliseconds = [int][Math]::Max(0, $TimeoutMilliseconds - [int]$watch.ElapsedMilliseconds)
+            $outputWaitTimedOut = $remainingWaitMilliseconds -le 0
             if ($remainingWaitMilliseconds -gt 0) {
-                try { $null = [System.Threading.Tasks.Task]::WaitAll($streamTasks, $remainingWaitMilliseconds) } catch {}
+                try {
+                    if (-not [System.Threading.Tasks.Task]::WaitAll($streamTasks, $remainingWaitMilliseconds)) {
+                        $outputWaitTimedOut = $true
+                    }
+                } catch {}
             }
-            if (-not $stdoutTask.IsCompleted -or -not $stderrTask.IsCompleted) { $timedOut = $true }
+            if ($outputWaitTimedOut -or -not $stdoutTask.IsCompleted -or -not $stderrTask.IsCompleted) { $timedOut = $true }
         }
         if ($timedOut) {
             $cleanupWatch = [Diagnostics.Stopwatch]::StartNew()
