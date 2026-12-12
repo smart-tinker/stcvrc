@@ -477,6 +477,9 @@ try {
         'windows_core_preimage_paths.ps1',
         'windows_idle_baseline_guard.ps1',
         'windows_idle_transaction.ps1',
+        'windows_legacy_state_transaction.ps1',
+        'windows_native_waits.ps1',
+        'windows_idle_target_runtime.ps1',
         'windows_idle_preflight_package_writer.ps1',
         'windows_idle_preflight.ps1'
     )
@@ -997,9 +1000,229 @@ exit ([int]$operatorExitCode)
     $timeoutPreflight = Invoke-PreflightTestCommand -ScriptPath $scriptPath -PlanPath $plan.PlanPath -PlanSha256 $plan.PlanSha256 -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -TimeoutSeconds 1 -SyntheticDelaySeconds 10
     Assert-PreflightReceipt -Invocation $timeoutPreflight -ExpectedResult 'TIMEOUT' -ExpectedExitCode 124 -ExpectedChildExitCode $null -ExpectedTimedOut $true -StageRoot $stageRoot
     Assert-PreflightTestSnapshot $snapshot $trackedPaths
+
+    # Issue 124: exercise the staged transaction helpers with a typed, unconfirmed stop.
+    $stagedTransactionFiles124 = @(
+        'windows_native_waits.ps1',
+        'windows_core_preimage_paths.ps1',
+        'windows_idle_baseline_guard.ps1',
+        'windows_idle_transaction.ps1',
+        'windows_legacy_state_transaction.ps1',
+        'windows_idle_target_runtime.ps1'
+    )
+    foreach ($name in $stagedTransactionFiles124) {
+        $stagedPath = Join-Path $networkLabStageRoot $name
+        if (-not (Test-Path -LiteralPath $stagedPath -PathType Leaf)) {
+            throw 'Staged typed-stop transaction input is missing.'
+        }
+    }
+    . (Join-Path $networkLabStageRoot 'windows_native_waits.ps1')
+    . (Join-Path $networkLabStageRoot 'windows_core_preimage_paths.ps1')
+    . (Join-Path $networkLabStageRoot 'windows_idle_baseline_guard.ps1')
+    . (Join-Path $networkLabStageRoot 'windows_idle_transaction.ps1')
+    . (Join-Path $networkLabStageRoot 'windows_legacy_state_transaction.ps1')
+    . (Join-Path $networkLabStageRoot 'windows_idle_target_runtime.ps1')
+
+    $stageBinding124 = $null
+    try {
+        $stageBinding124 = Get-CvrIdlePackageStageBinding -StageRoot $stageRoot -ExpectedStageRoot $stageRoot -ExpectedPackageManifestSha256 $manifestSha256
+        Assert-PreflightTest (
+            [IO.Path]::GetFullPath([string]$stageBinding124.StageRoot) -ceq $stageRoot -and
+            [string]$stageBinding124.SourceManifestSha256 -ceq $manifestSha256
+        ) 'Staged transaction inputs did not match the synthetic manifest pin.'
+    } finally {
+        if ($stageBinding124) {
+            foreach ($handle in @($stageBinding124.OpenFiles)) {
+                if ($handle) { $handle.Dispose() }
+            }
+        }
+    }
+
+    if ($env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_REPOSITORY -ne 'smart-tinker/stcvrc') {
+        throw 'Typed-stop legacy fixture is restricted to the disposable public GitHub Actions runner.'
+    }
+    $legacyIdentity124 = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $legacyPrincipal124 = [Security.Principal.WindowsPrincipal]::new($legacyIdentity124)
+    try {
+        if (-not $legacyPrincipal124.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'Typed-stop legacy fixture requires the disposable runner.'
+        }
+    } finally {
+        $legacyIdentity124.Dispose()
+    }
+
+    $legacyWindowStateRoot124 = Join-Path $env:APPDATA 'io.github.clash-verge-rev.clash-verge-rev'
+    $legacyWindowStateDirectoryExisted124 = Test-Path -LiteralPath $legacyWindowStateRoot124 -PathType Container
+    $legacyBaseline124 = Get-CvrLegacyState
+    if (@($legacyBaseline124.files | Where-Object { $_.present }).Count -or
+        @($legacyBaseline124.registry | Where-Object { $_.present }).Count) {
+        throw 'Refusing preexisting synthetic legacy state.'
+    }
+    $runKeyPath124 = 'Software\Microsoft\Windows\CurrentVersion\Run'
+    foreach ($hiveName in @('CurrentUser','LocalMachine')) {
+        $hive124 = [System.Enum]::Parse([Microsoft.Win32.RegistryHive], $hiveName)
+        $baseKey124 = [Microsoft.Win32.RegistryKey]::OpenBaseKey($hive124, [Microsoft.Win32.RegistryView]::Registry64)
+        try {
+            $runKey124 = $baseKey124.OpenSubKey($runKeyPath124, $false)
+            if (-not $runKey124) { throw 'Refusing to create a missing synthetic Run key.' }
+            $runKey124.Dispose()
+        } finally { $baseKey124.Dispose() }
+    }
+
+    $legacyFixture124 = $null
+    $legacyCleanupAllowed124 = $true
+    $legacyStopPass124 = $false
+    try {
+        $legacyFixture124 = New-CvrSyntheticLegacyPreimage
+        $script:legacyStateFixture = $legacyFixture124
+        $script:targetTransactionCapture124 = [PSCustomObject]@{
+            targetIdentity = [string]$targetIdentity
+            capturedAtUtc = [DateTime]::UtcNow
+            coreShouldBeRunning = [bool]$false
+            idleObservation = [ordered]@{}
+            pinnedFiles = $pinnedFiles
+            corePair = $capture.corePair
+        }
+        foreach ($property in @($operatorCaptureReceipt.idleObservation.PSObject.Properties)) {
+            $script:targetTransactionCapture124.idleObservation[[string]$property.Name] = $property.Value
+        }
+        $script:legacyPostAction124 = $null
+        $script:expectedStopException124 = $null
+        $script:innerStopException124 = $null
+        $script:restoreCalls124 = 0
+        $script:verifyCalls124 = 0
+        $transactionArguments124 = @{
+            CaptureScript = { $script:targetTransactionCapture124 }
+            ExpectedTargetIdentity = $targetIdentity
+            ExpectedPins = $expectedPins
+            ActionScript = {
+                param($capturedBaseline)
+                try {
+                    Invoke-CvrStateTransaction -Phase 'synthetic unconfirmed stop' -HelperVersion '2.5.8' -InstallDirectory (Join-Path $env:ProgramFiles 'Clash Verge') -Action {
+                        foreach ($fileIndex124 in 0..($script:legacyFixture124.state.files.Count - 1)) {
+                            $fileEntry124 = $script:legacyFixture124.state.files[$fileIndex124]
+                            $changedBytes124 = [Text.UTF8Encoding]::new($false).GetBytes(
+                                'STCVRC synthetic unconfirmed stop ' + [string]$script:legacyFixture124.fixtureId + ' file ' + [string]$fileIndex124
+                            )
+                            [IO.File]::WriteAllBytes([string]$fileEntry124.path, $changedBytes124)
+                            if ($fileIndex124 -eq 0) {
+                                $acl124 = Get-Acl -LiteralPath ([string]$fileEntry124.path) -ErrorAction Stop
+                                $sid124 = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-111111111-222222222-333333333-12401')
+                                $rule124 = [Security.AccessControl.FileSystemAccessRule]::new(
+                                    $sid124,
+                                    [Security.AccessControl.FileSystemRights]::ReadAttributes,
+                                    [Security.AccessControl.AccessControlType]::Allow
+                                )
+                                $null = $acl124.AddAccessRule($rule124)
+                                Set-Acl -LiteralPath ([string]$fileEntry124.path) -AclObject $acl124 -ErrorAction Stop
+                            }
+                        }
+                        for ($runIndex124 = 0; $runIndex124 -lt $script:legacyFixture124.state.registry.Count; $runIndex124++) {
+                            $runEntry124 = $script:legacyFixture124.state.registry[$runIndex124]
+                            Set-CvrLegacyRunValue -Hive ([string]$runEntry124.hive) -Name ([string]$runEntry124.name) -Kind ([string]$runEntry124.kind) -Data (
+                                'STCVRC-fixture-' + [string]$script:legacyFixture124.fixtureId + '-blocked-' + [string]$runIndex124
+                            )
+                        }
+                        $script:legacyPostAction124 = Get-CvrLegacyState
+                        $script:expectedStopException124 = New-CvrNativeProcessException -Role 'fixture-helper' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $true
+                        throw $script:expectedStopException124
+                    }
+                } catch {
+                    $script:innerStopException124 = $_.Exception
+                    throw
+                }
+            }
+            RestoreScript = {
+                param($capturedBaseline)
+                $script:restoreCalls124++
+                return 'unexpected restore'
+            }
+            VerifyScript = {
+                param($capturedBaseline, $restoreResult)
+                $script:verifyCalls124++
+                return [bool]$true
+            }
+        }
+        $transactionResult124 = Invoke-CvrIdleTargetTransaction @transactionArguments124
+
+        $byteChanges124 = 0
+        $aclChanges124 = 0
+        for ($fileIndex124 = 0; $fileIndex124 -lt $legacyFixture124.state.files.Count; $fileIndex124++) {
+            $beforeFile124 = $legacyFixture124.state.files[$fileIndex124]
+            $afterFile124 = $script:legacyPostAction124.files[$fileIndex124]
+            if ($beforeFile124.bytes -cne $afterFile124.bytes) { $byteChanges124++ }
+            if ($beforeFile124.sddl -cne $afterFile124.sddl) { $aclChanges124++ }
+        }
+        $runChanges124 = 0
+        for ($runIndex124 = 0; $runIndex124 -lt $legacyFixture124.state.registry.Count; $runIndex124++) {
+            $beforeRun124 = $legacyFixture124.state.registry[$runIndex124]
+            $afterRun124 = $script:legacyPostAction124.registry[$runIndex124]
+            if ($beforeRun124.kind -ceq $afterRun124.kind -and
+                -not (Test-CvrRegistryDataEqual -Expected $beforeRun124.data -Actual $afterRun124.data)) {
+                $runChanges124++
+            }
+        }
+        $actionChanged124 = ($byteChanges124 -eq 2 -and $aclChanges124 -eq 1 -and $runChanges124 -eq 4)
+        $postActionRetained124 = $false
+        try {
+            Assert-CvrLegacyState -Expected $script:legacyPostAction124 -Phase 'unconfirmed stop post-action retention'
+            $postActionRetained124 = $true
+        } catch { }
+        $typedStopPreserved124 = (
+            $script:innerStopException124 -is [Stcvrc.CvrNativeProcessException] -and
+            [object]::ReferenceEquals($script:innerStopException124, $script:expectedStopException124) -and
+            [string]$script:innerStopException124.Role -ceq 'fixture-helper' -and
+            [string]$script:innerStopException124.Reason -ceq 'tree-stop-unconfirmed' -and
+            -not [bool]$script:innerStopException124.TreeStopped
+        )
+        $outerStopSuppressed124 = (
+            $transactionResult124.ActionFailure -ceq [string]$script:expectedStopException124.Message -and
+            $transactionResult124.RestoreFailure -ceq 'Restore suppressed because native process-tree closure is unconfirmed.' -and
+            $script:restoreCalls124 -eq 0 -and
+            $script:verifyCalls124 -eq 0
+        )
+        $legacyStopPass124 = ($actionChanged124 -and $postActionRetained124 -and $typedStopPreserved124 -and $outerStopSuppressed124)
+        Write-Host ("STCVRC_CASE issue=124 case=staged-unconfirmed-stop result={0} typedPreserved={1} actionBytesChanged={2} actionAclChanged={3} actionRunValuesChanged={4} postActionRetained={5} restoreCalls={6} verifyCalls={7}" -f $(if($legacyStopPass124){'PASS'}else{'FAIL'}),$typedStopPreserved124,$byteChanges124,$aclChanges124,$runChanges124,$postActionRetained124,$script:restoreCalls124,$script:verifyCalls124)
+        if (-not $legacyStopPass124) { throw 'Staged transaction did not preserve the typed unconfirmed-stop no-write gate.' }
+    } finally {
+        $script:legacyStateFixture = $null
+        if ($legacyCleanupAllowed124) {
+            try {
+                Restore-CvrLegacyState -State $legacyBaseline124
+                Assert-CvrLegacyState -Expected $legacyBaseline124 -Phase 'typed-stop fixture cleanup'
+                if (-not $legacyWindowStateDirectoryExisted124 -and
+                    (Test-Path -LiteralPath $legacyWindowStateRoot124 -PathType Container)) {
+                    $leftoverLegacyFiles124 = @(Get-ChildItem -LiteralPath $legacyWindowStateRoot124 -Force -ErrorAction Stop)
+                    if ($leftoverLegacyFiles124.Count -ne 0) { throw 'Synthetic legacy state cleanup left unrecognized content.' }
+                    Remove-Item -LiteralPath $legacyWindowStateRoot124 -Force -ErrorAction Stop
+                }
+            } catch {
+                $cleanupType124 = $_.Exception.GetBaseException().GetType().Name
+                if ($cleanupType124 -notmatch '^[A-Za-z][A-Za-z0-9_.]{0,63}$') { $cleanupType124 = 'OtherException' }
+                Write-Host ("STCVRC_CASE issue=124 case=staged-unconfirmed-stop cleanup=FAIL type={0}" -f $cleanupType124)
+                throw 'Synthetic legacy state cleanup failed.'
+            }
+        }
+    }
+    if (-not $legacyStopPass124) { throw 'Staged typed-stop transaction behavior was not verified.' }
+
 } finally {
     if (Test-Path -LiteralPath $fixtureRoot -PathType Container) {
         Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction Stop
     }
 }
-Write-Output 'Windows public Capture/Plan/Preflight operator passed synthetic owner, service, alpha-core, stage-pin, idle, stale, drift, refusal, receipt, and cleanup checks.'
+Write-Output 'Windows public Capture/Plan/Preflight and staged typed-stop transaction checks passed with synthetic owner, service, process, state, stage-pin, rollback, and cleanup inputs.'
+) { $cleanupType124 = 'OtherException' }
+                Write-Host ("STCVRC_CASE issue=124 case=staged-unconfirmed-stop cleanup=FAIL type={0}" -f $cleanupType124)
+                throw 'Synthetic legacy state cleanup failed.'
+            }
+        }
+    }
+    if (-not $legacyStopPass124) { throw 'Staged typed-stop transaction behavior was not verified.' }
+
+} finally {
+    if (Test-Path -LiteralPath $fixtureRoot -PathType Container) {
+        Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction Stop
+    }
+}
+Write-Output 'Windows public Capture/Plan/Preflight and staged typed-stop transaction checks passed with synthetic owner, service, process, state, stage-pin, rollback, and cleanup inputs.'
