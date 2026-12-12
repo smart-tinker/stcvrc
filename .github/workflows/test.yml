@@ -546,7 +546,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'checkout of PR source failed' }
           $actual = (& git -C $source rev-parse HEAD).Trim()
           if ($LASTEXITCODE -ne 0 -or $actual -ne $env:SOURCE_SHA) { throw 'PR source SHA mismatch' }
-          foreach ($name in @('windows_native_acceptance.ps1','windows_native_waits.ps1','windows_install_update.ps1','test_windows_idle_service_state.ps1','windows_core_preimage_paths.ps1','windows_core_identity.ps1','windows_legacy_state_transaction.ps1','windows_idle_transaction.ps1','test_windows_idle_transaction.ps1','windows_ssh_fixture_cleanup.ps1','test_windows_ssh_fixture_cleanup.ps1')) {
+          foreach ($name in @('windows_native_acceptance.ps1','windows_native_waits.ps1','windows_install_update.ps1','windows_idle_service_state.ps1','test_windows_idle_service_state.ps1','windows_core_preimage_paths.ps1','windows_core_identity.ps1','windows_legacy_state_transaction.ps1','windows_idle_transaction.ps1','test_windows_idle_transaction.ps1','windows_ssh_fixture_cleanup.ps1','test_windows_ssh_fixture_cleanup.ps1')) {
             $nativeScript = Join-Path $source "tools\network-lab\$name"
             $tokens = $null
             $parseErrors = $null

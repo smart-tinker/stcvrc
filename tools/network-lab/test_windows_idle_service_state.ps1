@@ -1,4 +1,5 @@
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.ServiceProcess
 
 $installerPath = Join-Path $PSScriptRoot 'windows_install_update.ps1'
 if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
@@ -30,12 +31,20 @@ $parsedInstallFunctions = @($functionAst.FindAll({
 if ($parsedInstallFunctions.Count -ne 1) {
     throw 'Synthetic idle-service test did not isolate exactly one production install function.'
 }
+$nativeCalls = @($parsedInstallFunctions[0].FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'Invoke-CvrPinnedNativeHelper' }, $true))
+$guardCalls = @($parsedInstallFunctions[0].FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'Invoke-CvrIdleServiceActionWithStateGuard' }, $true))
+if ($nativeCalls.Count -ne 1 -or $guardCalls.Count -ne 1) { throw 'Synthetic idle-service test cannot verify the production helper boundary and state guard.' }
 . ([ScriptBlock]::Create($installFunctionText))
+$stateHelperPath = Join-Path $PSScriptRoot 'windows_idle_service_state.ps1'
+if (-not (Test-Path -LiteralPath $stateHelperPath -PathType Leaf)) { throw 'Synthetic idle-service state helper is missing.' }
+. $stateHelperPath
 
 $script:fixtureSddl = 'D:P(A;;FA;;;SY)(A;;FA;;;BA)'
 $script:helperCalls = 0
 $script:serviceReads = 0
+$script:baselineCalls = 0
 $script:helperBoundarySentinel = 'SyntheticPinnedHelperBoundaryReached'
+$script:helperMode = 'boundary'
 $script:serviceData = $null
 $script:fakeHelper = [PSCustomObject]@{ path='synthetic-helper.exe'; sha256=('a' * 64) }
 
@@ -54,6 +63,14 @@ function Invoke-CvrPinnedNativeHelper {
         [int]$CleanupTimeoutMilliseconds
     )
     $script:helperCalls++
+    if ($script:helperMode -ceq 'write-positive') {
+        $ownerKey = Get-CvrIdleServiceOwnerKey -Sid $script:fixtureSid
+        $ownerDirectory = Join-Path (Join-Path $script:serviceData 'users') $ownerKey
+        $null = New-Item -ItemType Directory -Path $ownerDirectory -Force
+        $state = [ordered]@{ core_should_be_running=$true; last_clash_config=$null; last_writer_config=$null; generation=[long]1; updated_at=[long]1 }
+        [IO.File]::WriteAllText((Join-Path $ownerDirectory 'desired-state.json'), (ConvertTo-Json -InputObject $state -Depth 8 -Compress), [System.Text.UTF8Encoding]::new($false))
+        return
+    }
     throw $script:helperBoundarySentinel
 }
 function Get-Service {
@@ -90,110 +107,112 @@ $script:serviceData = Join-Path $fixtureRoot 'service-state'
 $installDirectory = Join-Path $fixtureRoot 'install'
 $programFilesCore = Join-Path $fixtureRoot 'program-files-core.exe'
 $serviceBackup = Join-Path $fixtureRoot 'verge-mihomo.exe'
-$serviceCoreDirectory = Join-Path $script:serviceData 'cores'
-$serviceCore = Join-Path $serviceCoreDirectory 'verge-mihomo.exe'
+$serviceCore = Join-Path (Join-Path $script:serviceData 'cores') 'verge-mihomo.exe'
 $syntheticBytes = [Text.Encoding]::UTF8.GetBytes('synthetic-core-preimage')
-$unusedSddl = $script:fixtureSddl
+$script:fixtureSid = 'S-1-5-21-1357913579-2468024680-1122334455-1001'
+$script:identity = [PSCustomObject]@{ User=[PSCustomObject]@{ Value=$script:fixtureSid } }
+$script:helperMode = 'boundary'
+$script:fixtureSddl = 'D:P(A;;FA;;;SY)(A;;FA;;;BA)'
 
-try {
-    $null = New-Item -ItemType Directory -Path $fixtureRoot
-    $null = New-Item -ItemType Directory -Path $script:serviceData
-    $null = New-Item -ItemType Directory -Path $installDirectory
-    $null = New-Item -ItemType Directory -Path $serviceCoreDirectory
-    [IO.File]::WriteAllBytes($programFilesCore, $syntheticBytes)
-    [IO.File]::WriteAllBytes($serviceBackup, $syntheticBytes)
+function Reset-CvrFixtureState {
+    foreach ($entry in @(Get-ChildItem -LiteralPath $script:serviceData -Force -ErrorAction SilentlyContinue)) {
+        Remove-Item -LiteralPath $entry.FullName -Recurse -Force -ErrorAction Stop
+    }
+    $null = New-Item -ItemType Directory -Path (Join-Path $script:serviceData 'cores') -Force
     [IO.File]::WriteAllBytes($serviceCore, $syntheticBytes)
-
-    $coreSha = (Get-FileHash -LiteralPath $serviceBackup -Algorithm SHA256).Hash.ToLowerInvariant()
-    $programFilesEntry = [PSCustomObject]@{
-        path=$programFilesCore
-        sha256=$coreSha
-        sddl=$unusedSddl
-        acl=[PSCustomObject]@{}
-    }
-    $coreEntry = [PSCustomObject]@{
-        backup=$serviceBackup
-        sha256=$coreSha
-        sddl=$unusedSddl
-        acl=[PSCustomObject]@{}
-    }
-
     $script:helperCalls = 0
     $script:serviceReads = 0
-    $failureRecord = $null
-    try {
-        $null = Install-CvrIdleService -Version '2.5.8' -InstallDirectory $installDirectory -ProgramFilesEntry $programFilesEntry -CoreEntry $coreEntry -CoreShouldBeRunning $false
-    } catch {
-        $failureRecord = $_
-    }
-    if ($script:helperCalls -ne 1 -or -not $failureRecord -or
-        $failureRecord.Exception.Message -cne $script:helperBoundarySentinel) {
-        $exceptionType = if ($failureRecord -and $failureRecord.Exception) { $failureRecord.Exception.GetType().FullName } else { '' }
-        $allowedType = switch ($exceptionType) {
-            'System.Management.Automation.RuntimeException' { 'runtime'; break }
-            'System.Management.Automation.CommandNotFoundException' { 'command-not-found'; break }
-            'System.Management.Automation.ParameterBindingException' { 'parameter-binding'; break }
-            'System.Management.Automation.PSInvalidCastException' { 'invalid-cast'; break }
-            'System.IO.IOException' { 'io'; break }
-            'System.UnauthorizedAccessException' { 'access'; break }
-            default { 'other' }
-        }
-        $line = if ($failureRecord) { [int]$failureRecord.InvocationInfo.ScriptLineNumber } else { 0 }
-        $stage = if ($script:helperCalls -gt 0) { 'after-helper' } else { 'before-helper' }
-        throw "No-owner synthetic install failed; helperCalls=$($script:helperCalls) serviceReads=$($script:serviceReads) type=$allowedType line=$line stage=$stage."
-    }
-
-    $sid = 'S-1-5-21-1357913579-2468024680-1122334455-1001'
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try {
-        $ownerKey = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($sid)))).Replace('-', '').ToLowerInvariant()
-    } finally {
-        $sha.Dispose()
-    }
-    $ownerDirectory = Join-Path (Join-Path $script:serviceData 'users') $ownerKey
-    $null = New-Item -ItemType Directory -Path $ownerDirectory -Force
-    $activeOwner = [ordered]@{
-        owner_key=$ownerKey
-        identity=[ordered]@{ Windows=[ordered]@{ sid=$sid } }
+    $script:baselineCalls = 0
+    $script:helperMode = 'boundary'
+}
+function Write-CvrFixtureOwner {
+    param([string]$Sid)
+    $key = Get-CvrIdleServiceOwnerKey -Sid $Sid
+    $owner = [ordered]@{
+        owner_key=$key
+        identity=[ordered]@{ Windows=[ordered]@{ sid=$Sid } }
         app_data_root='synthetic-appdata'
         generation=[long]1
         session_token_hash=''
     }
-    $desiredState = [ordered]@{
-        core_should_be_running=$true
-        last_clash_config=$null
-        last_writer_config=$null
-        generation=[long]1
-        updated_at=[long]1
-    }
-    [IO.File]::WriteAllText((Join-Path $script:serviceData 'active-owner.json'),(ConvertTo-Json -InputObject $activeOwner -Depth 8 -Compress),[Text.Encoding]::UTF8)
-    [IO.File]::WriteAllText((Join-Path $ownerDirectory 'desired-state.json'),(ConvertTo-Json -InputObject $desiredState -Depth 8 -Compress),[Text.Encoding]::UTF8)
-
-    $script:helperCalls = 0
-    $script:serviceReads = 0
-    $failureRecord = $null
+    [IO.File]::WriteAllText((Join-Path $script:serviceData 'active-owner.json'), (ConvertTo-Json -InputObject $owner -Depth 8 -Compress), [System.Text.UTF8Encoding]::new($false))
+}
+function Write-CvrFixtureDesiredState {
+    param([bool]$ShouldRun)
+    $key = Get-CvrIdleServiceOwnerKey -Sid $script:fixtureSid
+    $ownerDirectory = Join-Path (Join-Path $script:serviceData 'users') $key
+    $null = New-Item -ItemType Directory -Path $ownerDirectory -Force
+    $desired = [ordered]@{ core_should_be_running=$ShouldRun; last_clash_config=$null; last_writer_config=$null; generation=[long]1; updated_at=[long]1 }
+    [IO.File]::WriteAllText((Join-Path $ownerDirectory 'desired-state.json'), (ConvertTo-Json -InputObject $desired -Depth 8 -Compress), [System.Text.UTF8Encoding]::new($false))
+}
+function Invoke-CvrFixtureInstall {
+    $failure = $null
     try {
         $null = Install-CvrIdleService -Version '2.5.8' -InstallDirectory $installDirectory -ProgramFilesEntry $programFilesEntry -CoreEntry $coreEntry -CoreShouldBeRunning $false
-    } catch {
-        $failureRecord = $_
+    } catch { $failure = $_ }
+    return $failure
+}
+function Assert-CvrFixtureBoundary {
+    param([string]$Case,[object]$Failure)
+    if ($script:helperCalls -ne 1 -or -not $Failure -or $Failure.Exception.Message -cne $script:helperBoundarySentinel) {
+        $line = if ($Failure) { [int]$Failure.InvocationInfo.ScriptLineNumber } else { 0 }
+        throw "Synthetic $Case failed; helperCalls=$($script:helperCalls) serviceReads=$($script:serviceReads) type=$(Get-CvrFixtureFailureType -Failure $Failure) line=$line stage=helper-boundary."
     }
-    if ($script:helperCalls -ne 1 -or -not $failureRecord -or
-        $failureRecord.Exception.Message -cne $script:helperBoundarySentinel) {
-        $exceptionType = if ($failureRecord -and $failureRecord.Exception) { $failureRecord.Exception.GetType().FullName } else { '' }
-        $allowedType = switch ($exceptionType) {
-            'System.Management.Automation.RuntimeException' { 'runtime'; break }
-            'System.Management.Automation.CommandNotFoundException' { 'command-not-found'; break }
-            'System.Management.Automation.ParameterBindingException' { 'parameter-binding'; break }
-            'System.Management.Automation.PSInvalidCastException' { 'invalid-cast'; break }
-            'System.IO.IOException' { 'io'; break }
-            'System.UnauthorizedAccessException' { 'access'; break }
-            default { 'other' }
-        }
-        $line = if ($failureRecord) { [int]$failureRecord.InvocationInfo.ScriptLineNumber } else { 0 }
-        $stage = if ($script:helperCalls -gt 0) { 'after-helper' } else { 'before-helper' }
-        throw "Positive saved-intent fixture failed; helperCalls=$($script:helperCalls) serviceReads=$($script:serviceReads) type=$allowedType line=$line stage=$stage."
+}
+function Assert-CvrFixtureBlocked {
+    param([string]$Case,[string]$ExpectedMessage,[object]$Failure)
+    if ($script:helperCalls -ne 0 -or -not $Failure -or $Failure.Exception.Message -cne $ExpectedMessage) {
+        $line = if ($Failure) { [int]$Failure.InvocationInfo.ScriptLineNumber } else { 0 }
+        throw "Synthetic $Case failed; helperCalls=$($script:helperCalls) serviceReads=$($script:serviceReads) type=$(Get-CvrFixtureFailureType -Failure $Failure) line=$line stage=before-helper."
     }
-    throw 'Expected behavioral RED: positive saved intent reached the pinned helper call.'
+}
+
+try {
+    $null = New-Item -ItemType Directory -Path $fixtureRoot
+    $null = New-Item -ItemType Directory -Path $installDirectory
+    $null = New-Item -ItemType Directory -Path (Join-Path $script:serviceData 'cores')
+    [IO.File]::WriteAllBytes($programFilesCore, $syntheticBytes)
+    [IO.File]::WriteAllBytes($serviceBackup, $syntheticBytes)
+    [IO.File]::WriteAllBytes($serviceCore, $syntheticBytes)
+    $coreSha = (Get-FileHash -LiteralPath $serviceBackup -Algorithm SHA256).Hash.ToLowerInvariant()
+    $programFilesEntry = [PSCustomObject]@{ path=$programFilesCore; sha256=$coreSha; sddl=$script:fixtureSddl; acl=[PSCustomObject]@{} }
+    $coreEntry = [PSCustomObject]@{ backup=$serviceBackup; sha256=$coreSha; sddl=$script:fixtureSddl; acl=[PSCustomObject]@{} }
+
+    Reset-CvrFixtureState
+    $failure = Invoke-CvrFixtureInstall
+    Assert-CvrFixtureBoundary -Case 'missing-default-false' -Failure $failure
+
+    Reset-CvrFixtureState
+    Write-CvrFixtureDesiredState -ShouldRun $true
+    $failure = Invoke-CvrFixtureInstall
+    Assert-CvrFixtureBlocked -Case 'expected-owner-positive-without-active-owner' -ExpectedMessage 'Idle service saved intent requests a running core.' -Failure $failure
+
+    Reset-CvrFixtureState
+    Write-CvrFixtureOwner -Sid $script:fixtureSid
+    Write-CvrFixtureDesiredState -ShouldRun $false
+    $failure = Invoke-CvrFixtureInstall
+    Assert-CvrFixtureBoundary -Case 'active-owner-explicit-false' -Failure $failure
+
+    Reset-CvrFixtureState
+    Write-CvrFixtureOwner -Sid 'S-1-5-21-1029384756-5647382910-6677889900-1002'
+    $failure = Invoke-CvrFixtureInstall
+    Assert-CvrFixtureBlocked -Case 'unknown-active-owner' -ExpectedMessage 'Idle service active owner does not match the runner.' -Failure $failure
+
+    Reset-CvrFixtureState
+    $null = New-Item -ItemType Directory -Path (Join-Path $script:serviceData 'active-owner.json')
+    $failure = Invoke-CvrFixtureInstall
+    Assert-CvrFixtureBlocked -Case 'unreadable-active-owner' -ExpectedMessage 'Idle service active owner is unreadable.' -Failure $failure
+
+    Reset-CvrFixtureState
+    $script:helperMode = 'write-positive'
+    $failure = Invoke-CvrFixtureInstall
+    if ($script:helperCalls -ne 1 -or $script:serviceReads -ne 1 -or $script:baselineCalls -ne 0 -or
+        -not $failure -or $failure.Exception.Message -cne 'Idle service saved intent requests a running core.') {
+        $line = if ($failure) { [int]$failure.InvocationInfo.ScriptLineNumber } else { 0 }
+        throw "Synthetic post-helper-positive-intent failed; helperCalls=$($script:helperCalls) serviceReads=$($script:serviceReads) baselineCalls=$($script:baselineCalls) type=$(Get-CvrFixtureFailureType -Failure $failure) line=$line stage=post-helper."
+    }
+
+    Write-Output 'PASS: positive saved intent, unknown owner, and unreadable state are refused before the helper; missing defaults and explicit false reach only the safe helper boundary; post-helper replay fails closed.'
 } finally {
     if (Test-Path -LiteralPath $fixtureRoot) {
         Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction Stop
