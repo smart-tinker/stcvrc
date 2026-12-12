@@ -1115,10 +1115,12 @@ exit ([int]$operatorExitCode)
         $operatorCaptureReceipt.corePair.service.backup`
     ) + @($operatorCaptureReceipt.rollbackState.legacyState.files | Where-Object { $_.present } | ForEach-Object { [string]$_.path })
     $issue124Before = Get-PreflightTestSnapshot -Paths $issue124Targets
-    $script:issue124ActionCalls = 0
-    $script:issue124RestoreCalls = 0
-    $script:issue124VerifyCalls = 0
-    $script:issue124ActionSnapshot = $null
+    $issue124State = @{
+        ActionCalls = 0
+        RestoreCalls = 0
+        VerifyCalls = 0
+        ActionSnapshot = $null
+    }
     $issue124RestoreMarker = Join-Path $fixtureRoot 'unexpected-issue124-restore'
     $issue124VerifyMarker = Join-Path $fixtureRoot 'unexpected-issue124-verify'
     $issue124RefreshObservation = {
@@ -1141,7 +1143,7 @@ exit ([int]$operatorExitCode)
         RefreshObservationScript = $issue124RefreshObservation
         ActionScript = {
             param($context)
-            $script:issue124ActionCalls++
+            $issue124State.ActionCalls++
             [IO.File]::WriteAllBytes($guiPath, [byte[]]@(9, 9, 9, 124))
             $acl124 = Get-Acl -LiteralPath $guiPath -ErrorAction Stop
             $sid124 = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-111111111-222222222-333333333-12401')
@@ -1152,19 +1154,19 @@ exit ([int]$operatorExitCode)
             )
             $null = $acl124.AddAccessRule($rule124)
             Set-Acl -LiteralPath $guiPath -AclObject $acl124 -ErrorAction Stop
-            $script:issue124ActionSnapshot = Get-PreflightTestSnapshot -Paths $issue124Targets
+            $issue124State.ActionSnapshot = Get-PreflightTestSnapshot -Paths $issue124Targets
             throw (New-CvrNativeProcessException -Role 'fixture-server' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $true)
         }.GetNewClosure()
         CandidateCheckScript = { return [bool]$true }
         RestoreScript = {
             param($context, $actionResult)
-            $script:issue124RestoreCalls++
+            $issue124State.RestoreCalls++
             [IO.File]::WriteAllText($issue124RestoreMarker, 'unexpected dependent restore')
             return 'unexpected-restore'
         }.GetNewClosure()
         VerifyScript = {
             param($context, $restoreResult, $actionResult)
-            $script:issue124VerifyCalls++
+            $issue124State.VerifyCalls++
             [IO.File]::WriteAllText($issue124VerifyMarker, 'unexpected dependent verify')
             return [bool]$true
         }.GetNewClosure()
@@ -1197,26 +1199,26 @@ exit ([int]$operatorExitCode)
     } finally {
         . (Join-Path $PSScriptRoot 'windows_idle_transaction.ps1')
     }
-    if ($script:issue124ActionCalls -ne 1) {
+    if ($issue124State.ActionCalls -ne 1) {
         throw 'Public issue 124 fixture failed before the action callback.'
     }
     $issue124After = Get-PreflightTestSnapshot -Paths $issue124Targets
     $issue124StatePreserved = $true
     foreach ($path in $issue124Targets) {
-        if ($script:issue124ActionSnapshot[$path].Sha256 -cne $issue124After[$path].Sha256 -or`
-            $script:issue124ActionSnapshot[$path].Sddl -cne $issue124After[$path].Sddl) { $issue124StatePreserved = $false }
+        if ($issue124State.ActionSnapshot[$path].Sha256 -cne $issue124After[$path].Sha256 -or`
+            $issue124State.ActionSnapshot[$path].Sddl -cne $issue124After[$path].Sddl) { $issue124StatePreserved = $false }
     }
     $issue124RestoreMarkerExists = Test-Path -LiteralPath $issue124RestoreMarker
     $issue124VerifyMarkerExists = Test-Path -LiteralPath $issue124VerifyMarker
     $issue124SentinelChanged = (`
-        $script:issue124ActionSnapshot[$guiPath].Sha256 -cne $issue124Before[$guiPath].Sha256 -and`
-        $script:issue124ActionSnapshot[$guiPath].Sddl -cne $issue124Before[$guiPath].Sddl`
+        $issue124State.ActionSnapshot[$guiPath].Sha256 -cne $issue124Before[$guiPath].Sha256 -and`
+        $issue124State.ActionSnapshot[$guiPath].Sddl -cne $issue124Before[$guiPath].Sddl`
     )
     $issue124ErrorType = if ($issue124CallError) { $issue124CallError.GetBaseException().GetType().Name } else { $null }
     $issue124Summary = 'status={0} actionType={1} callError={2} restoreCalls={3} verifyCalls={4} restoreMarker={5} verifyMarker={6} sentinelChanged={7} statePreserved={8}' -f`
         $(if ($issue124Result) { $issue124Result.status } else { '<no-result>' }),`
         $(if ($issue124Result) { $issue124Result.actionErrorType } else { '<none>' }),`
-        $issue124ErrorType,$script:issue124RestoreCalls,$script:issue124VerifyCalls,$issue124RestoreMarkerExists,$issue124VerifyMarkerExists,$issue124SentinelChanged,$issue124StatePreserved
+        $issue124ErrorType,$issue124State.RestoreCalls,$issue124State.VerifyCalls,$issue124RestoreMarkerExists,$issue124VerifyMarkerExists,$issue124SentinelChanged,$issue124StatePreserved
     Write-Host ('Issue 124 public transaction fixture: ' + $issue124Summary)
     try {
         Assert-PreflightTest (`
@@ -1224,8 +1226,8 @@ exit ([int]$operatorExitCode)
             $issue124Result.status -ceq 'RESTORE_FAILED' -and`
             $issue124Result.actionErrorType -ceq 'CvrNativeProcessException' -and`
             $issue124Result.actionFailurePhase -ceq 'action' -and`
-            $script:issue124RestoreCalls -eq 0 -and`
-            $script:issue124VerifyCalls -eq 0 -and`
+            $issue124State.RestoreCalls -eq 0 -and`
+            $issue124State.VerifyCalls -eq 0 -and`
             -not $issue124RestoreMarkerExists -and`
             -not $issue124VerifyMarkerExists -and`
             $issue124SentinelChanged -and`
