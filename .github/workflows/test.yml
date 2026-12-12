@@ -1221,6 +1221,7 @@ jobs:
           assert stage_record["archive"]["sha256"] == digest(stage_archive)
           assert stage_record["archive"]["size"] == stage_archive.stat().st_size
           assert stage_record["core"]["sha256"] == core["sha256"] == native_sha
+          assert stage_record["core"]["size"] == core["size"]
           assert stage_record["releaseTag"] == tag
           assert stage_record["sourceManifest"]["path"] == "source-manifest.json"
           assert re.fullmatch(r"[0-9a-f]{64}", stage_record["sourceManifest"]["sha256"])
@@ -1290,17 +1291,17 @@ jobs:
               for path in source_files:
                   assert sources[path] == by_path[path]
                   assert digest(recipe / path) == sources[path]["sha256"]
-              core = stage_record["core"]
-              assert by_path[core["path"]] == {"path": core["path"], "sha256": core["sha256"], "size": core["size"]}
+              stage_core = stage_record["core"]
+              assert by_path[stage_core["path"]] == {"path": stage_core["path"], "sha256": stage_core["sha256"], "size": stage_core["size"]}
               for version in ("2.5.8", "2.5.10"):
                   helper = helpers_by_version[version]
                   release = releases[version]
                   pin = release["serviceInstallHelperProvenance"]
-                  tag, commit = expected_ipc[version]
+                  ipc_tag, commit = expected_ipc[version]
                   helper_path = f"payload/cvr-{version}/clash-verge-service-install.exe"
                   service_path = f"payload/cvr-{version}/clash-verge-service.exe"
                   assert pin["repository"] == "clash-verge-rev/clash-verge-service-ipc"
-                  assert (pin["tag"], pin["sourceCommit"]) == (tag, commit)
+                  assert (pin["tag"], pin["sourceCommit"]) == (ipc_tag, commit)
                   assert helper["version"] == version and helper["path"] == helper_path
                   assert helper["sha256"] == release["serviceInstallHelperSha256"] == pin["helper"]["sha256"]
                   assert helper["size"] == pin["helper"]["size"]
@@ -1332,7 +1333,8 @@ jobs:
               assert license["sourceCommit"] == license_pin["sourceCommit"] == releases["2.5.10"]["serviceInstallHelperProvenance"]["sourceCommit"]
               assert license["sourceSha256"] == license_pin["sourceSha256"]
               assert license["sha256"] == license_pin["archiveSha256"]
-              assert license["archive"]["sha256"] == license_pin["archiveSha256"]
+              update_ipc_asset = releases["2.5.10"]["serviceInstallHelperProvenance"]["asset"]
+              assert license["archive"] == update_ipc_asset
               data = stage_zip.read(license["path"])
               assert hashlib.sha256(data).hexdigest() == license["sha256"]
               assert hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest() == license["sourceSha256"]

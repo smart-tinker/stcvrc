@@ -819,6 +819,10 @@ class CIContractTests(unittest.TestCase):
         self.assertNotIn("GITHUB_TOKEN", manifest_fixture)
         self.assertNotIn("gh release", manifest_fixture.lower())
         self.assertIn("Swapped Service IPC archive digest was accepted", manifest_fixture)
+        self.assertIn("timeout=30", manifest_fixture)
+        self.assertIn('ipc_tag, commit = expected_ipc[version]', assembly)
+        self.assertIn('assert license["archive"] == update_ipc_asset', assembly)
+        self.assertNotIn('core = stage_record["core"]', assembly)
         self.assertIn("tools/network-lab/windows_idle_capture_operator.ps1", stage_fixture)
         self.assertIn("blocked until #86 provides", packager)
         assembly = workflow.split("\n  assemble-draft-rc:\n", 1)[1].split(

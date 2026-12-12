@@ -80,15 +80,19 @@ def run_generator(script_path, root, recipe, source_root, source_sha, core_sha, 
         "NATIVE_CORE_SHA256": core_sha,
         "NATIVE_WASM_SHA256": wasm_sha,
     })
-    return subprocess.run(
-        [sys.executable, str(script_path), str(root), str(recipe), RELEASE_TAG],
-        cwd=source_root,
-        env=environment,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
+    try:
+        return subprocess.run(
+            [sys.executable, str(script_path), str(root), str(recipe), RELEASE_TAG],
+            cwd=source_root,
+            env=environment,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        raise SystemExit("Synthetic RC11 manifest generator exceeded its 30-second bound.")
 
 def verify_positive(root, source_sha, inputs):
     output = root / "output"
