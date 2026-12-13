@@ -1088,7 +1088,7 @@ function Get-CvrNativeGuardFixtureOutcome {
 }
 
 function Write-CvrNativeGuardFixtureResult {
-    param([Parameter(Mandatory)][string]$CaseName,[Parameter(Mandatory)][object]$Observed,[Parameter(Mandatory)][ValidateSet('accepted','expected-refusal')][string]$ExpectedOutcome,[Parameter(Mandatory)][Collections.Generic.List[string]]$Failures)
+    param([Parameter(Mandatory)][string]$CaseName,[Parameter(Mandatory)][object]$Observed,[Parameter(Mandatory)][ValidateSet('accepted','expected-refusal')][string]$ExpectedOutcome,[Parameter(Mandatory)][AllowEmptyCollection()][Collections.Generic.List[string]]$Failures)
     $status = if ([string]$Observed.Outcome -ceq $ExpectedOutcome) { 'pass' } else { 'fail' }
     Write-Host "STCVRC_REPLAY_FIXTURE stage=service-intent-guard case=$CaseName outcome=$($Observed.Outcome) exception=$($Observed.ExceptionClass) result=$status"
     if ($status -ceq 'fail') { $Failures.Add($CaseName) }
