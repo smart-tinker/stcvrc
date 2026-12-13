@@ -63,9 +63,9 @@ jobs:
               printf 'Exact fixture checkout refused expected=%s actual=%s\n' "$expected_sha" "$actual_sha" >&2
               return 1
             fi
+            printf 'Verified exact fixture SHA: %s\n' "$actual_sha"
           }
           fetch_exact_fixture "$GITHUB_WORKSPACE/fixture" "$FIXTURE_SHA"
-          printf 'Fixture commit: %s\n' "$FIXTURE_SHA"
 
       - name: Verify inputs, build the pinned candidate and test loopback failover
         run: bash "$GITHUB_WORKSPACE/fixture/tools/network-lab/ci.sh"

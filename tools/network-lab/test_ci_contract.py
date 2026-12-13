@@ -1,6 +1,9 @@
 import json
 import pathlib
 import re
+import shutil
+import subprocess
+import textwrap
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -749,38 +752,117 @@ class CIContractTests(unittest.TestCase):
 
     def test_pr_sources_are_checked_against_event_sha_before_checkout(self):
         source = WORKFLOWS["test.yml"]
-        self.assertIn("PR_NUMBER: " + "$" + "{{ github.event.pull_request.number || '' }}", source)
-        self.assertIn('[[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]', source)
-        self.assertIn('origin "$expected_sha"', source)
-        self.assertIn('refs/pull/$PR_NUMBER/head', source)
-        self.assertIn('if [[ "$fetched_sha" != "$expected_sha" ]]', source)
-        self.assertIn('checkout --quiet --detach "$expected_sha"', source)
-        self.assertLess(
-            source.index('if [[ "$fetched_sha" != "$expected_sha" ]]'),
-            source.index('checkout --quiet --detach "$expected_sha"'),
-        )
-        self.assertIn("actual=unknown", source)
-        self.assertIn("if ($env:SOURCE_SHA -notmatch '^[0-9a-f]{40}$')", source)
-        self.assertIn("if ($fetchedSha -cne $env:SOURCE_SHA)", source)
-        self.assertIn("checkout --quiet --detach $env:SOURCE_SHA", source)
-        self.assertLess(
-            source.index("if ($fetchedSha -cne $env:SOURCE_SHA)"),
-            source.index("checkout --quiet --detach $env:SOURCE_SHA"),
-        )
+        pr_number_binding = "PR_NUMBER: " + "$" + "{{ github.event.pull_request.number || '' }}"
+        self.assertEqual(5, source.count(pr_number_binding))
         self.assertNotIn("SOURCE_REF", source)
 
+        helper_pattern = r"(?ms)^          fetch_exact_sha\(\) \{
+.*?^          \}
+"
+        helpers = re.findall(helper_pattern, source)
+        self.assertEqual(4, len(helpers))
+        helpers = [textwrap.dedent(helper) for helper in helpers]
+        self.assertEqual(1, len(set(helpers)))
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("Bash acquisition behavior is exercised by Linux CI.")
+        expected_sha = "a" * 40
+        mock_git = r"""git() {
+            local call=" $* "
+            if [[ "$call" == *" fetch "* ]]; then
+                if [[ "$call" == *"$EXPECTED_SHA"* ]]; then
+                    events="$events direct"
+                    return 1
+                fi
+                if [[ "$call" == *"refs/pull/$PR_NUMBER/head"* ]]; then
+                    events="$events fallback"
+                    return 0
+                fi
+            fi
+            if [[ "$call" == *" rev-parse FETCH_HEAD "* ]]; then
+                printf '%s
+' "$EXPECTED_SHA"
+                return 0
+            fi
+            if [[ "$call" == *" checkout "* ]]; then
+                events="$events checkout"
+                return 0
+            fi
+            if [[ "$call" == *" rev-parse HEAD "* ]]; then
+                printf '%s
+' "$EXPECTED_SHA"
+                return 0
+            fi
+            return 99
+        }"""
+        for index, helper in enumerate(helpers):
+            with self.subTest(bash_source_block=index):
+                fetch_head_check = helper.index('[[ "$fetched_sha" == "$expected_sha" ]]')
+                checkout = helper.index('checkout --quiet --detach "$expected_sha"')
+                head_read = helper.index("rev-parse HEAD")
+                head_check = helper.index('[[ "$actual_sha" == "$expected_sha" ]]')
+                self.assertLess(fetch_head_check, checkout)
+                self.assertLess(checkout, head_read)
+                self.assertLess(head_read, head_check)
+                script = "
+".join((
+                    "set -euo pipefail",
+                    f"EXPECTED_SHA={expected_sha}",
+                    "PR_NUMBER=148",
+                    "events=''",
+                    mock_git,
+                    helper,
+                    'fetch_exact_sha /fixture "$EXPECTED_SHA" true',
+                    'printf "%s\n" "$events"',
+                ))
+                result = subprocess.run([bash, "-c", script], text=True, capture_output=True)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertIn(f"Verified exact source SHA: {expected_sha}", result.stdout)
+                self.assertEqual("direct fallback checkout", result.stdout.strip().splitlines()[-1])
+
+        stage_job = source.split("
+  rc11-stage-contract:
+", 1)[1].split(
+            "
+  cvr-2-5-10-package:
+", 1
+        )[0]
+        self.assertIn("if ($env:SOURCE_SHA -notmatch '^[0-9a-f]{40}$')", stage_job)
+        self.assertIn("function Invoke-GitQuiet", stage_job)
+        self.assertIn("2>$null", stage_job)
+        direct_fetch = stage_job.index("$fetchResult = Invoke-GitQuiet -GitArguments $fetchArgs")
+        fallback_fetch = stage_job.index('"refs/pull/')
+        fetch_failure = stage_job.index('if ($fetchResult.ExitCode -ne 0) { throw')
+        fetch_head_read = stage_job.index("$fetchHeadResult = Invoke-GitQuiet")
+        fetch_head_check = stage_job.index("if ($fetchHeadResult.ExitCode -ne 0 -or $fetchedSha -cne $env:SOURCE_SHA)")
+        checkout = stage_job.index("$checkoutResult = Invoke-GitQuiet")
+        actual_head_read = stage_job.index("$headResult = Invoke-GitQuiet")
+        actual_head_check = stage_job.index("if ($checkoutResult.ExitCode -ne 0 -or $headResult.ExitCode -ne 0 -or $actual -cne $env:SOURCE_SHA)")
+        verified = stage_job.index('Write-Host "Verified exact source SHA: $actual"')
+        self.assertLess(direct_fetch, fallback_fetch)
+        self.assertLess(fallback_fetch, fetch_failure)
+        self.assertLess(fetch_failure, fetch_head_read)
+        self.assertLess(fetch_head_read, fetch_head_check)
+        self.assertLess(fetch_head_check, checkout)
+        self.assertLess(checkout, actual_head_read)
+        self.assertLess(actual_head_read, actual_head_check)
+        self.assertLess(actual_head_check, verified)
+
         lab = WORKFLOW
-        self.assertIn("FIXTURE_PR_NUMBER: " + "$" + "{{ github.event.pull_request.number || '' }}", lab)
+        fixture_binding = "FIXTURE_PR_NUMBER: " + "$" + "{{ github.event.pull_request.number || '' }}"
+        self.assertIn(fixture_binding, lab)
         self.assertIn('[[ "$FIXTURE_SHA" =~ ^[0-9a-f]{40}$ ]]', lab)
-        self.assertIn('origin "$expected_sha"', lab)
         self.assertIn('refs/pull/$FIXTURE_PR_NUMBER/head', lab)
-        self.assertIn('if [[ "$fetched_sha" != "$expected_sha" ]]', lab)
-        self.assertIn('checkout --quiet --detach "$expected_sha"', lab)
-        self.assertLess(
-            lab.index('if [[ "$fetched_sha" != "$expected_sha" ]]'),
-            lab.index('checkout --quiet --detach "$expected_sha"'),
+        fixture_helper_match = re.search(
+            r"(?ms)^          fetch_exact_fixture\(\) \{
+.*?^          \}
+", lab
         )
-        self.assertIn("actual=unknown", lab)
+        self.assertIsNotNone(fixture_helper_match)
+        fixture_helper = fixture_helper_match.group(0)
+        self.assertLess(fixture_helper.index("rev-parse FETCH_HEAD"), fixture_helper.index("checkout --quiet --detach"))
+        self.assertLess(fixture_helper.index("checkout --quiet --detach"), fixture_helper.index("rev-parse HEAD"))
+        self.assertIn('Verified exact fixture SHA: %s', fixture_helper)
         self.assertNotIn("FIXTURE_REF", lab)
 
     def test_codeql_scans_fork_prs_without_uploading_fork_results(self):
@@ -828,7 +910,7 @@ class CIContractTests(unittest.TestCase):
             "\n  cvr-2-5-10-package:\n", 1
         )[0]
         self.assertIn("SOURCE_SHA", stage_job)
-        self.assertIn("$actual -ne $env:SOURCE_SHA", stage_job)
+        self.assertIn("$actual -cne $env:SOURCE_SHA", stage_job)
         self.assertIn("test_rc11_stage_manifest.ps1", stage_job)
         self.assertNotIn("upload-artifact", stage_job)
         self.assertNotIn("actions/cache", stage_job)
