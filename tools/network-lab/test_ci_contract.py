@@ -747,14 +747,41 @@ class CIContractTests(unittest.TestCase):
                     f"{name} skips fork pull requests",
                 )
 
-    def test_fork_pull_requests_fetch_the_exact_base_repo_pr_ref(self):
+    def test_pr_sources_are_checked_against_event_sha_before_checkout(self):
         source = WORKFLOWS["test.yml"]
-        self.assertIn("refs/pull/{0}/head", source)
-        self.assertIn("SOURCE_REF", source)
-        self.assertIn('\"$SOURCE_REF\"', source)
-        self.assertIn("refs/pull/{0}/head", WORKFLOW)
-        self.assertIn("FIXTURE_REF", WORKFLOW)
-        self.assertIn('\"$FIXTURE_REF\"', WORKFLOW)
+        self.assertIn("PR_NUMBER: " + "$" + "{{ github.event.pull_request.number || '' }}", source)
+        self.assertIn('[[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]', source)
+        self.assertIn('origin "$expected_sha"', source)
+        self.assertIn('refs/pull/$PR_NUMBER/head', source)
+        self.assertIn('if [[ "$fetched_sha" != "$expected_sha" ]]', source)
+        self.assertIn('checkout --quiet --detach "$expected_sha"', source)
+        self.assertLess(
+            source.index('if [[ "$fetched_sha" != "$expected_sha" ]]'),
+            source.index('checkout --quiet --detach "$expected_sha"'),
+        )
+        self.assertIn("actual=unknown", source)
+        self.assertIn("if ($env:SOURCE_SHA -notmatch '^[0-9a-f]{40}$')", source)
+        self.assertIn("if ($fetchedSha -cne $env:SOURCE_SHA)", source)
+        self.assertIn("checkout --quiet --detach $env:SOURCE_SHA", source)
+        self.assertLess(
+            source.index("if ($fetchedSha -cne $env:SOURCE_SHA)"),
+            source.index("checkout --quiet --detach $env:SOURCE_SHA"),
+        )
+        self.assertNotIn("SOURCE_REF", source)
+
+        lab = WORKFLOW
+        self.assertIn("FIXTURE_PR_NUMBER: " + "$" + "{{ github.event.pull_request.number || '' }}", lab)
+        self.assertIn('[[ "$FIXTURE_SHA" =~ ^[0-9a-f]{40}$ ]]', lab)
+        self.assertIn('origin "$expected_sha"', lab)
+        self.assertIn('refs/pull/$FIXTURE_PR_NUMBER/head', lab)
+        self.assertIn('if [[ "$fetched_sha" != "$expected_sha" ]]', lab)
+        self.assertIn('checkout --quiet --detach "$expected_sha"', lab)
+        self.assertLess(
+            lab.index('if [[ "$fetched_sha" != "$expected_sha" ]]'),
+            lab.index('checkout --quiet --detach "$expected_sha"'),
+        )
+        self.assertIn("actual=unknown", lab)
+        self.assertNotIn("FIXTURE_REF", lab)
 
     def test_codeql_scans_fork_prs_without_uploading_fork_results(self):
         codeql = WORKFLOWS["codeql.yml"]
