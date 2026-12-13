@@ -1774,6 +1774,24 @@ exit ([int]$operatorExitCode)
     $null = Assert-CvrIdleCaptureAcl -Path $operatorCaptureDirectory -Directory
     $null = Assert-CvrIdleCaptureAcl -Path $operatorCaptureReceiptPath
     $operatorCaptureReceipt = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($operatorCaptureReceiptPath, [Text.UTF8Encoding]::new($false, $true))) -ErrorAction Stop
+    $issue136Failures = [Collections.Generic.List[string]]::new()
+    $intentCaptureProperty136 = $operatorCaptureReceipt.rollbackState.PSObject.Properties['serviceIntent']
+    $intentCaptureBound136 = $false
+    if ($intentCaptureProperty136 -and $intentCaptureProperty136.Value -is [System.Management.Automation.PSCustomObject]) {
+        $intentCapture136 = $intentCaptureProperty136.Value
+        $intentCaptureBound136 = (
+            [string]$intentCapture136.ownerSid -ceq $script:issue136OwnerSid -and
+            $intentCapture136.activeOwnerPresent -is [bool] -and [bool]$intentCapture136.activeOwnerPresent -and
+            $intentCapture136.desiredStatePresent -is [bool] -and [bool]$intentCapture136.desiredStatePresent -and
+            $intentCapture136.coreShouldBeRunning -is [bool] -and -not [bool]$intentCapture136.coreShouldBeRunning -and
+            [string]$intentCapture136.activeOwnerSha256 -cmatch '^[0-9a-f]{64}$' -and
+            [string]$intentCapture136.desiredStateSha256 -cmatch '^[0-9a-f]{64}$' -and
+            -not $intentCapture136.PSObject.Properties['activeOwner'] -and
+            -not $intentCapture136.PSObject.Properties['desiredState']
+        )
+    }
+    Write-Host ('STCVRC_CASE issue=136 case=capture-owner-intent-binding result={0}' -f $(if ($intentCaptureBound136) { 'PASS' } else { 'FAIL' }))
+    if (-not $intentCaptureBound136) { $issue136Failures.Add('capture-owner-intent-binding') }
     Assert-PreflightTest (
         [string]$operatorCaptureReceipt.packageStageBinding.sourceManifestSha256 -ceq $manifestSha256 -and
         [string]$operatorCaptureReceipt.idleObservation.ServiceStatus -ceq 'Running' -and
@@ -1799,6 +1817,55 @@ exit ([int]$operatorExitCode)
         Document = $validOperatorResult
     }
     Assert-PreflightReceipt -Invocation $operatorPreflightInvocation -ExpectedResult 'PASS' -ExpectedExitCode 0 -ExpectedChildExitCode 0 -ExpectedTimedOut $false -StageRoot $stageRoot
+
+    # Issue 136: a persisted positive core intent refuses public Capture before creating handoff output.
+    $issue136PositiveBaseline = [byte[]]$script:issue136DesiredStateBaseline
+    try {
+        Write-CvrIdleServiceIntentFixture -CoreShouldBeRunning $true -DesiredGeneration 2
+        $issue136PositiveScenario = New-CaptureOperatorScenario
+        $issue136CoreProcessCount = @($issue136PositiveScenario.Processes | Where-Object { [string]$_.Name -match 'verge-mihomo' }).Count
+        $issue136PositiveStateBefore = Get-PreflightTestSnapshot -Paths @($issue136ActiveOwnerPath,$issue136DesiredStatePath)
+        $issue136PositiveOutputsBefore = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
+        $issue136PositiveInvocation = Invoke-CaptureOperatorScenario -Name 'positive-service-intent-no-core' -Scenario $issue136PositiveScenario
+        $issue136PositiveOutputsAfter = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
+        $issue136PositiveStateAfter = Get-PreflightTestSnapshot -Paths @($issue136ActiveOwnerPath,$issue136DesiredStatePath)
+        $issue136PositiveDocument = $issue136PositiveInvocation.Document
+        $issue136PositiveStatus = if ($issue136PositiveDocument -and [string]$issue136PositiveDocument.status -match '^(COMPLETE|REFUSED|INCOMPLETE)$') { [string]$issue136PositiveDocument.status } else { 'missing' }
+        $issue136PositiveReason = if ($issue136PositiveDocument -and [string]$issue136PositiveDocument.reason -match '^[a-z][a-z0-9-]{0,63}$') { [string]$issue136PositiveDocument.reason } else { 'unknown' }
+        $issue136PositiveStatePreserved = (
+            $issue136PositiveStateBefore[$issue136ActiveOwnerPath].Sha256 -ceq $issue136PositiveStateAfter[$issue136ActiveOwnerPath].Sha256 -and
+            $issue136PositiveStateBefore[$issue136ActiveOwnerPath].Sddl -ceq $issue136PositiveStateAfter[$issue136ActiveOwnerPath].Sddl -and
+            $issue136PositiveStateBefore[$issue136DesiredStatePath].Sha256 -ceq $issue136PositiveStateAfter[$issue136DesiredStatePath].Sha256 -and
+            $issue136PositiveStateBefore[$issue136DesiredStatePath].Sddl -ceq $issue136PositiveStateAfter[$issue136DesiredStatePath].Sddl
+        )
+        $issue136PositiveNoOutput = (
+            $issue136PositiveOutputsBefore.Capture -eq $issue136PositiveOutputsAfter.Capture -and
+            $issue136PositiveOutputsBefore.Plan -eq $issue136PositiveOutputsAfter.Plan -and
+            $issue136PositiveOutputsBefore.Preflight -eq $issue136PositiveOutputsAfter.Preflight
+        )
+        $issue136PositiveAudit = Get-CaptureOperatorPublicAudit -StdOut $issue136PositiveInvocation.StdOut -StdErr $issue136PositiveInvocation.StdErr -ExpectedStatus 'REFUSED' -ProtectedValues @(
+            $stageRoot,$seedPath,$targetIdentity,$script:issue136OwnerSid,$script:issue136OwnerKey,
+            $script:issue136StateRoot,$script:issue136ActiveOwnerPath,$script:issue136DesiredStatePath
+        )
+        $issue136PositiveBlocked = (
+            $issue136CoreProcessCount -eq 0 -and
+            $issue136PositiveStatus -ceq 'REFUSED' -and
+            $issue136PositiveReason -ceq 'not-idle' -and
+            $issue136PositiveNoOutput -and $issue136PositiveStatePreserved -and
+            $issue136PositiveAudit.singleJsonRecord -and
+            -not $issue136PositiveAudit.protectedValueFound -and
+            -not $issue136PositiveAudit.pidFieldPresent
+        )
+        Write-Host ('STCVRC_CASE issue=136 case=no-core-positive-intent result={0} coreProcesses={1} status={2} reason={3} noOutput={4} statePreserved={5} redacted={6}' -f
+            $(if ($issue136PositiveBlocked) { 'PASS' } else { 'FAIL' }),
+            $issue136CoreProcessCount,$issue136PositiveStatus,$issue136PositiveReason,
+            $issue136PositiveNoOutput,$issue136PositiveStatePreserved,
+            (-not $issue136PositiveAudit.protectedValueFound -and -not $issue136PositiveAudit.pidFieldPresent)
+        )
+        if (-not $issue136PositiveBlocked) { $issue136Failures.Add('no-core-positive-intent') }
+    } finally {
+        [IO.File]::WriteAllBytes($script:issue136DesiredStatePath,$issue136PositiveBaseline)
+    }
 
     $wrongRootBefore = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
     $wrongRoot = Invoke-CaptureOperatorTestCommand -BootstrapPath $bootstrapPath -OperatorPath $operatorPath -StageRoot $fixtureRoot -ManifestSha256 $manifestSha256 -RequestPath $seedPath -ScenarioPath (Save-CaptureOperatorScenario -Name 'wrong-stage-root' -Scenario (New-CaptureOperatorScenario)) -TimeoutSeconds 30
@@ -2209,6 +2276,60 @@ exit ([int]$operatorExitCode)
         }
     }
     $captureAssertFunction = 'Function:\Assert-CvrIdleTargetCapture'
+    # A false-to-false desired-state generation change after Capture must block the live handoff before Action.
+    $issue136DriftState = @{ ActionCalls=0; RestoreCalls=0; VerifyCalls=0 }
+    $issue136DriftBaseline = [byte[]]$script:issue136DesiredStateBaseline
+    try {
+        Write-CvrIdleServiceIntentFixture -CoreShouldBeRunning $false -DesiredGeneration 2
+        $issue136DriftBefore = Get-PreflightTestSnapshot -Paths $issue124Targets
+        $issue136DriftTransaction = @{}
+        foreach ($key in $issue124Transaction.Keys) { $issue136DriftTransaction[$key] = $issue124Transaction[$key] }
+        $issue136DriftTransaction.CallbackFunctionOverrides = @{}
+        $issue136DriftTransaction.RuntimeFunctionOverrides = @{}
+        $issue136DriftTransaction.CallbackState = $issue136DriftState
+        $issue136DriftTransaction.ActionScript = {
+            param($context)
+            $issue136DriftState.ActionCalls++
+            return [PSCustomObject]@{ result='unexpected-action' }
+        }.GetNewClosure()
+        $issue136DriftTransaction.RestoreScript = {
+            param($context,$actionResult)
+            $issue136DriftState.RestoreCalls++
+            return 'unexpected-restore'
+        }.GetNewClosure()
+        $issue136DriftTransaction.VerifyScript = {
+            param($context,$restoreResult,$actionResult)
+            $issue136DriftState.VerifyCalls++
+            return [bool]$true
+        }.GetNewClosure()
+        $issue136DriftResult = $null
+        $issue136DriftError = $null
+        try {
+            $issue136DriftResult = Invoke-PreflightTransactionInStageScope -Transaction $issue136DriftTransaction -StagedNetworkLabRoot $networkLabStageRoot
+        } catch { $issue136DriftError = $_.Exception.GetBaseException() }
+        $issue136DriftReason = if ($issue136DriftError -and [string]$issue136DriftError.Message -ceq 'Idle service desired state changed since Capture.') { 'service-state-drift' } elseif ($issue136DriftError) { 'unexpected' } else { 'none' }
+        $issue136DriftAfter = Get-PreflightTestSnapshot -Paths $issue124Targets
+        $issue136DriftStatePreserved = $true
+        foreach ($path in $issue124Targets) {
+            if ($issue136DriftBefore[$path].Sha256 -cne $issue136DriftAfter[$path].Sha256 -or
+                $issue136DriftBefore[$path].Sddl -cne $issue136DriftAfter[$path].Sddl) { $issue136DriftStatePreserved = $false }
+        }
+        $issue136DriftBlocked = (
+            $issue136DriftReason -ceq 'service-state-drift' -and
+            $issue136DriftState.ActionCalls -eq 0 -and
+            $issue136DriftState.RestoreCalls -eq 0 -and
+            $issue136DriftState.VerifyCalls -eq 0 -and
+            $issue136DriftStatePreserved
+        )
+        Write-Host ('STCVRC_CASE issue=136 case=false-intent-preflight-drift result={0} actionCalls={1} restoreCalls={2} verifyCalls={3} statePreserved={4} reason={5}' -f
+            $(if ($issue136DriftBlocked) { 'PASS' } else { 'FAIL' }),
+            $issue136DriftState.ActionCalls,$issue136DriftState.RestoreCalls,$issue136DriftState.VerifyCalls,
+            $issue136DriftStatePreserved,$issue136DriftReason
+        )
+        if (-not $issue136DriftBlocked) { $issue136Failures.Add('false-intent-preflight-drift') }
+    } finally {
+        [IO.File]::WriteAllBytes($script:issue136DesiredStatePath,$issue136DriftBaseline)
+    }
     if (-not (Test-Path -LiteralPath $captureAssertFunction)) { throw 'Scope fixture could not find the shared capture assertion.' }
     Remove-Item -LiteralPath $captureAssertFunction -ErrorAction Stop
     $issue124Result = $null
@@ -3031,126 +3152,6 @@ exit ([int]$operatorExitCode)
     }
     if (-not $legacyStopPass124) { throw 'Staged typed-stop transaction behavior was not verified.' }
 
-    # Issue 136: the public Capture and staged transaction must bind persisted owner intent.
-    $issue136Failures = [Collections.Generic.List[string]]::new()
-    $intentCaptureProperty = $operatorCaptureReceipt.rollbackState.PSObject.Properties['serviceIntent']
-    $intentCaptureBound = $false
-    if ($intentCaptureProperty -and $intentCaptureProperty.Value -is [System.Management.Automation.PSCustomObject]) {
-        $intentCapture = $intentCaptureProperty.Value
-        $intentCaptureBound = (
-            [string]$intentCapture.ownerSid -ceq $script:issue136OwnerSid -and
-            $intentCapture.activeOwnerPresent -is [bool] -and [bool]$intentCapture.activeOwnerPresent -and
-            $intentCapture.desiredStatePresent -is [bool] -and [bool]$intentCapture.desiredStatePresent -and
-            $intentCapture.coreShouldBeRunning -is [bool] -and -not [bool]$intentCapture.coreShouldBeRunning -and
-            [string]$intentCapture.activeOwnerSha256 -match '^[0-9a-f]{64}$' -and
-            [string]$intentCapture.desiredStateSha256 -match '^[0-9a-f]{64}$' -and
-            -not $intentCapture.PSObject.Properties['activeOwner'] -and
-            -not $intentCapture.PSObject.Properties['desiredState']
-        )
-    }
-    Write-Host ('STCVRC_CASE issue=136 case=capture-owner-intent-binding result={0}' -f $(if ($intentCaptureBound) { 'PASS' } else { 'FAIL' }))
-    if (-not $intentCaptureBound) { $issue136Failures.Add('capture-owner-intent-binding') }
-
-    $issue136DriftState = @{ ActionCalls=0; RestoreCalls=0; VerifyCalls=0 }
-    $issue136DesiredBaseline = [byte[]]$script:issue136DesiredStateBaseline
-    try {
-        Write-CvrIdleServiceIntentFixture -CoreShouldBeRunning $false -DesiredGeneration 2
-        $issue136DriftBefore = Get-PreflightTestSnapshot -Paths $issue124Targets
-        $issue136DriftTransaction = @{}
-        foreach ($key in $issue124Transaction.Keys) { $issue136DriftTransaction[$key] = $issue124Transaction[$key] }
-        $issue136DriftTransaction.CallbackFunctionOverrides = @{}
-        $issue136DriftTransaction.RuntimeFunctionOverrides = @{}
-        $issue136DriftTransaction.CallbackState = $issue136DriftState
-        $issue136DriftTransaction.ActionScript = {
-            param($context)
-            $issue136DriftState.ActionCalls++
-            return [PSCustomObject]@{ result='unexpected-action' }
-        }.GetNewClosure()
-        $issue136DriftTransaction.RestoreScript = {
-            param($context,$actionResult)
-            $issue136DriftState.RestoreCalls++
-            return 'unexpected-restore'
-        }.GetNewClosure()
-        $issue136DriftTransaction.VerifyScript = {
-            param($context,$restoreResult,$actionResult)
-            $issue136DriftState.VerifyCalls++
-            return [bool]$true
-        }.GetNewClosure()
-        $issue136DriftResult = $null
-        $issue136DriftError = $null
-        try {
-            $issue136DriftResult = Invoke-PreflightTransactionInStageScope -Transaction $issue136DriftTransaction -StagedNetworkLabRoot $networkLabStageRoot
-        } catch { $issue136DriftError = $_.Exception.GetBaseException() }
-        $issue136DriftAfter = Get-PreflightTestSnapshot -Paths $issue124Targets
-        $issue136DriftStatePreserved = $true
-        foreach ($path in $issue124Targets) {
-            if ($issue136DriftBefore[$path].Sha256 -cne $issue136DriftAfter[$path].Sha256 -or
-                $issue136DriftBefore[$path].Sddl -cne $issue136DriftAfter[$path].Sddl) { $issue136DriftStatePreserved = $false }
-        }
-        $issue136DriftBlocked = (
-            $issue136DriftError -and
-            $issue136DriftState.ActionCalls -eq 0 -and
-            $issue136DriftState.RestoreCalls -eq 0 -and
-            $issue136DriftState.VerifyCalls -eq 0 -and
-            $issue136DriftStatePreserved
-        )
-        Write-Host ('STCVRC_CASE issue=136 case=false-intent-preflight-drift result={0} actionCalls={1} restoreCalls={2} verifyCalls={3} statePreserved={4} errorType={5}' -f
-            $(if ($issue136DriftBlocked) { 'PASS' } else { 'FAIL' }),
-            $issue136DriftState.ActionCalls,$issue136DriftState.RestoreCalls,$issue136DriftState.VerifyCalls,
-            $issue136DriftStatePreserved,
-            $(if ($issue136DriftError) { $issue136DriftError.GetType().Name } else { '<none>' })
-        )
-        if (-not $issue136DriftBlocked) { $issue136Failures.Add('false-intent-preflight-drift') }
-    } finally {
-        [IO.File]::WriteAllBytes($script:issue136DesiredStatePath,$issue136DesiredBaseline)
-    }
-
-    $issue136PositiveDesiredBaseline = [IO.File]::ReadAllBytes($script:issue136DesiredStatePath)
-    try {
-        Write-CvrIdleServiceIntentFixture -CoreShouldBeRunning $true -DesiredGeneration 2
-        $issue136PositiveScenario = New-CaptureOperatorScenario
-        $issue136CoreProcessCount = @($issue136PositiveScenario.Processes | Where-Object { [string]$_.Name -match 'verge-mihomo' }).Count
-        $issue136PositiveStateBefore = Get-PreflightTestSnapshot -Paths @($issue136ActiveOwnerPath,$issue136DesiredStatePath)
-        $issue136PositiveOutputsBefore = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
-        $issue136PositiveInvocation = Invoke-CaptureOperatorScenario -Name 'positive-service-intent-no-core' -Scenario $issue136PositiveScenario
-        $issue136PositiveOutputsAfter = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
-        $issue136PositiveStateAfter = Get-PreflightTestSnapshot -Paths @($issue136ActiveOwnerPath,$issue136DesiredStatePath)
-        $issue136PositiveStatus = if ($issue136PositiveInvocation.Document -and [string]$issue136PositiveInvocation.Document.status -match '^(COMPLETE|REFUSED|INCOMPLETE)$') { [string]$issue136PositiveInvocation.Document.status } else { 'missing' }
-        $issue136PositiveReason = if ($issue136PositiveInvocation.Document -and [string]$issue136PositiveInvocation.Document.reason -match '^[a-z][a-z0-9-]{0,63}$') { [string]$issue136PositiveInvocation.Document.reason } else { 'unknown' }
-        $issue136PositiveStatePreserved = (
-            $issue136PositiveStateBefore[$issue136ActiveOwnerPath].Sha256 -ceq $issue136PositiveStateAfter[$issue136ActiveOwnerPath].Sha256 -and
-            $issue136PositiveStateBefore[$issue136ActiveOwnerPath].Sddl -ceq $issue136PositiveStateAfter[$issue136ActiveOwnerPath].Sddl -and
-            $issue136PositiveStateBefore[$issue136DesiredStatePath].Sha256 -ceq $issue136PositiveStateAfter[$issue136DesiredStatePath].Sha256 -and
-            $issue136PositiveStateBefore[$issue136DesiredStatePath].Sddl -ceq $issue136PositiveStateAfter[$issue136DesiredStatePath].Sddl
-        )
-        $issue136PositiveNoOutput = (
-            $issue136PositiveOutputsBefore.Capture -eq $issue136PositiveOutputsAfter.Capture -and
-            $issue136PositiveOutputsBefore.Plan -eq $issue136PositiveOutputsAfter.Plan -and
-            $issue136PositiveOutputsBefore.Preflight -eq $issue136PositiveOutputsAfter.Preflight
-        )
-        $issue136PositiveAudit = Get-CaptureOperatorPublicAudit -StdOut $issue136PositiveInvocation.StdOut -StdErr $issue136PositiveInvocation.StdErr -ExpectedStatus 'REFUSED' -ProtectedValues @(
-            $stageRoot,$seedPath,$targetIdentity,$script:issue136OwnerSid,$script:issue136OwnerKey,
-            $script:issue136StateRoot,$script:issue136ActiveOwnerPath,$script:issue136DesiredStatePath
-        )
-        $issue136PositiveBlocked = (
-            $issue136CoreProcessCount -eq 0 -and
-            $issue136PositiveStatus -ceq 'REFUSED' -and
-            $issue136PositiveReason -ceq 'not-idle' -and
-            $issue136PositiveNoOutput -and $issue136PositiveStatePreserved -and
-            $issue136PositiveAudit.singleJsonRecord -and
-            -not $issue136PositiveAudit.protectedValueFound -and
-            -not $issue136PositiveAudit.pidFieldPresent
-        )
-        Write-Host ('STCVRC_CASE issue=136 case=no-core-positive-intent result={0} coreProcesses={1} status={2} reason={3} noOutput={4} statePreserved={5} redacted={6}' -f
-            $(if ($issue136PositiveBlocked) { 'PASS' } else { 'FAIL' }),
-            $issue136CoreProcessCount,$issue136PositiveStatus,$issue136PositiveReason,
-            $issue136PositiveNoOutput,$issue136PositiveStatePreserved,
-            (-not $issue136PositiveAudit.protectedValueFound -and -not $issue136PositiveAudit.pidFieldPresent)
-        )
-        if (-not $issue136PositiveBlocked) { $issue136Failures.Add('no-core-positive-intent') }
-    } finally {
-        [IO.File]::WriteAllBytes($script:issue136DesiredStatePath,$issue136PositiveDesiredBaseline)
-    }
     if ($issue136Failures.Count -gt 0) {
         throw ('Issue 136 persisted service intent checks failed: ' + [string]::Join(',',$issue136Failures.ToArray()))
     }
