@@ -968,7 +968,7 @@ jobs:
             if ([string]::IsNullOrWhiteSpace($relative) -or $sourceManifestByPath.ContainsKey($relative)) { throw 'RC11 stage manifest contains an empty or duplicate path.' }
             $sourceManifestByPath[$relative] = $file
           }
-          if (@($record.sourceFiles).Count -ne 15 -or @($sourceManifest.files).Count -ne 24) { throw 'RC11 stage source or payload manifest count is wrong.' }
+          if (@($record.sourceFiles).Count -ne 16 -or @($sourceManifest.files).Count -ne 25) { throw 'RC11 stage source or payload manifest count is wrong.' }
           function Assert-StageRecordFile {
             param([object]$Record,[string]$ExpectedPath,[string]$Root,[Collections.IDictionary]$ManifestByPath)
             if (-not $Record -or [string]$Record.path -cne $ExpectedPath -or [string]$Record.sha256 -notmatch '^[0-9a-f]{64}$' -or [long]$Record.size -lt 1) { throw 'RC11 stage record file path or digest is malformed.' }
@@ -1235,11 +1235,11 @@ jobs:
               assert staged["size"] == installer["size"] and staged["sha256"] == installer["sha256"]
           packager_tree = ast.parse((recipe / "tools/network-lab/rc11_stage_package.py").read_text(encoding="utf-8"))
           source_files = next(ast.literal_eval(node.value) for node in packager_tree.body if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "SOURCE_FILES" for target in node.targets))
-          assert len(source_files) == 15 and len(set(source_files)) == 15
+          assert len(source_files) == 16 and len(set(source_files)) == 16
           assert "tools/network-lab/idle-target-candidate-traffic.md" not in source_files
           assert "tools/network-lab/windows_native_waits.ps1" in source_files
           assert "tools/network-lab/windows_idle_runtime_probes.ps1" in source_files
-          assert len(stage_record["sourceFiles"]) == 15
+          assert len(stage_record["sourceFiles"]) == 16
           helpers = stage_record["cvrServiceInstallHelpers"]
           assert len(helpers) == 2
           helpers_by_version = {item["version"]: item for item in helpers}
@@ -1255,7 +1255,7 @@ jobs:
               manifest = json.loads(manifest_bytes)
               assert manifest["schemaVersion"] == 1
               files = manifest["files"]
-              assert len(files) == 24
+              assert len(files) == 25
               by_path = {item["path"]: item for item in files}
               assert len(by_path) == len(files)
               expected_paths = set(source_files) | {
@@ -1269,11 +1269,11 @@ jobs:
                   "licenses/clash-verge-service-ipc/LICENSE",
                   "provenance/cvr-service-install-helpers.json",
               }
-              assert len(expected_paths) == 24
+              assert len(expected_paths) == 25
               assert [item["path"] for item in files] == sorted(expected_paths)
               assert stage_zip.namelist() == ["source-manifest.json"] + sorted(expected_paths)
               infos = stage_zip.infolist()
-              assert len(infos) == 25
+              assert len(infos) == 26
               for info in infos:
                   assert info.compress_type == zipfile.ZIP_STORED and info.compress_size == info.file_size
                   assert info.date_time == (1980, 1, 1, 0, 0, 0)

@@ -1854,6 +1854,7 @@ exit ([int]$operatorExitCode)
         )
         $issue136PositiveBlocked = (
             $issue136CoreProcessCount -eq 0 -and
+            $issue136PositiveInvocation.ExitCode -eq 2 -and
             $issue136PositiveStatus -ceq 'REFUSED' -and
             $issue136PositiveReason -ceq 'not-idle' -and
             $issue136PositiveNoOutput -and $issue136PositiveStatePreserved -and
@@ -1861,9 +1862,9 @@ exit ([int]$operatorExitCode)
             -not $issue136PositiveAudit.protectedValueFound -and
             -not $issue136PositiveAudit.pidFieldPresent
         )
-        Write-Host ('STCVRC_CASE issue=136 case=no-core-positive-intent result={0} coreProcesses={1} status={2} reason={3} noOutput={4} statePreserved={5} redacted={6}' -f
+        Write-Host ('STCVRC_CASE issue=136 case=no-core-positive-intent result={0} processExit={1} coreProcesses={2} status={3} reason={4} noOutput={5} statePreserved={6} redacted={7}' -f
             $(if ($issue136PositiveBlocked) { 'PASS' } else { 'FAIL' }),
-            $issue136CoreProcessCount,$issue136PositiveStatus,$issue136PositiveReason,
+            $issue136PositiveInvocation.ExitCode,$issue136CoreProcessCount,$issue136PositiveStatus,$issue136PositiveReason,
             $issue136PositiveNoOutput,$issue136PositiveStatePreserved,
             (-not $issue136PositiveAudit.protectedValueFound -and -not $issue136PositiveAudit.pidFieldPresent)
         )
@@ -2214,7 +2215,7 @@ exit ([int]$operatorExitCode)
                     'windows_idle_capture_operator.ps1',
                     'windows_idle_target_runtime.ps1'
                 )) { . (Join-Path $script:stagedNetworkLabRoot $name) }
-                . (Join-Path $script:testSourceRoot 'windows_idle_preflight_target_operator.ps1')
+                . (Join-Path $script:stagedNetworkLabRoot 'windows_idle_preflight_target_operator.ps1')
                 $callbackFunctions = Get-CvrIdleCallbackFunctionContext
                 if ($Transaction.CallbackFunctionOverrides -is [System.Collections.IDictionary]) {
                     foreach ($functionName in $Transaction.CallbackFunctionOverrides.Keys) {

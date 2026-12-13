@@ -216,6 +216,7 @@ try {
         'tools/network-lab/windows_idle_capture_operator.ps1',
         'tools/network-lab/windows_core_preimage_paths.ps1',
         'tools/network-lab/windows_idle_baseline_guard.ps1',
+        'tools/network-lab/windows_idle_service_state.ps1',
         'tools/network-lab/windows_idle_transaction.ps1',
         'tools/network-lab/windows_legacy_state_transaction.ps1',
         'tools/network-lab/windows_idle_preflight_package_writer.ps1',

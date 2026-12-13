@@ -1,5 +1,4 @@
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'windows_idle_service_state.ps1')
 
 function Assert-CvrIdlePackagedCandidateIdentity {
     param([Parameter(Mandatory)]$Context, [Parameter(Mandatory)]$ActionResult)
@@ -302,6 +301,7 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
         foreach ($name in @(
             'windows_core_preimage_paths.ps1',
             'windows_idle_baseline_guard.ps1',
+            'windows_idle_service_state.ps1',
             'windows_legacy_state_transaction.ps1',
             'windows_idle_transaction.ps1',
             'windows_idle_capture_operator.ps1',
