@@ -611,6 +611,8 @@ try {
     $script:issue136DesiredStatePath = Join-Path (Join-Path (Join-Path $script:issue136StateRoot 'users') $script:issue136OwnerKey) 'desired-state.json'
     Write-CvrIdleServiceIntentFixture -CoreShouldBeRunning $false -DesiredGeneration 1
     $script:issue136DesiredStateBaseline = [IO.File]::ReadAllBytes($script:issue136DesiredStatePath)
+    $script:issue136ActiveOwnerShaBaseline = (Get-FileHash -LiteralPath $script:issue136ActiveOwnerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $script:issue136DesiredStateShaBaseline = (Get-FileHash -LiteralPath $script:issue136DesiredStatePath -Algorithm SHA256).Hash.ToLowerInvariant()
     $legacyFixture = New-CvrSyntheticLegacyPreimage
     New-PreflightTestDirectory $packageRoot
     New-PreflightTestDirectory $toolsStageRoot
@@ -1520,6 +1522,7 @@ public sealed class CvrRuntimeProbeDeadlineTestStream : MemoryStream
         gui = Save-CvrIdleFilePreimageBackup -Root $localRoot -Role 'gui' -SourcePath $guiPath -ExpectedDirectory $programFilesDirectory -ExpectedSha256 $expectedPins.gui258
         serviceExe = Save-CvrIdleFilePreimageBackup -Root $localRoot -Role 'service-exe' -SourcePath $serviceExePath -ExpectedDirectory $serviceExeDirectory -ExpectedSha256 $expectedPins.serviceExe258
         legacyState = $legacyForCapture
+        serviceIntent = (Assert-CvrIdleServiceDesiredState -ServiceDataRoot $script:issue136StateRoot -ExpectedOwnerSid $script:issue136OwnerSid)
         observer = [ordered]@{
             ownerSid = $script:issue136OwnerSid
             sessionId = [int][Diagnostics.Process]::GetCurrentProcess().SessionId
@@ -1785,7 +1788,9 @@ exit ([int]$operatorExitCode)
             $intentCapture136.desiredStatePresent -is [bool] -and [bool]$intentCapture136.desiredStatePresent -and
             $intentCapture136.coreShouldBeRunning -is [bool] -and -not [bool]$intentCapture136.coreShouldBeRunning -and
             [string]$intentCapture136.activeOwnerSha256 -cmatch '^[0-9a-f]{64}$' -and
+            [string]$intentCapture136.activeOwnerSha256 -ceq [string]$script:issue136ActiveOwnerShaBaseline -and
             [string]$intentCapture136.desiredStateSha256 -cmatch '^[0-9a-f]{64}$' -and
+            [string]$intentCapture136.desiredStateSha256 -ceq [string]$script:issue136DesiredStateShaBaseline -and
             -not $intentCapture136.PSObject.Properties['activeOwner'] -and
             -not $intentCapture136.PSObject.Properties['desiredState']
         )

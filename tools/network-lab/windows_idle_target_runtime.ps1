@@ -504,10 +504,25 @@ function Install-CvrIdleService {
     }
     $helper = Get-CvrServiceInstallHelper -Version $Version
     Assert-CvrRuntimeMutationAllowed
+    $capturedServiceIntent = $script:idleTargetRuntime.Context.Capture.rollbackState.serviceIntent
+    $serviceOwnerSid = [string]$script:idleTargetRuntime.Context.Capture.rollbackState.observer.ownerSid
+    if ($null -eq $capturedServiceIntent -or $CoreShouldBeRunning -isnot [bool] -or
+        [bool]$CoreShouldBeRunning -cne [bool]$capturedServiceIntent.coreShouldBeRunning) {
+        throw 'Captured idle service intent is invalid.'
+    }
     $previousApprovedInputs = $script:approvedCoreHelperInputs
     $script:approvedCoreHelperInputs = @([PSCustomObject]@{ path=[string]$CoreEntry.backup; sha256=[string]$CoreEntry.sha256 })
     try {
-        $null = Invoke-CvrRuntimeJob -Role "helper-$Version-service" -CorePath ([string]$CoreEntry.backup) -CoreSha256 ([string]$CoreEntry.sha256)
+        $serviceAction = {
+            $null = Invoke-CvrRuntimeJob -Role "helper-$Version-service" -CorePath ([string]$CoreEntry.backup) -CoreSha256 ([string]$CoreEntry.sha256)
+        }.GetNewClosure()
+        $serviceGuardArguments = @{
+            ServiceDataRoot = [string]$script:serviceData
+            ExpectedOwnerSid = $serviceOwnerSid
+            CapturedIntent = $capturedServiceIntent
+            Action = $serviceAction
+        }
+        $null = Invoke-CvrIdleServiceActionWithStateGuard @serviceGuardArguments
     } finally {
         $script:approvedCoreHelperInputs = $previousApprovedInputs
     }
@@ -540,7 +555,7 @@ function Install-CvrIdleService {
         (Get-Acl -LiteralPath $ProgramFilesEntry.path).Sddl -cne [string]$ProgramFilesEntry.sddl) {
         throw 'Idle helper changed the captured Program Files core SHA256 or ACL.'
     }
-    return (Get-CvrIdleBaselineObservation -Version $Version -InstallDirectory $InstallDirectory -CoreShouldBeRunning $CoreShouldBeRunning -ExpectedProgramFilesCoreSha256 ([string]$ProgramFilesEntry.sha256) -ExpectedServiceCoreSha256 ([string]$CoreEntry.sha256))
+    return (Get-CvrIdleBaselineObservation -Version $Version -InstallDirectory $InstallDirectory -CoreShouldBeRunning ([bool]$capturedServiceIntent.coreShouldBeRunning) -ExpectedProgramFilesCoreSha256 ([string]$ProgramFilesEntry.sha256) -ExpectedServiceCoreSha256 ([string]$CoreEntry.sha256))
 }
 function Stop-CvrRunnerRuntime {
     $stopStage = 'service-query'

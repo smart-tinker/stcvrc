@@ -1,4 +1,5 @@
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'windows_idle_service_state.ps1')
 
 function Assert-CvrIdlePackagedCandidateIdentity {
     param([Parameter(Mandatory)]$Context, [Parameter(Mandatory)]$ActionResult)
@@ -13,6 +14,7 @@ function Assert-CvrIdlePackagedCandidateIdentity {
 function Assert-CvrIdlePackagedRestoreState {
     param([Parameter(Mandatory)]$Context, [Parameter(Mandatory)]$Restored)
     $localRoot = Join-Path ([IO.Path]::GetFullPath([string]$Context.StageRoot)) 'local'
+    $null = Assert-CvrIdleServiceIntentMatchesCapture -ServiceDataRoot ([IO.Path]::GetFullPath((Join-Path $env:ProgramData 'clash-verge-service'))) -ExpectedOwnerSid ([string]$Context.Capture.rollbackState.observer.ownerSid) -CapturedIntent $Context.Capture.rollbackState.serviceIntent -Mode Semantic
     if ($Restored.CoreShouldBeRunning -isnot [bool] -or $Restored.CoreShouldBeRunning) {
         throw 'Restored idle intent differs from the captured strict false baseline.'
     }

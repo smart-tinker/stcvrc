@@ -42,6 +42,16 @@ if ($parsedInstallFunctions.Count -ne 1) {
 $nativeCalls = @($parsedInstallFunctions[0].FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'Invoke-CvrPinnedNativeHelper' }, $true))
 $guardCalls = @($parsedInstallFunctions[0].FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'Invoke-CvrIdleServiceActionWithStateGuard' }, $true))
 if ($nativeCalls.Count -ne 1 -or $guardCalls.Count -ne 1) { throw 'Synthetic idle-service test cannot verify the production helper boundary and state guard.' }
+$targetRuntimePath = Join-Path $PSScriptRoot 'windows_idle_target_runtime.ps1'
+$targetRuntimeTokens = $null
+$targetRuntimeParseErrors = $null
+$targetRuntimeAst = [System.Management.Automation.Language.Parser]::ParseFile($targetRuntimePath, [ref]$targetRuntimeTokens, [ref]$targetRuntimeParseErrors)
+if ($targetRuntimeParseErrors.Count -gt 0 -or $null -eq $targetRuntimeAst) { throw 'Synthetic idle-service test cannot parse the staged runtime source in PowerShell 5.1.' }
+$stagedInstallFunctions = @($targetRuntimeAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Install-CvrIdleService' }, $true))
+if ($stagedInstallFunctions.Count -ne 1) { throw 'Synthetic idle-service test cannot find the staged install function.' }
+$stagedGuardCalls = @($stagedInstallFunctions[0].FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'Invoke-CvrIdleServiceActionWithStateGuard' }, $true))
+$stagedJobCalls = @($stagedInstallFunctions[0].FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'Invoke-CvrRuntimeJob' }, $true))
+if ($stagedGuardCalls.Count -ne 1 -or $stagedJobCalls.Count -ne 1) { throw 'Synthetic idle-service test cannot verify the staged helper boundary and state guard.' }
 . ([ScriptBlock]::Create($installFunctionText))
 $stateHelperPath = Join-Path $PSScriptRoot 'windows_idle_service_state.ps1'
 if (-not (Test-Path -LiteralPath $stateHelperPath -PathType Leaf)) { throw 'Synthetic idle-service state helper is missing.' }

@@ -838,7 +838,8 @@ class CIContractTests(unittest.TestCase):
         self.assertIn("github.event_name == 'workflow_dispatch'", assembly)
         self.assertIn("github.ref == 'refs/heads/main'", assembly)
         source_list = packager.split("SOURCE_FILES = (", 1)[1].split(")", 1)[0]
-        self.assertEqual(source_list.count('"tools/network-lab/'), 15)
+        self.assertEqual(source_list.count('"tools/network-lab/'), 16)
+        self.assertIn("windows_idle_service_state.ps1", source_list)
         self.assertIn("windows_native_waits.ps1", source_list)
         self.assertIn("windows_idle_runtime_probes.ps1", source_list)
         self.assertNotIn("idle-target-candidate-traffic.md", packager)

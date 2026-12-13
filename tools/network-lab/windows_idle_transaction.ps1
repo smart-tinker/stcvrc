@@ -1681,6 +1681,7 @@ function Invoke-CvrIdlePreflightTargetTransaction {
         }
         $null = Assert-CvrIdleTargetCapture -Capture $capture -ExpectedTargetIdentity $ExpectedTargetIdentity -ExpectedPins $ExpectedPins
         $null = Assert-CvrIdleRollbackState -Capture $capture -ExpectedPins $ExpectedPins -ExpectedLocalRoot $localRoot
+        $null = Assert-CvrIdleServiceIntentSnapshot -Intent $capture.rollbackState.serviceIntent -ExpectedOwnerSid ([string]$capture.rollbackState.observer.ownerSid)
 
         # PS 5.1 closures capture locals but hide dot-sourced helper functions.
         $actionClosure = {
@@ -1775,6 +1776,7 @@ function Invoke-CvrIdlePreflightTargetTransaction {
             $null = Assert-CvrIdleRollbackState -Capture $capture -ExpectedPins $ExpectedPins -ExpectedLocalRoot $localRoot
             $freshBefore = Invoke-CvrIdleCallback -Callback $RefreshObservationScript -FunctionContext $CallbackFunctions -Arguments @($capture)
             $null = Assert-CvrIdleFreshObservation -Capture $capture -Fresh $freshBefore -RequireSameServicePid
+            $null = Assert-CvrIdleServiceIntentMatchesCapture -ServiceDataRoot ([IO.Path]::GetFullPath((Join-Path $env:ProgramData 'clash-verge-service'))) -ExpectedOwnerSid ([string]$capture.rollbackState.observer.ownerSid) -CapturedIntent $capture.rollbackState.serviceIntent -Mode Exact
             return $capture
         }.GetNewClosure()
         $transaction = Invoke-CvrIdleTargetTransaction -CaptureScript $captureScript -ExpectedTargetIdentity $ExpectedTargetIdentity -ExpectedPins $ExpectedPins -ActionScript $actionClosure -RestoreScript $restoreClosure -VerifyScript $verifyClosure -CallbackFunctions $CallbackFunctions

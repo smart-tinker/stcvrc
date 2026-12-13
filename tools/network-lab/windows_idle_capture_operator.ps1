@@ -505,6 +505,7 @@ function Invoke-CvrIdleCaptureOperator {
             'tools/network-lab/windows_idle_capture_operator.ps1',
             'tools/network-lab/windows_core_preimage_paths.ps1',
             'tools/network-lab/windows_idle_baseline_guard.ps1',
+            'tools/network-lab/windows_idle_service_state.ps1',
             'tools/network-lab/windows_idle_transaction.ps1',
             'tools/network-lab/windows_legacy_state_transaction.ps1',
             'tools/network-lab/windows_idle_preflight_package_writer.ps1',
@@ -531,6 +532,7 @@ function Invoke-CvrIdleCaptureOperator {
         }
         . (Join-Path $root 'tools\network-lab\windows_core_preimage_paths.ps1')
         . (Join-Path $root 'tools\network-lab\windows_idle_baseline_guard.ps1')
+        . (Join-Path $root 'tools\network-lab\windows_idle_service_state.ps1')
         . (Join-Path $root 'tools\network-lab\windows_legacy_state_transaction.ps1')
         . (Join-Path $root 'tools\network-lab\windows_idle_transaction.ps1')
         $null = Assert-CvrIdleCaptureAcl -Path $root -Directory
@@ -662,8 +664,10 @@ function Invoke-CvrIdleCaptureOperator {
         $null = $capture | Add-Member -MemberType NoteProperty -Name idleObservation -Value $observation
         $null = $capture | Add-Member -MemberType NoteProperty -Name capturedAtUtc -Value ([DateTime]$snapshot.SampledAtUtc)
         $stage = 'capture-guard'
+        $serviceIntent = $null
         try {
             $null = Assert-CvrIdleBaseline @observation
+            $serviceIntent = Assert-CvrIdleServiceDesiredState -ServiceDataRoot ([IO.Path]::GetFullPath((Join-Path $env:ProgramData 'clash-verge-service'))) -ExpectedOwnerSid ([string]$request.Observer.ExpectedOwnerSid)
         } catch {
             return [PSCustomObject]@{ Public = (New-CvrIdleOperatorOutcome -Status 'REFUSED' -Reason 'not-idle') }
         }
@@ -703,6 +707,7 @@ function Invoke-CvrIdleCaptureOperator {
                 gui = $guiPreimage
                 serviceExe = $servicePreimage
                 legacyState = $legacyState
+                serviceIntent = $serviceIntent
                 observer = [ordered]@{
                     ownerSid = [string]$request.Observer.ExpectedOwnerSid
                     sessionId = [int]$request.Observer.ExpectedSessionId
