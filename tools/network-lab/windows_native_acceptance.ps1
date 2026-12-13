@@ -1073,11 +1073,25 @@ function Assert-CvrNativeServiceReplayLogEvidence {
     if ($restoreMatches.Count -ne 1) { throw 'The pinned synthetic service log lacks one complete desired-state restore line for the saved generation.' }
 }
 
-function Test-CvrNativeExpectedGuardOutcome {
+function Get-CvrNativeGuardFixtureOutcome {
     param([Parameter(Mandatory)][scriptblock]$Action,[Parameter(Mandatory)][AllowEmptyString()][string]$ExpectedMessage)
-    $actualMessage = $null
-    try { & $Action } catch { $actualMessage = [string]$_.Exception.Message }
-    return [StringComparer]::Ordinal.Equals([string]$actualMessage,$ExpectedMessage)
+    try {
+        & $Action
+        return [PSCustomObject]@{ Outcome='accepted'; ExceptionClass='none' }
+    } catch {
+        if ([StringComparer]::Ordinal.Equals([string]$_.Exception.Message,$ExpectedMessage) -and $ExpectedMessage.Length -gt 0) {
+            return [PSCustomObject]@{ Outcome='expected-refusal'; ExceptionClass='guard' }
+        }
+        $exceptionClass = if ($_.Exception.GetType().Name -ceq 'ParameterBindingException') { 'parameter-binding' } else { 'unexpected' }
+        return [PSCustomObject]@{ Outcome='wrong-exception'; ExceptionClass=$exceptionClass }
+    }
+}
+
+function Write-CvrNativeGuardFixtureResult {
+    param([Parameter(Mandatory)][string]$CaseName,[Parameter(Mandatory)][object]$Observed,[Parameter(Mandatory)][ValidateSet('accepted','expected-refusal')][string]$ExpectedOutcome,[Parameter(Mandatory)][Collections.Generic.List[string]]$Failures)
+    $status = if ([string]$Observed.Outcome -ceq $ExpectedOutcome) { 'pass' } else { 'fail' }
+    Write-Host "STCVRC_REPLAY_FIXTURE stage=service-intent-guard case=$CaseName outcome=$($Observed.Outcome) exception=$($Observed.ExceptionClass) result=$status"
+    if ($status -ceq 'fail') { $Failures.Add($CaseName) }
 }
 
 function Test-CvrNativeServiceReplayEvidenceGuardFixtures {
@@ -1090,27 +1104,38 @@ function Test-CvrNativeServiceReplayEvidenceGuardFixtures {
         [PSCustomObject]@{ Name='ipc-start-request'; Text='Received StartClash command' },
         [PSCustomObject]@{ Name='ipc-start-success'; Text='Core started successfully' }
     )
-    if (-not (Test-CvrNativeExpectedGuardOutcome -ExpectedMessage '' -Action {
+    $observed = Get-CvrNativeGuardFixtureOutcome -ExpectedMessage '' -Action {
         Assert-CvrNativeServiceReplayLogEvidence -TailText $restoreLine -ExpectedGeneration $generation
-    })) { $failed.Add('positive-restore-line') }
+    }
+    Write-CvrNativeGuardFixtureResult -CaseName 'valid-restore-control' -Observed $observed -ExpectedOutcome accepted -Failures $failed
     foreach ($marker in $markers) {
         $tailText = $restoreLine + [string]$marker.Text + "`n"
-        if (-not (Test-CvrNativeExpectedGuardOutcome -ExpectedMessage $expectedConflict -Action {
+        $observed = Get-CvrNativeGuardFixtureOutcome -ExpectedMessage $expectedConflict -Action {
             Assert-CvrNativeServiceReplayLogEvidence -TailText $tailText -ExpectedGeneration $generation
-        })) { $failed.Add([string]$marker.Name) }
+        }
+        Write-CvrNativeGuardFixtureResult -CaseName ([string]$marker.Name) -Observed $observed -ExpectedOutcome expected-refusal -Failures $failed
     }
 
-    $service = Get-CvrNativeServiceProcessEvidence
+    try {
+        $service = Get-CvrNativeServiceProcessEvidence
+        Write-Host 'STCVRC_REPLAY_FIXTURE stage=service-intent-guard case=service-identity-setup outcome=pass exception=none result=pass'
+    } catch {
+        Write-Host 'STCVRC_REPLAY_FIXTURE stage=service-intent-guard case=service-identity-setup outcome=setup-error exception=unexpected result=fail'
+        throw 'Synthetic service-intent identity fixture setup failed.'
+    }
     $expectedIdentityFailure = 'The live synthetic service process does not match the expected SCM instance.'
     $wrongProcessId = if ([int]$service.ProcessId -eq [int]::MaxValue) { [int]$service.ProcessId - 1 } else { [int]$service.ProcessId + 1 }
     $wrongStartTime = [long]$service.StartTimeUtcTicks + 1
-    if (-not (Test-CvrNativeExpectedGuardOutcome -ExpectedMessage $expectedIdentityFailure -Action {
+    $observed = Get-CvrNativeGuardFixtureOutcome -ExpectedMessage $expectedIdentityFailure -Action {
         Assert-LiveCoreIdentity -ExpectedServiceProcessId $wrongProcessId -ExpectedServiceStartTimeUtcTicks ([long]$service.StartTimeUtcTicks)
-    })) { $failed.Add('service-pid-binding') }
-    if (-not (Test-CvrNativeExpectedGuardOutcome -ExpectedMessage $expectedIdentityFailure -Action {
+    }
+    Write-CvrNativeGuardFixtureResult -CaseName 'service-pid-binding' -Observed $observed -ExpectedOutcome expected-refusal -Failures $failed
+    $observed = Get-CvrNativeGuardFixtureOutcome -ExpectedMessage $expectedIdentityFailure -Action {
         Assert-LiveCoreIdentity -ExpectedServiceProcessId ([int]$service.ProcessId) -ExpectedServiceStartTimeUtcTicks $wrongStartTime
-    })) { $failed.Add('service-creation-time-binding') }
+    }
+    Write-CvrNativeGuardFixtureResult -CaseName 'service-creation-time-binding' -Observed $observed -ExpectedOutcome expected-refusal -Failures $failed
 
+    Write-Host "STCVRC_REPLAY_FIXTURE stage=service-intent-guard cases=6 failures=$($failed.Count) outcome=$(if ($failed.Count) { 'fail' } else { 'pass' })"
     if ($failed.Count) { throw ('Synthetic service-intent evidence fixtures failed: ' + ($failed -join ', ')) }
 }
 function Set-CvrNativeScmServiceState {
