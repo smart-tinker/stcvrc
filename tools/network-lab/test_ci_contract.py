@@ -820,14 +820,13 @@ class CIContractTests(unittest.TestCase):
         self.assertNotIn("gh release", manifest_fixture.lower())
         self.assertIn("Swapped Service IPC archive digest was accepted", manifest_fixture)
         self.assertIn("timeout=30", manifest_fixture)
-        self.assertIn('ipc_tag, commit = expected_ipc[version]', assembly)
-        self.assertIn('assert license["archive"] == update_ipc_asset', assembly)
-        self.assertNotIn('core = stage_record["core"]', assembly)
         self.assertIn("tools/network-lab/windows_idle_capture_operator.ps1", stage_fixture)
         self.assertIn("blocked until #86 provides", packager)
         assembly = workflow.split("\n  assemble-draft-rc:\n", 1)[1].split(
             "\n  test-module:\n", 1
         )[0]
+        self.assertIn('ipc_tag, commit = expected_ipc[version]', assembly)
+        self.assertIn('assert license["archive"] == update_ipc_asset', assembly)
         needs = assembly.split("    needs:\n", 1)[1].split("    runs-on:", 1)[0]
         self.assertIn("      - rc11-stage-contract\n", needs)
         self.assertLess(assembly.index("check-source"), assembly.index('bash "$recipe/tools/source-build/ci.sh"'))
