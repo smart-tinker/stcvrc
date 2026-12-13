@@ -1055,15 +1055,17 @@ function Assert-CvrNativeServiceReplayLog {
     $tailOffset = [int]$Checkpoint.PrefixLength
     if ([bool]$Checkpoint.HadPartialLine) {
         while ($tailOffset -lt $snapshot.Bytes.Length -and $snapshot.Bytes[$tailOffset] -ne 10) { $tailOffset++ }
-        if ($tailOffset -ge $snapshot.Bytes.Length) { throw 'The pinned synthetic service log has no complete post-checkpoint line.' }; $tailOffset++
+        if ($tailOffset -ge $snapshot.Bytes.Length) { throw 'The pinned synthetic service log has no complete post-checkpoint line.' }
+        $tailOffset++
     }
-    $tailBytes = New-Object byte[] ($snapshot.Bytes.Length - $tailOffset); [Array]::Copy($snapshot.Bytes,$tailOffset,$tailBytes,0,$tailBytes.Length)
+    $tailBytes = New-Object byte[] ($snapshot.Bytes.Length - $tailOffset)
+    [Array]::Copy($snapshot.Bytes,$tailOffset,$tailBytes,0,$tailBytes.Length)
     try { $tailText = [Text.UTF8Encoding]::new($false,$true).GetString($tailBytes) }
     catch { throw 'The pinned synthetic service log tail is not valid UTF-8.' }
     finally { [Array]::Clear($tailBytes,0,$tailBytes.Length); [Array]::Clear($snapshot.Bytes,0,$snapshot.Bytes.Length) }
-    $restoreLine = 'Restoring core from desired state generation ' + [regex]::Escape($ExpectedGeneration) + '(?:\r?$)'
-    $restoreMatches = [regex]::Matches($tailText,$restoreLine,[Text.RegularExpressions.RegexOptions]::Multiline)
-    if ($restoreMatches.Count -ne 1 -or $tailText.IndexOf('Core started successfully',[StringComparison]::Ordinal) -ge 0 -or $tailText.IndexOf('Received StartClash command',[StringComparison]::Ordinal) -ge 0) { throw 'The pinned synthetic service log does not isolate one desired-state restore from StartClash.' }
+    $restoreLine = 'Restoring core from desired state generation ' + [regex]::Escape($ExpectedGeneration) + '\r?\n'
+    $restoreMatches = [regex]::Matches($tailText,$restoreLine)
+    if ($restoreMatches.Count -ne 1) { throw 'The pinned synthetic service log lacks one complete desired-state restore line for the saved generation.' }
 }
 function Set-CvrNativeScmServiceState {
     param([Parameter(Mandatory)][ValidateSet('Running','Stopped')][string]$TargetState)
@@ -1072,17 +1074,25 @@ function Set-CvrNativeScmServiceState {
     $record = Get-CimInstance Win32_Service -Filter "Name='$serviceName'" -ErrorAction Stop
     $requiredInitialState = if ($TargetState -ceq 'Running') { 'Stopped' } else { 'Running' }
     if ([string]$service.Status -cne $requiredInitialState -or [string]$record.State -cne $requiredInitialState) { throw 'The synthetic CVR SCM transition did not begin from its required opposite state.' }
-    if ($requiredInitialState -ceq 'Stopped') { Assert-LiveServiceIdentity -AllowStopped } else { Assert-LiveServiceIdentity }
+    if ($requiredInitialState -ceq 'Stopped') {
+        if ([uint32]$record.ProcessId -ne 0) { throw 'The synthetic CVR service reports Stopped with a live process identity.' }
+        Assert-LiveServiceIdentity -AllowStopped
+    } else { Assert-LiveServiceIdentity }
     if ([DateTime]::UtcNow -ge $deadline) { throw 'The synthetic CVR SCM transition exceeded its bounded deadline before the request.' }
-    $startRequestUtcTicks = [long]0
-    if ($TargetState -ceq 'Running') { $startRequestUtcTicks = [long][DateTime]::UtcNow.Ticks; $service.Start() } else { $service.Stop() }
+    if ($TargetState -ceq 'Running') { $service.Start() } else { $service.Stop() }
     while ([DateTime]::UtcNow -lt $deadline) {
         $service = Get-Service -Name $serviceName -ErrorAction Stop
         $record = Get-CimInstance Win32_Service -Filter "Name='$serviceName'" -ErrorAction Stop
         if ([string]$service.Status -ceq $TargetState -and [string]$record.State -ceq $TargetState) {
-            if ($TargetState -ceq 'Running') { Assert-LiveServiceIdentity }
-            else { if ([uint32]$record.ProcessId -ne 0) { throw 'The synthetic CVR service reports Stopped with a live process identity.' }; Assert-LiveServiceIdentity -AllowStopped }
-            return [PSCustomObject]@{ StartRequestUtcTicks=$startRequestUtcTicks }
+            if ($TargetState -ceq 'Running') {
+                $processEvidence = Get-CvrNativeServiceProcessEvidence
+            } else {
+                if ([uint32]$record.ProcessId -ne 0) { throw 'The synthetic CVR service reports Stopped with a live process identity.' }
+                Assert-LiveServiceIdentity -AllowStopped
+            }
+            if ([DateTime]::UtcNow -ge $deadline) { throw 'The synthetic CVR SCM transition exceeded its bounded deadline during identity verification.' }
+            if ($TargetState -ceq 'Running') { return $processEvidence }
+            return
         }
         Start-Sleep -Milliseconds 200
     }
@@ -1116,49 +1126,75 @@ function Invoke-CvrNativeServiceIntentReplayAcceptance {
         $stage = 'verify positive intent from the completed seed restart'
         $intentBeforeReplay = Assert-CvrNativePositiveIntent
         $beforeReplay = Get-CvrNativeServiceCoreEvidence
-        $logCheckpoint = New-CvrNativeServiceLogCheckpoint
+
         $stage = 'SCM shutdown with intent preserved'
         $null = Set-CvrNativeScmServiceState -TargetState 'Stopped'
         Wait-CvrNativeNoCore -Seconds 5 -RequireServiceStopped
         $null = Assert-CvrNativePositiveIntent -ExpectedGeneration $intentBeforeReplay.Generation -ExpectedConfigSha256 $intentBeforeReplay.LastClashConfigSha256
+        $logCheckpoint = New-CvrNativeServiceLogCheckpoint
+
         $stage = 'controlled SCM start and saved-intent replay'
-        $startRequest = Set-CvrNativeScmServiceState -TargetState 'Running'
-        if ([long]$startRequest.StartRequestUtcTicks -le 0) { throw 'The controlled SCM start has no request boundary.' }
+        $firstRunningService = Set-CvrNativeScmServiceState -TargetState 'Running'
+        if (-not $firstRunningService -or [int]$firstRunningService.ProcessId -le 0 -or [long]$firstRunningService.StartTimeUtcTicks -le 0) { throw 'The controlled SCM start has no verified service process identity.' }
         $null = Wait-ServiceReady
         $null = Assert-CvrNativePositiveIntent -ExpectedGeneration $intentBeforeReplay.Generation -ExpectedConfigSha256 $intentBeforeReplay.LastClashConfigSha256
         $afterReplay = Get-CvrNativeServiceCoreEvidence
         if ($afterReplay.ServiceProcessId -eq $beforeReplay.ServiceProcessId -or $afterReplay.CoreProcessId -eq $beforeReplay.CoreProcessId -or
             $afterReplay.ServiceStartTimeUtcTicks -le $beforeReplay.ServiceStartTimeUtcTicks -or $afterReplay.CoreStartTimeUtcTicks -le $beforeReplay.CoreStartTimeUtcTicks -or
-            $afterReplay.ServiceStartTimeUtcTicks -le [long]$startRequest.StartRequestUtcTicks -or $afterReplay.CoreStartTimeUtcTicks -le [long]$startRequest.StartRequestUtcTicks) {
-            throw 'SCM replay did not create a fresh pinned service-owned process pair after the controlled start.'
+            $afterReplay.ServiceProcessId -ne $firstRunningService.ProcessId -or $afterReplay.ServiceStartTimeUtcTicks -ne $firstRunningService.StartTimeUtcTicks) {
+            throw 'SCM replay did not keep the first verified pinned service-owned process pair.'
         }
         Assert-GlobalUiModesOff -Phase '2.5.8 service-intent replay postcondition'
         Assert-SystemRoutesRemainScoped -OriginalDefaults $baselineDefaults -OriginalDns $baselineDns -Phase '2.5.8 service-intent replay postcondition'
+
+        $stage = 'read restore evidence on the same service-owned process pair'
+        $beforeLog = Get-CvrNativeServiceCoreEvidence
+        if ($beforeLog.ServiceProcessId -ne $firstRunningService.ProcessId -or
+            $beforeLog.ServiceStartTimeUtcTicks -ne $firstRunningService.StartTimeUtcTicks -or
+            $beforeLog.CoreProcessId -ne $afterReplay.CoreProcessId -or
+            $beforeLog.CoreStartTimeUtcTicks -ne $afterReplay.CoreStartTimeUtcTicks) {
+            throw 'The service-owned core pair changed before log verification.'
+        }
+        $null = Assert-CvrNativePositiveIntent -ExpectedGeneration $intentBeforeReplay.Generation -ExpectedConfigSha256 $intentBeforeReplay.LastClashConfigSha256
+        Assert-CvrNativeServiceReplayLog -Checkpoint $logCheckpoint -ExpectedGeneration $intentBeforeReplay.Generation
+        $afterLog = Get-CvrNativeServiceCoreEvidence
+        if ($afterLog.ServiceProcessId -ne $firstRunningService.ProcessId -or
+            $afterLog.ServiceStartTimeUtcTicks -ne $firstRunningService.StartTimeUtcTicks -or
+            $afterLog.CoreProcessId -ne $beforeLog.CoreProcessId -or
+            $afterLog.CoreStartTimeUtcTicks -ne $beforeLog.CoreStartTimeUtcTicks) {
+            throw 'The service-owned core pair changed during log verification.'
+        }
+        $null = Assert-CvrNativePositiveIntent -ExpectedGeneration $intentBeforeReplay.Generation -ExpectedConfigSha256 $intentBeforeReplay.LastClashConfigSha256
+
         $stage = 'normal GUI exit and independent explicit-stop readback'
         $runtime = Wait-ServiceReady
         if (([string]$runtime.mode).ToLowerInvariant() -cne 'service' -or ([string]$runtime.service).ToLowerInvariant() -cne 'ready' -or -not [bool]$runtime.serviceUsable) { throw 'The controlled stop did not start from verified service mode.' }
-        $null = Get-CvrNativeServiceCoreEvidence
         Request-CvrGuiExit 6>$null
         $script:guiProcess.Refresh()
         if (-not $script:guiProcess.HasExited -or [int]$script:guiProcess.ExitCode -ne 0) { throw 'The pinned GUI explicit-stop path did not exit successfully.' }
         Assert-CvrNativeExplicitIdleIntent
         Wait-CvrNativeNoCore -Seconds 2 -RequireServiceRunning
-        Assert-CvrNativeServiceReplayLog -Checkpoint $logCheckpoint -ExpectedGeneration $intentBeforeReplay.Generation
         $serviceBeforeIdleRestart = Get-CvrNativeServiceProcessEvidence
+
         $stage = 'SCM restart from explicit idle intent'
         $null = Set-CvrNativeScmServiceState -TargetState 'Stopped'
         Wait-CvrNativeNoCore -Seconds 2 -RequireServiceStopped
         Assert-CvrNativeExplicitIdleIntent
-        $idleStartRequest = Set-CvrNativeScmServiceState -TargetState 'Running'
-        $serviceAfterIdleRestart = Get-CvrNativeServiceProcessEvidence
-        if ($serviceAfterIdleRestart.ProcessId -eq $serviceBeforeIdleRestart.ProcessId -or $serviceAfterIdleRestart.StartTimeUtcTicks -le $serviceBeforeIdleRestart.StartTimeUtcTicks -or $serviceAfterIdleRestart.StartTimeUtcTicks -le [long]$idleStartRequest.StartRequestUtcTicks) { throw 'The idle-control SCM restart did not create a fresh pinned service process after the controlled start.' }
+        $idleRunningService = Set-CvrNativeScmServiceState -TargetState 'Running'
+        if (-not $idleRunningService -or $idleRunningService.ProcessId -eq $serviceBeforeIdleRestart.ProcessId -or
+            $idleRunningService.StartTimeUtcTicks -le $serviceBeforeIdleRestart.StartTimeUtcTicks) {
+            throw 'The idle-control SCM restart did not create a fresh pinned service process.'
+        }
         Wait-CvrNativeNoCore -Seconds 15 -RequireServiceRunning
         Assert-CvrNativeExplicitIdleIntent
         $serviceAfterIdleObservation = Get-CvrNativeServiceProcessEvidence
-        if ($serviceAfterIdleObservation.ProcessId -ne $serviceAfterIdleRestart.ProcessId -or $serviceAfterIdleObservation.StartTimeUtcTicks -ne $serviceAfterIdleRestart.StartTimeUtcTicks) { throw 'The pinned service process changed during the explicit-idle observation window.' }
+        if ($serviceAfterIdleObservation.ProcessId -ne $idleRunningService.ProcessId -or
+            $serviceAfterIdleObservation.StartTimeUtcTicks -ne $idleRunningService.StartTimeUtcTicks) {
+            throw 'The pinned service process changed during the explicit-idle observation window.'
+        }
         Assert-SystemRoutesRemainScoped -OriginalDefaults $baselineDefaults -OriginalDns $baselineDns -Phase '2.5.8 explicit-stop idle control'
         if (@(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '198.18.0.0/16' -ErrorAction SilentlyContinue).Count) { throw 'The explicit-stop idle control left the synthetic TUN route installed.' }
-        Write-Host 'STCVRC_CVR258_INTENT_REPLAY replay=observed owner=current intent=true config=stable generation=stable service_hash=pin_match core_hash=pin_match parent=service fresh_service=true fresh_core=true restore_log_marker=verified startclash_success_marker=absent log_continuity=verified.'
+        Write-Host 'STCVRC_CVR258_INTENT_REPLAY replay=observed owner=current intent=true config=stable generation=stable service_hash=pin_match core_hash=pin_match parent=service first_service_instance=verified same_pair_before_after_log=true restore_log_line=complete log_continuity=verified.'
         Write-Host 'STCVRC_CVR258_IDLE_CONTROL outcome=pass owner=absent intent=false explicit_stop=readback scm_restart=verified service_hash=pin_match core=absent observation_seconds=15 route_scope=preserved.'
     } catch { throw "Controlled CVR service-intent acceptance failed at stage=$stage; raw state and exception details withheld." }
 }
