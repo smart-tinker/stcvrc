@@ -5,6 +5,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'windows_native_waits.ps1')
 . (Join-Path $PSScriptRoot 'windows_idle_transaction.ps1')
 . (Join-Path $PSScriptRoot 'windows_idle_capture_operator.ps1')
+. (Join-Path $PSScriptRoot 'windows_idle_service_state.ps1')
 
 function Assert-PreflightTest([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
@@ -64,6 +65,34 @@ function Write-PreflightTestFile([string]$Path, [byte[]]$Bytes, [switch]$Protect
     $null = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None).Dispose()
     if ($Protected) { $null = Set-CvrIdleCaptureAcl -Path $Path }
     [IO.File]::WriteAllBytes($Path, $Bytes)
+}
+
+function Write-CvrIdleServiceIntentFixture([bool]$CoreShouldBeRunning,[long]$DesiredGeneration = 1) {
+    $serviceRoot = Join-Path $env:ProgramData 'clash-verge-service'
+    $usersRoot = Join-Path $serviceRoot 'users'
+    if (-not (Test-Path -LiteralPath $usersRoot -PathType Container)) { New-PreflightTestDirectory $usersRoot }
+    $ownerRoot = Join-Path $usersRoot $script:issue136OwnerKey
+    if (-not (Test-Path -LiteralPath $ownerRoot -PathType Container)) { New-PreflightTestDirectory $ownerRoot }
+    $activeOwner = [ordered]@{
+        owner_key = [string]$script:issue136OwnerKey
+        identity = [ordered]@{ Windows = [ordered]@{ sid = [string]$script:issue136OwnerSid } }
+        app_data_root = [string]$env:APPDATA
+        generation = [long]1
+    }
+    $desiredState = [ordered]@{
+        core_should_be_running = [bool]$CoreShouldBeRunning
+        generation = [long]$DesiredGeneration
+        updated_at = [long]$DesiredGeneration
+    }
+    $encoding = [Text.UTF8Encoding]::new($false,$true)
+    $activePath = Join-Path $serviceRoot 'active-owner.json'
+    $desiredPath = Join-Path $ownerRoot 'desired-state.json'
+    $activeBytes = $encoding.GetBytes((ConvertTo-Json -InputObject $activeOwner -Depth 6 -Compress -ErrorAction Stop))
+    $desiredBytes = $encoding.GetBytes((ConvertTo-Json -InputObject $desiredState -Depth 6 -Compress -ErrorAction Stop))
+    if (Test-Path -LiteralPath $activePath -PathType Leaf) { [IO.File]::WriteAllBytes($activePath,$activeBytes) }
+    else { Write-PreflightTestFile -Path $activePath -Bytes $activeBytes -Protected }
+    if (Test-Path -LiteralPath $desiredPath -PathType Leaf) { [IO.File]::WriteAllBytes($desiredPath,$desiredBytes) }
+    else { Write-PreflightTestFile -Path $desiredPath -Bytes $desiredBytes -Protected }
 }
 
 function Get-PreflightTestSnapshot([string[]]$Paths) {
@@ -575,6 +604,13 @@ try {
     New-PreflightTestDirectory $env:ProgramData
     New-PreflightTestDirectory (Join-Path $env:ProgramData 'clash-verge-service')
     New-PreflightTestDirectory $serviceExeDirectory
+    $script:issue136OwnerSid = [string][Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $script:issue136OwnerKey = Get-CvrIdleServiceOwnerKey -Sid $script:issue136OwnerSid
+    $script:issue136StateRoot = Join-Path $env:ProgramData 'clash-verge-service'
+    $script:issue136ActiveOwnerPath = Join-Path $script:issue136StateRoot 'active-owner.json'
+    $script:issue136DesiredStatePath = Join-Path (Join-Path (Join-Path $script:issue136StateRoot 'users') $script:issue136OwnerKey) 'desired-state.json'
+    Write-CvrIdleServiceIntentFixture -CoreShouldBeRunning $false -DesiredGeneration 1
+    $script:issue136DesiredStateBaseline = [IO.File]::ReadAllBytes($script:issue136DesiredStatePath)
     $legacyFixture = New-CvrSyntheticLegacyPreimage
     New-PreflightTestDirectory $packageRoot
     New-PreflightTestDirectory $toolsStageRoot
@@ -640,6 +676,7 @@ try {
         'windows_idle_capture_operator.ps1',
         'windows_core_preimage_paths.ps1',
         'windows_idle_baseline_guard.ps1',
+        'windows_idle_service_state.ps1',
         'windows_idle_transaction.ps1',
         'windows_legacy_state_transaction.ps1',
         'windows_native_waits.ps1',
@@ -1484,7 +1521,7 @@ public sealed class CvrRuntimeProbeDeadlineTestStream : MemoryStream
         serviceExe = Save-CvrIdleFilePreimageBackup -Root $localRoot -Role 'service-exe' -SourcePath $serviceExePath -ExpectedDirectory $serviceExeDirectory -ExpectedSha256 $expectedPins.serviceExe258
         legacyState = $legacyForCapture
         observer = [ordered]@{
-            ownerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            ownerSid = $script:issue136OwnerSid
             sessionId = [int][Diagnostics.Process]::GetCurrentProcess().SessionId
             serviceAccountSid = 'S-1-5-18'
             serviceProcessId = 8101
@@ -1511,7 +1548,7 @@ public sealed class CvrRuntimeProbeDeadlineTestStream : MemoryStream
         ExpectedTargetIdentity = $targetIdentity
         ExpectedPins = $expectedPins
         Observer = [ordered]@{
-            ExpectedOwnerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            ExpectedOwnerSid = $script:issue136OwnerSid
             ExpectedSessionId = [int][Diagnostics.Process]::GetCurrentProcess().SessionId
             ExpectedServiceAccountSid = 'S-1-5-18'
         }
@@ -1588,7 +1625,8 @@ exit ([int]$operatorExitCode)
     $operatorTrackedPaths = @(
         $manifestPath, $programFilesPath, $serviceCorePath,
         $programFilesBackup.backup, $serviceBackup.backup,
-        $capture.rollbackState.gui.backup, $capture.rollbackState.serviceExe.backup, $seedPath
+        $capture.rollbackState.gui.backup, $capture.rollbackState.serviceExe.backup, $seedPath,
+        $issue136ActiveOwnerPath, $issue136DesiredStatePath
     ) + @($pinPaths.Values) + @($stagePinPaths.Values) + @($operatorStageFiles | ForEach-Object { Join-Path $networkLabStageRoot $_ })
     $operatorInputSnapshot = Get-PreflightTestSnapshot -Paths $operatorTrackedPaths
 
@@ -1925,7 +1963,7 @@ exit ([int]$operatorExitCode)
         $operatorCaptureReceipt.rollbackState.serviceExe.backup,`
         $operatorCaptureReceipt.corePair.programFiles.backup,`
         $operatorCaptureReceipt.corePair.service.backup`
-    ) + @($operatorCaptureReceipt.rollbackState.legacyState.files | Where-Object { $_.present } | ForEach-Object { [string]$_.path })
+    ) + @($operatorCaptureReceipt.rollbackState.legacyState.files | Where-Object { $_.present } | ForEach-Object { [string]$_.path }) + @($issue136ActiveOwnerPath,$issue136DesiredStatePath)
     $issue124Before = Get-PreflightTestSnapshot -Paths $issue124Targets
     $issue124State = @{
         ActionCalls = 0
@@ -2100,6 +2138,7 @@ exit ([int]$operatorExitCode)
                     'windows_idle_baseline_guard.ps1',
                     'windows_legacy_state_transaction.ps1',
                     'windows_idle_transaction.ps1',
+                    'windows_idle_service_state.ps1',
                     'windows_idle_capture_operator.ps1',
                     'windows_idle_target_runtime.ps1'
                 )) { . (Join-Path $script:stagedNetworkLabRoot $name) }
@@ -2992,6 +3031,130 @@ exit ([int]$operatorExitCode)
     }
     if (-not $legacyStopPass124) { throw 'Staged typed-stop transaction behavior was not verified.' }
 
+    # Issue 136: the public Capture and staged transaction must bind persisted owner intent.
+    $issue136Failures = [Collections.Generic.List[string]]::new()
+    $intentCaptureProperty = $operatorCaptureReceipt.rollbackState.PSObject.Properties['serviceIntent']
+    $intentCaptureBound = $false
+    if ($intentCaptureProperty -and $intentCaptureProperty.Value -is [System.Management.Automation.PSCustomObject]) {
+        $intentCapture = $intentCaptureProperty.Value
+        $intentCaptureBound = (
+            [string]$intentCapture.ownerSid -ceq $script:issue136OwnerSid -and
+            $intentCapture.activeOwnerPresent -is [bool] -and [bool]$intentCapture.activeOwnerPresent -and
+            $intentCapture.desiredStatePresent -is [bool] -and [bool]$intentCapture.desiredStatePresent -and
+            $intentCapture.coreShouldBeRunning -is [bool] -and -not [bool]$intentCapture.coreShouldBeRunning -and
+            [string]$intentCapture.activeOwnerSha256 -match '^[0-9a-f]{64}$' -and
+            [string]$intentCapture.desiredStateSha256 -match '^[0-9a-f]{64}$' -and
+            -not $intentCapture.PSObject.Properties['activeOwner'] -and
+            -not $intentCapture.PSObject.Properties['desiredState']
+        )
+    }
+    Write-Host ('STCVRC_CASE issue=136 case=capture-owner-intent-binding result={0}' -f $(if ($intentCaptureBound) { 'PASS' } else { 'FAIL' }))
+    if (-not $intentCaptureBound) { $issue136Failures.Add('capture-owner-intent-binding') }
+
+    $issue136DriftState = @{ ActionCalls=0; RestoreCalls=0; VerifyCalls=0 }
+    $issue136DesiredBaseline = [byte[]]$script:issue136DesiredStateBaseline
+    try {
+        Write-CvrIdleServiceIntentFixture -CoreShouldBeRunning $false -DesiredGeneration 2
+        $issue136DriftBefore = Get-PreflightTestSnapshot -Paths $issue124Targets
+        $issue136DriftTransaction = @{}
+        foreach ($key in $issue124Transaction.Keys) { $issue136DriftTransaction[$key] = $issue124Transaction[$key] }
+        $issue136DriftTransaction.CallbackFunctionOverrides = @{}
+        $issue136DriftTransaction.RuntimeFunctionOverrides = @{}
+        $issue136DriftTransaction.CallbackState = $issue136DriftState
+        $issue136DriftTransaction.ActionScript = {
+            param($context)
+            $issue136DriftState.ActionCalls++
+            return [PSCustomObject]@{ result='unexpected-action' }
+        }.GetNewClosure()
+        $issue136DriftTransaction.RestoreScript = {
+            param($context,$actionResult)
+            $issue136DriftState.RestoreCalls++
+            return 'unexpected-restore'
+        }.GetNewClosure()
+        $issue136DriftTransaction.VerifyScript = {
+            param($context,$restoreResult,$actionResult)
+            $issue136DriftState.VerifyCalls++
+            return [bool]$true
+        }.GetNewClosure()
+        $issue136DriftResult = $null
+        $issue136DriftError = $null
+        try {
+            $issue136DriftResult = Invoke-PreflightTransactionInStageScope -Transaction $issue136DriftTransaction -StagedNetworkLabRoot $networkLabStageRoot
+        } catch { $issue136DriftError = $_.Exception.GetBaseException() }
+        $issue136DriftAfter = Get-PreflightTestSnapshot -Paths $issue124Targets
+        $issue136DriftStatePreserved = $true
+        foreach ($path in $issue124Targets) {
+            if ($issue136DriftBefore[$path].Sha256 -cne $issue136DriftAfter[$path].Sha256 -or
+                $issue136DriftBefore[$path].Sddl -cne $issue136DriftAfter[$path].Sddl) { $issue136DriftStatePreserved = $false }
+        }
+        $issue136DriftBlocked = (
+            $issue136DriftError -and
+            $issue136DriftState.ActionCalls -eq 0 -and
+            $issue136DriftState.RestoreCalls -eq 0 -and
+            $issue136DriftState.VerifyCalls -eq 0 -and
+            $issue136DriftStatePreserved
+        )
+        Write-Host ('STCVRC_CASE issue=136 case=false-intent-preflight-drift result={0} actionCalls={1} restoreCalls={2} verifyCalls={3} statePreserved={4} errorType={5}' -f
+            $(if ($issue136DriftBlocked) { 'PASS' } else { 'FAIL' }),
+            $issue136DriftState.ActionCalls,$issue136DriftState.RestoreCalls,$issue136DriftState.VerifyCalls,
+            $issue136DriftStatePreserved,
+            $(if ($issue136DriftError) { $issue136DriftError.GetType().Name } else { '<none>' })
+        )
+        if (-not $issue136DriftBlocked) { $issue136Failures.Add('false-intent-preflight-drift') }
+    } finally {
+        [IO.File]::WriteAllBytes($script:issue136DesiredStatePath,$issue136DesiredBaseline)
+    }
+
+    $issue136PositiveDesiredBaseline = [IO.File]::ReadAllBytes($script:issue136DesiredStatePath)
+    try {
+        Write-CvrIdleServiceIntentFixture -CoreShouldBeRunning $true -DesiredGeneration 2
+        $issue136PositiveScenario = New-CaptureOperatorScenario
+        $issue136CoreProcessCount = @($issue136PositiveScenario.Processes | Where-Object { [string]$_.Name -match 'verge-mihomo' }).Count
+        $issue136PositiveStateBefore = Get-PreflightTestSnapshot -Paths @($issue136ActiveOwnerPath,$issue136DesiredStatePath)
+        $issue136PositiveOutputsBefore = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
+        $issue136PositiveInvocation = Invoke-CaptureOperatorScenario -Name 'positive-service-intent-no-core' -Scenario $issue136PositiveScenario
+        $issue136PositiveOutputsAfter = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
+        $issue136PositiveStateAfter = Get-PreflightTestSnapshot -Paths @($issue136ActiveOwnerPath,$issue136DesiredStatePath)
+        $issue136PositiveStatus = if ($issue136PositiveInvocation.Document -and [string]$issue136PositiveInvocation.Document.status -match '^(COMPLETE|REFUSED|INCOMPLETE)$') { [string]$issue136PositiveInvocation.Document.status } else { 'missing' }
+        $issue136PositiveReason = if ($issue136PositiveInvocation.Document -and [string]$issue136PositiveInvocation.Document.reason -match '^[a-z][a-z0-9-]{0,63}$') { [string]$issue136PositiveInvocation.Document.reason } else { 'unknown' }
+        $issue136PositiveStatePreserved = (
+            $issue136PositiveStateBefore[$issue136ActiveOwnerPath].Sha256 -ceq $issue136PositiveStateAfter[$issue136ActiveOwnerPath].Sha256 -and
+            $issue136PositiveStateBefore[$issue136ActiveOwnerPath].Sddl -ceq $issue136PositiveStateAfter[$issue136ActiveOwnerPath].Sddl -and
+            $issue136PositiveStateBefore[$issue136DesiredStatePath].Sha256 -ceq $issue136PositiveStateAfter[$issue136DesiredStatePath].Sha256 -and
+            $issue136PositiveStateBefore[$issue136DesiredStatePath].Sddl -ceq $issue136PositiveStateAfter[$issue136DesiredStatePath].Sddl
+        )
+        $issue136PositiveNoOutput = (
+            $issue136PositiveOutputsBefore.Capture -eq $issue136PositiveOutputsAfter.Capture -and
+            $issue136PositiveOutputsBefore.Plan -eq $issue136PositiveOutputsAfter.Plan -and
+            $issue136PositiveOutputsBefore.Preflight -eq $issue136PositiveOutputsAfter.Preflight
+        )
+        $issue136PositiveAudit = Get-CaptureOperatorPublicAudit -StdOut $issue136PositiveInvocation.StdOut -StdErr $issue136PositiveInvocation.StdErr -ExpectedStatus 'REFUSED' -ProtectedValues @(
+            $stageRoot,$seedPath,$targetIdentity,$script:issue136OwnerSid,$script:issue136OwnerKey,
+            $script:issue136StateRoot,$script:issue136ActiveOwnerPath,$script:issue136DesiredStatePath
+        )
+        $issue136PositiveBlocked = (
+            $issue136CoreProcessCount -eq 0 -and
+            $issue136PositiveStatus -ceq 'REFUSED' -and
+            $issue136PositiveReason -ceq 'not-idle' -and
+            $issue136PositiveNoOutput -and $issue136PositiveStatePreserved -and
+            $issue136PositiveAudit.singleJsonRecord -and
+            -not $issue136PositiveAudit.protectedValueFound -and
+            -not $issue136PositiveAudit.pidFieldPresent
+        )
+        Write-Host ('STCVRC_CASE issue=136 case=no-core-positive-intent result={0} coreProcesses={1} status={2} reason={3} noOutput={4} statePreserved={5} redacted={6}' -f
+            $(if ($issue136PositiveBlocked) { 'PASS' } else { 'FAIL' }),
+            $issue136CoreProcessCount,$issue136PositiveStatus,$issue136PositiveReason,
+            $issue136PositiveNoOutput,$issue136PositiveStatePreserved,
+            (-not $issue136PositiveAudit.protectedValueFound -and -not $issue136PositiveAudit.pidFieldPresent)
+        )
+        if (-not $issue136PositiveBlocked) { $issue136Failures.Add('no-core-positive-intent') }
+    } finally {
+        [IO.File]::WriteAllBytes($script:issue136DesiredStatePath,$issue136PositiveDesiredBaseline)
+    }
+    if ($issue136Failures.Count -gt 0) {
+        throw ('Issue 136 persisted service intent checks failed: ' + [string]::Join(',',$issue136Failures.ToArray()))
+    }
+
 } finally {
     try {
         if ($runtimeProbeProcesses.Count -gt 0) {
@@ -3013,4 +3176,4 @@ exit ([int]$operatorExitCode)
         }
     }
 }
-Write-Output 'Windows public Capture/Plan/Preflight, strict staged runtime body deadline, typed-stop transaction, and issue 124 wrapper checks passed with synthetic inputs.'
+Write-Output 'Windows public Capture/Plan/Preflight, persisted idle service intent, strict staged runtime body deadline, typed-stop transaction, and issue 124 wrapper checks passed with synthetic inputs.'
