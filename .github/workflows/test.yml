@@ -54,25 +54,41 @@ jobs:
       - name: Fetch exact sources without credentials
         env:
           SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          SOURCE_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/head', github.event.pull_request.number) || github.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
         run: |
           set -euo pipefail
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          fetch_exact_sha() {
+            local directory="$1" expected_sha="$2" allow_pr_fallback="$3"
+            local fetched_sha="" actual_sha=""
+            if ! git -C "$directory" fetch --quiet --depth=1 --no-tags origin "$expected_sha" >/dev/null 2>&1; then
+              if [[ "$allow_pr_fallback" == true && "$PR_NUMBER" =~ ^[0-9]+$ ]] && \
+                git -C "$directory" fetch --quiet --depth=1 --no-tags origin "refs/pull/$PR_NUMBER/head" >/dev/null 2>&1; then
+                :
+              else
+                printf 'Exact-source acquisition refused expected=%s actual=unknown\n' "$expected_sha" >&2
+                return 1
+              fi
+            fi
+            fetched_sha="$(git -C "$directory" rev-parse FETCH_HEAD 2>/dev/null || true)"
+            [[ "$fetched_sha" =~ ^[0-9a-f]{40}$ ]] || fetched_sha=unknown
+            [[ "$fetched_sha" == "$expected_sha" ]] || { printf 'Exact-source acquisition refused expected=%s actual=%s\n' "$expected_sha" "$fetched_sha" >&2; return 1; }
+            git -C "$directory" checkout --quiet --detach "$expected_sha" >/dev/null 2>&1 || { printf 'Exact-source checkout refused expected=%s actual=unknown\n' "$expected_sha" >&2; return 1; }
+            actual_sha="$(git -C "$directory" rev-parse HEAD 2>/dev/null || true)"
+            [[ "$actual_sha" =~ ^[0-9a-f]{40}$ ]] || actual_sha=unknown
+            [[ "$actual_sha" == "$expected_sha" ]] || { printf 'Exact-source checkout refused expected=%s actual=%s\n' "$expected_sha" "$actual_sha" >&2; return 1; }
+            printf 'Verified exact source SHA: %s\n' "$actual_sha"
+          }
           for pair in "source:$SOURCE_SHA" "baseline:$BASE_SHA"; do
             name="${pair%%:*}"
             sha="${pair#*:}"
-            if [[ "$name" == source ]]; then
-              ref="$SOURCE_REF"
-            else
-              ref="$sha"
-            fi
             git init --quiet "$GITHUB_WORKSPACE/$name"
-            git -C "$GITHUB_WORKSPACE/$name" fetch --quiet --depth=1 \
-              https://github.com/smart-tinker/stcvrc.git "$ref"
-            git -C "$GITHUB_WORKSPACE/$name" checkout --quiet --detach FETCH_HEAD
-            test "$(git -C "$GITHUB_WORKSPACE/$name" rev-parse HEAD)" = "$sha"
+            git -C "$GITHUB_WORKSPACE/$name" remote add origin https://github.com/smart-tinker/stcvrc.git
+            allow_pr_fallback=false
+            if [[ "$name" == source ]]; then allow_pr_fallback=true; fi
+            fetch_exact_sha "$GITHUB_WORKSPACE/$name" "$sha" "$allow_pr_fallback"
           done
 
       - name: Install checksum-pinned Go 1.26.12
@@ -149,15 +165,34 @@ jobs:
       - name: Read the source revision being checked
         env:
           SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          SOURCE_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/head', github.event.pull_request.number) || github.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
         run: |
           set -euo pipefail
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           git init --quiet "$GITHUB_WORKSPACE/source"
-          git -C "$GITHUB_WORKSPACE/source" fetch --quiet --depth=1 \
-            https://github.com/smart-tinker/stcvrc.git "$SOURCE_REF"
-          git -C "$GITHUB_WORKSPACE/source" checkout --quiet --detach FETCH_HEAD
-          test "$(git -C "$GITHUB_WORKSPACE/source" rev-parse HEAD)" = "$SOURCE_SHA"
+          git -C "$GITHUB_WORKSPACE/source" remote add origin https://github.com/smart-tinker/stcvrc.git
+          fetch_exact_sha() {
+            local directory="$1" expected_sha="$2" allow_pr_fallback="$3"
+            local fetched_sha="" actual_sha=""
+            if ! git -C "$directory" fetch --quiet --depth=1 --no-tags origin "$expected_sha" >/dev/null 2>&1; then
+              if [[ "$allow_pr_fallback" == true && "$PR_NUMBER" =~ ^[0-9]+$ ]] && \
+                git -C "$directory" fetch --quiet --depth=1 --no-tags origin "refs/pull/$PR_NUMBER/head" >/dev/null 2>&1; then
+                :
+              else
+                printf 'Exact-source acquisition refused expected=%s actual=unknown\n' "$expected_sha" >&2
+                return 1
+              fi
+            fi
+            fetched_sha="$(git -C "$directory" rev-parse FETCH_HEAD 2>/dev/null || true)"
+            [[ "$fetched_sha" =~ ^[0-9a-f]{40}$ ]] || fetched_sha=unknown
+            [[ "$fetched_sha" == "$expected_sha" ]] || { printf 'Exact-source acquisition refused expected=%s actual=%s\n' "$expected_sha" "$fetched_sha" >&2; return 1; }
+            git -C "$directory" checkout --quiet --detach "$expected_sha" >/dev/null 2>&1 || { printf 'Exact-source checkout refused expected=%s actual=unknown\n' "$expected_sha" >&2; return 1; }
+            actual_sha="$(git -C "$directory" rev-parse HEAD 2>/dev/null || true)"
+            [[ "$actual_sha" =~ ^[0-9a-f]{40}$ ]] || actual_sha=unknown
+            [[ "$actual_sha" == "$expected_sha" ]] || { printf 'Exact-source checkout refused expected=%s actual=%s\n' "$expected_sha" "$actual_sha" >&2; return 1; }
+            printf 'Verified exact source SHA: %s\n' "$actual_sha"
+          }
+          fetch_exact_sha "$GITHUB_WORKSPACE/source" "$SOURCE_SHA" true
           printf 'Source commit: %s\n' "$SOURCE_SHA" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Parse native Windows acceptance PowerShell
@@ -251,7 +286,7 @@ jobs:
       - name: Build exact source revisions and parse synthetic profiles
         env:
           SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          SOURCE_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/head', github.event.pull_request.number) || github.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
           V29_SOURCE_SHA: 7b93ba0e1439e7f27629743bed550d99e7f9c9a4
           V33_SOURCE_SHA: 086a62c3ce9a77f650786ae2eae92b68909d49e1
         run: |
@@ -260,9 +295,28 @@ jobs:
           docs_source="$RUNNER_TEMP/profile-docs"
           git init --quiet "$docs_source"
           git -C "$docs_source" remote add origin https://github.com/smart-tinker/stcvrc.git
-          git -C "$docs_source" fetch --quiet --depth=1 origin "$SOURCE_REF"
-          git -C "$docs_source" checkout --quiet --detach FETCH_HEAD
-          test "$(git -C "$docs_source" rev-parse HEAD)" = "$SOURCE_SHA"
+          fetch_exact_sha() {
+            local directory="$1" expected_sha="$2" allow_pr_fallback="$3"
+            local fetched_sha="" actual_sha=""
+            if ! git -C "$directory" fetch --quiet --depth=1 --no-tags origin "$expected_sha" >/dev/null 2>&1; then
+              if [[ "$allow_pr_fallback" == true && "$PR_NUMBER" =~ ^[0-9]+$ ]] && \
+                git -C "$directory" fetch --quiet --depth=1 --no-tags origin "refs/pull/$PR_NUMBER/head" >/dev/null 2>&1; then
+                :
+              else
+                printf 'Exact-source acquisition refused expected=%s actual=unknown\n' "$expected_sha" >&2
+                return 1
+              fi
+            fi
+            fetched_sha="$(git -C "$directory" rev-parse FETCH_HEAD 2>/dev/null || true)"
+            [[ "$fetched_sha" =~ ^[0-9a-f]{40}$ ]] || fetched_sha=unknown
+            [[ "$fetched_sha" == "$expected_sha" ]] || { printf 'Exact-source acquisition refused expected=%s actual=%s\n' "$expected_sha" "$fetched_sha" >&2; return 1; }
+            git -C "$directory" checkout --quiet --detach "$expected_sha" >/dev/null 2>&1 || { printf 'Exact-source checkout refused expected=%s actual=unknown\n' "$expected_sha" >&2; return 1; }
+            actual_sha="$(git -C "$directory" rev-parse HEAD 2>/dev/null || true)"
+            [[ "$actual_sha" =~ ^[0-9a-f]{40}$ ]] || actual_sha=unknown
+            [[ "$actual_sha" == "$expected_sha" ]] || { printf 'Exact-source checkout refused expected=%s actual=%s\n' "$expected_sha" "$actual_sha" >&2; return 1; }
+            printf 'Verified exact source SHA: %s\n' "$actual_sha"
+          }
+          fetch_exact_sha "$docs_source" "$SOURCE_SHA" true
 
           build_and_check() {
             local name="$1" pinned_sha="$2"
@@ -325,7 +379,7 @@ jobs:
       - name: Fetch the exact PR source
         env:
           SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          SOURCE_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/head', github.event.pull_request.number) || github.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -337,12 +391,43 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'git configuration failed' }
           git -C $source remote add origin https://github.com/smart-tinker/stcvrc.git
           if ($LASTEXITCODE -ne 0) { throw 'git remote add failed' }
-          git -C $source fetch --quiet --depth=1 --no-tags origin $env:SOURCE_REF
-          if ($LASTEXITCODE -ne 0) { throw 'fetch of exact PR source failed' }
-          git -C $source checkout --quiet --detach FETCH_HEAD
-          if ($LASTEXITCODE -ne 0) { throw 'checkout of exact PR source failed' }
-          $actual = (& git -C $source rev-parse HEAD).Trim()
-          if ($LASTEXITCODE -ne 0 -or $actual -ne $env:SOURCE_SHA) { throw 'PR source SHA mismatch' }
+          function Invoke-GitQuiet {
+            param([string[]]$GitArguments)
+            $savedErrorActionPreference = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+              $output = @(& git -C $source @GitArguments 2>$null)
+              $exitCode = $LASTEXITCODE
+            } catch {
+              $output = @()
+              $exitCode = -1
+            } finally {
+              $ErrorActionPreference = $savedErrorActionPreference
+            }
+            [pscustomobject]@{ ExitCode = $exitCode; Output = (($output | ForEach-Object { [string]$_ }) -join [Environment]::NewLine).Trim() }
+          }
+          $fetchArgs = @('fetch','--quiet','--depth=1','--no-tags','origin',$env:SOURCE_SHA)
+          $fetchResult = Invoke-GitQuiet -GitArguments $fetchArgs
+          if ($fetchResult.ExitCode -ne 0 -and $env:PR_NUMBER -match '^[0-9]+$') {
+            $fetchArgs = @('fetch','--quiet','--depth=1','--no-tags','origin',"refs/pull/$($env:PR_NUMBER)/head")
+            $fetchResult = Invoke-GitQuiet -GitArguments $fetchArgs
+          }
+          if ($fetchResult.ExitCode -ne 0) { throw "Exact-source acquisition refused expected=$($env:SOURCE_SHA) actual=unknown" }
+          $fetchHeadArgs = @('rev-parse','FETCH_HEAD')
+          $fetchHeadResult = Invoke-GitQuiet -GitArguments $fetchHeadArgs
+          $fetchedSha = $fetchHeadResult.Output
+          $reportedSha = 'unknown'
+          if ($fetchedSha -match '^[0-9a-f]{40}$') { $reportedSha = $fetchedSha }
+          if ($fetchHeadResult.ExitCode -ne 0 -or $fetchedSha -cne $env:SOURCE_SHA) { throw "Exact-source acquisition refused expected=$($env:SOURCE_SHA) actual=$reportedSha" }
+          $checkoutArgs = @('checkout','--quiet','--detach',$env:SOURCE_SHA)
+          $checkoutResult = Invoke-GitQuiet -GitArguments $checkoutArgs
+          $headArgs = @('rev-parse','HEAD')
+          $headResult = Invoke-GitQuiet -GitArguments $headArgs
+          $actual = $headResult.Output
+          $reportedSha = 'unknown'
+          if ($actual -match '^[0-9a-f]{40}$') { $reportedSha = $actual }
+          if ($checkoutResult.ExitCode -ne 0 -or $headResult.ExitCode -ne 0 -or $actual -cne $env:SOURCE_SHA) { throw "Exact-source checkout refused expected=$($env:SOURCE_SHA) actual=$reportedSha" }
+          Write-Host "Verified exact source SHA: $actual"
       - name: Run synthetic stage manifest and tamper checks
         shell: powershell
         run: |
@@ -363,16 +448,35 @@ jobs:
       - name: Fetch the exact pull request source
         env:
           SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          SOURCE_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/head', github.event.pull_request.number) || github.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
         run: |
           set -euo pipefail
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           pr_source="$RUNNER_TEMP/pr-source"
           git init --quiet "$pr_source"
           git -C "$pr_source" remote add origin https://github.com/smart-tinker/stcvrc.git
-          git -C "$pr_source" fetch --quiet --depth=1 --no-tags origin "$SOURCE_REF"
-          git -C "$pr_source" checkout --quiet --detach FETCH_HEAD
-          test "$(git -C "$pr_source" rev-parse HEAD)" = "$SOURCE_SHA"
+          fetch_exact_sha() {
+            local directory="$1" expected_sha="$2" allow_pr_fallback="$3"
+            local fetched_sha="" actual_sha=""
+            if ! git -C "$directory" fetch --quiet --depth=1 --no-tags origin "$expected_sha" >/dev/null 2>&1; then
+              if [[ "$allow_pr_fallback" == true && "$PR_NUMBER" =~ ^[0-9]+$ ]] && \
+                git -C "$directory" fetch --quiet --depth=1 --no-tags origin "refs/pull/$PR_NUMBER/head" >/dev/null 2>&1; then
+                :
+              else
+                printf 'Exact-source acquisition refused expected=%s actual=unknown\n' "$expected_sha" >&2
+                return 1
+              fi
+            fi
+            fetched_sha="$(git -C "$directory" rev-parse FETCH_HEAD 2>/dev/null || true)"
+            [[ "$fetched_sha" =~ ^[0-9a-f]{40}$ ]] || fetched_sha=unknown
+            [[ "$fetched_sha" == "$expected_sha" ]] || { printf 'Exact-source acquisition refused expected=%s actual=%s\n' "$expected_sha" "$fetched_sha" >&2; return 1; }
+            git -C "$directory" checkout --quiet --detach "$expected_sha" >/dev/null 2>&1 || { printf 'Exact-source checkout refused expected=%s actual=unknown\n' "$expected_sha" >&2; return 1; }
+            actual_sha="$(git -C "$directory" rev-parse HEAD 2>/dev/null || true)"
+            [[ "$actual_sha" =~ ^[0-9a-f]{40}$ ]] || actual_sha=unknown
+            [[ "$actual_sha" == "$expected_sha" ]] || { printf 'Exact-source checkout refused expected=%s actual=%s\n' "$expected_sha" "$actual_sha" >&2; return 1; }
+            printf 'Verified exact source SHA: %s\n' "$actual_sha"
+          }
+          fetch_exact_sha "$pr_source" "$SOURCE_SHA" true
           echo "PR source: $SOURCE_SHA" >> "$GITHUB_STEP_SUMMARY"
           echo "PR_SOURCE=$pr_source" >> "$GITHUB_ENV"
 
