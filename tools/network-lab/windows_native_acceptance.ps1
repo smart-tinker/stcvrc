@@ -1063,9 +1063,55 @@ function Assert-CvrNativeServiceReplayLog {
     try { $tailText = [Text.UTF8Encoding]::new($false,$true).GetString($tailBytes) }
     catch { throw 'The pinned synthetic service log tail is not valid UTF-8.' }
     finally { [Array]::Clear($tailBytes,0,$tailBytes.Length); [Array]::Clear($snapshot.Bytes,0,$snapshot.Bytes.Length) }
+    Assert-CvrNativeServiceReplayLogEvidence -TailText $tailText -ExpectedGeneration $ExpectedGeneration
+}
+
+function Assert-CvrNativeServiceReplayLogEvidence {
+    param([Parameter(Mandatory)][string]$TailText,[Parameter(Mandatory)][string]$ExpectedGeneration)
     $restoreLine = 'Restoring core from desired state generation ' + [regex]::Escape($ExpectedGeneration) + '\r?\n'
-    $restoreMatches = [regex]::Matches($tailText,$restoreLine)
+    $restoreMatches = [regex]::Matches($TailText,$restoreLine)
     if ($restoreMatches.Count -ne 1) { throw 'The pinned synthetic service log lacks one complete desired-state restore line for the saved generation.' }
+}
+
+function Test-CvrNativeExpectedGuardOutcome {
+    param([Parameter(Mandatory)][scriptblock]$Action,[Parameter(Mandatory)][AllowEmptyString()][string]$ExpectedMessage)
+    $actualMessage = $null
+    try { & $Action } catch { $actualMessage = [string]$_.Exception.Message }
+    return [StringComparer]::Ordinal.Equals([string]$actualMessage,$ExpectedMessage)
+}
+
+function Test-CvrNativeServiceReplayEvidenceGuardFixtures {
+    $failed = [Collections.Generic.List[string]]::new()
+    $generation = '7'
+    $restoreLine = "Restoring core from desired state generation $generation`n"
+    $expectedConflict = 'The pinned synthetic service log contains conflicting restore or IPC-start evidence.'
+    $markers = @(
+        [PSCustomObject]@{ Name='restore-failure'; Text='Desired state restoration failed; keeping IPC available for GUI recovery:' },
+        [PSCustomObject]@{ Name='ipc-start-request'; Text='Received StartClash command' },
+        [PSCustomObject]@{ Name='ipc-start-success'; Text='Core started successfully' }
+    )
+    if (-not (Test-CvrNativeExpectedGuardOutcome -ExpectedMessage '' -Action {
+        Assert-CvrNativeServiceReplayLogEvidence -TailText $restoreLine -ExpectedGeneration $generation
+    })) { $failed.Add('positive-restore-line') }
+    foreach ($marker in $markers) {
+        $tailText = $restoreLine + [string]$marker.Text + "`n"
+        if (-not (Test-CvrNativeExpectedGuardOutcome -ExpectedMessage $expectedConflict -Action {
+            Assert-CvrNativeServiceReplayLogEvidence -TailText $tailText -ExpectedGeneration $generation
+        })) { $failed.Add([string]$marker.Name) }
+    }
+
+    $service = Get-CvrNativeServiceProcessEvidence
+    $expectedIdentityFailure = 'The live synthetic service process does not match the expected SCM instance.'
+    $wrongProcessId = if ([int]$service.ProcessId -eq [int]::MaxValue) { [int]$service.ProcessId - 1 } else { [int]$service.ProcessId + 1 }
+    $wrongStartTime = [long]$service.StartTimeUtcTicks + 1
+    if (-not (Test-CvrNativeExpectedGuardOutcome -ExpectedMessage $expectedIdentityFailure -Action {
+        Assert-LiveCoreIdentity -ExpectedServiceProcessId $wrongProcessId -ExpectedServiceStartTimeUtcTicks ([long]$service.StartTimeUtcTicks)
+    })) { $failed.Add('service-pid-binding') }
+    if (-not (Test-CvrNativeExpectedGuardOutcome -ExpectedMessage $expectedIdentityFailure -Action {
+        Assert-LiveCoreIdentity -ExpectedServiceProcessId ([int]$service.ProcessId) -ExpectedServiceStartTimeUtcTicks $wrongStartTime
+    })) { $failed.Add('service-creation-time-binding') }
+
+    if ($failed.Count) { throw ('Synthetic service-intent evidence fixtures failed: ' + ($failed -join ', ')) }
 }
 function Set-CvrNativeScmServiceState {
     param([Parameter(Mandatory)][ValidateSet('Running','Stopped')][string]$TargetState)
@@ -1123,6 +1169,7 @@ function Invoke-CvrNativeServiceIntentReplayAcceptance {
         if (@(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '198.18.0.0/16' -ErrorAction SilentlyContinue).Count) { throw 'The synthetic TUN route is present before the service-intent test.' }
         $runtime = Invoke-CvrCommand -Command 'get_runtime_state'
         if (([string]$runtime.mode).ToLowerInvariant() -cne 'service' -or ([string]$runtime.service).ToLowerInvariant() -cne 'ready' -or -not [bool]$runtime.serviceUsable) { throw 'The preflight runtime is not verified service mode.' }
+        Test-CvrNativeServiceReplayEvidenceGuardFixtures
         $stage = 'verify positive intent from the completed seed restart'
         $intentBeforeReplay = Assert-CvrNativePositiveIntent
         $beforeReplay = Get-CvrNativeServiceCoreEvidence
