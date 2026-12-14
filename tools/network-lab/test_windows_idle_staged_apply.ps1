@@ -5,6 +5,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$stageManifestSha256 = $ExpectedPackageManifestSha256
 $stageBinding = $null
 $phase = 'stage-root'
 $redObserved = $false
@@ -25,7 +26,7 @@ try {
     $phase = 'manifest'
     $manifestPath = Join-Path $stagePath 'source-manifest.json'
     $manifestHash = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
-    if ($manifestHash -cne $ExpectedPackageManifestSha256.ToLowerInvariant()) { throw 'manifest-pin' }
+    if ($manifestHash -cne $stageManifestSha256.ToLowerInvariant()) { throw 'manifest-pin' }
     $manifestText = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($manifestPath))
     $manifest = ConvertFrom-Json -InputObject $manifestText -ErrorAction Stop
     if ([int]$manifest.schemaVersion -ne 1) { throw 'manifest-schema' }
@@ -74,13 +75,13 @@ try {
     }
 
     $phase = 'stage-binding'
-    $stageBinding = Get-CvrIdlePackageStageBinding -StageRoot $stagePath -ExpectedStageRoot $stagePath -ExpectedPackageManifestSha256 $ExpectedPackageManifestSha256
+    $stageBinding = Get-CvrIdlePackageStageBinding -StageRoot $stagePath -ExpectedStageRoot $stagePath -ExpectedPackageManifestSha256 $stageManifestSha256
 
     $phase = 'capture-plan-preflight-callback-boundary'
     $preflightTestPath = Join-Path $PSScriptRoot 'test_windows_idle_preflight.ps1'
     $verifiedTargetOperatorPath = Join-Path $networkLabRoot 'windows_idle_preflight_target_operator.ps1'
     try {
-        $null = & $preflightTestPath -Issue135ApplyRed -Issue135VerifiedTargetOperatorPath $verifiedTargetOperatorPath
+        $null = & $preflightTestPath -Issue135ApplyRed -Issue135VerifiedTargetOperatorPath $verifiedTargetOperatorPath -Issue135VerifiedStageRoot $stagePath -Issue135ExpectedPackageManifestSha256 $stageManifestSha256
     } catch {
         $failure = $_.Exception.GetBaseException()
         if ($failure.GetType().FullName -ceq 'System.Management.Automation.RuntimeException' -and

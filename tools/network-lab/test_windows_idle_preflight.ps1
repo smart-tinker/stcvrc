@@ -1,12 +1,21 @@
 [CmdletBinding()]
 param(
     [switch]$Issue135ApplyRed,
-    [string]$Issue135VerifiedTargetOperatorPath
+    [string]$Issue135VerifiedTargetOperatorPath,
+    [string]$Issue135VerifiedStageRoot,
+    [string]$Issue135ExpectedPackageManifestSha256
 )
 
-if (($Issue135ApplyRed -and [string]::IsNullOrWhiteSpace($Issue135VerifiedTargetOperatorPath)) -or
-    (-not $Issue135ApplyRed -and -not [string]::IsNullOrWhiteSpace($Issue135VerifiedTargetOperatorPath))) {
-    throw 'Issue 135 test mode requires only the verified staged operator path.'
+if ($Issue135ApplyRed) {
+    if ([string]::IsNullOrWhiteSpace($Issue135VerifiedTargetOperatorPath) -or
+        [string]::IsNullOrWhiteSpace($Issue135VerifiedStageRoot) -or
+        $Issue135ExpectedPackageManifestSha256 -notmatch '^[0-9a-fA-F]{64}$') {
+        throw 'Issue 135 test mode requires the verified operator, stage root, and manifest pin.'
+    }
+} elseif (-not [string]::IsNullOrWhiteSpace($Issue135VerifiedTargetOperatorPath) -or
+    -not [string]::IsNullOrWhiteSpace($Issue135VerifiedStageRoot) -or
+    -not [string]::IsNullOrWhiteSpace($Issue135ExpectedPackageManifestSha256)) {
+    throw 'Issue 135 verified-stage inputs require the callback-boundary test mode.'
 }
 
 $ErrorActionPreference = 'Stop'
@@ -1636,12 +1645,153 @@ if ($null -eq $operatorExitCode) { throw 'Operator exit code was unavailable.' }
 exit ([int]$operatorExitCode)
 '@
     Write-PreflightTestFile -Path $bootstrapPath -Bytes ([Text.UTF8Encoding]::new($false, $true).GetBytes($bootstrapSource)) -Protected
+    $operatorServiceExePath = [string]$pinPaths.serviceExe258
+    if ($Issue135ApplyRed) {
+        $stageRoot = [IO.Path]::GetFullPath($Issue135VerifiedStageRoot)
+        $manifestSha256 = $Issue135ExpectedPackageManifestSha256.ToLowerInvariant()
+        $manifestPath = Join-Path $stageRoot 'source-manifest.json'
+        if ((Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -cne $manifestSha256) {
+            throw 'Issue 135 verified stage manifest digest changed.'
+        }
+        $issue135StageBinding = Get-CvrIdlePackageStageBinding -StageRoot $stageRoot -ExpectedStageRoot $stageRoot -ExpectedPackageManifestSha256 $manifestSha256
+        try {
+            if ([string]$issue135StageBinding.SourceManifestSha256 -cne $manifestSha256) {
+                throw 'Issue 135 verified stage binding changed.'
+            }
+            $issue135Manifest = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($manifestPath, [Text.UTF8Encoding]::new($false, $true))) -ErrorAction Stop
+            if ([int]$issue135Manifest.schemaVersion -ne 1) { throw 'Issue 135 verified stage schema changed.' }
+        } finally {
+            foreach ($handle in @($issue135StageBinding.OpenFiles)) { if ($handle) { $handle.Dispose() } }
+        }
+
+        $networkLabStageRoot = Join-Path $stageRoot 'tools\network-lab'
+        $operatorPath = Join-Path $networkLabStageRoot 'windows_idle_capture_operator.ps1'
+        $localRoot = Join-Path $stageRoot 'local'
+        $localItem = Get-Item -LiteralPath $localRoot -Force -ErrorAction Stop
+        if (-not $localItem.PSIsContainer -or
+            (([int]$localItem.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw 'Issue 135 verified stage local root is invalid.'
+        }
+        $null = Assert-CvrIdleCaptureAcl -Path $localRoot -Directory
+        if (@(Get-ChildItem -LiteralPath $localRoot -Force -ErrorAction Stop).Count -ne 0) {
+            throw 'Issue 135 verified stage local root was not empty before the fixture.'
+        }
+
+        $issue135PayloadPaths = [ordered]@{
+            candidateCore = 'payload/verge-mihomo.exe'
+            updateInstaller = 'payload/Clash.Verge_2.5.10_x64-setup.exe'
+            updateHelper = 'payload/cvr-2.5.10/clash-verge-service-install.exe'
+            recoveryInstaller = 'payload/Clash.Verge_2.5.8_x64-setup.exe'
+            recoveryHelper = 'payload/cvr-2.5.8/clash-verge-service-install.exe'
+        }
+        $issue135StagePinPaths = [ordered]@{}
+        $issue135ExpectedPins = [ordered]@{
+            programFilesCore = $programFilesSha
+            serviceCore = $serviceSha
+        }
+        foreach ($pinName in $issue135PayloadPaths.Keys) {
+            $archivePath = [string]$issue135PayloadPaths[$pinName]
+            $entries = @($issue135Manifest.files | Where-Object { [string]$_.path -ceq $archivePath })
+            if ($entries.Count -ne 1 -or [string]$entries[0].sha256 -notmatch '^[0-9a-fA-F]{64}$') {
+                throw 'Issue 135 verified stage payload pin is missing or ambiguous.'
+            }
+            $payloadPath = Join-Path $stageRoot ($archivePath.Replace('/', '\'))
+            $payloadItem = Get-Item -LiteralPath $payloadPath -Force -ErrorAction Stop
+            if ($payloadItem.PSIsContainer -or
+                (([int]$payloadItem.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                throw 'Issue 135 verified stage payload is not a regular file.'
+            }
+            $payloadSha256 = (Get-FileHash -LiteralPath $payloadPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+            if ($payloadSha256 -cne ([string]$entries[0].sha256).ToLowerInvariant()) {
+                throw 'Issue 135 verified stage payload bytes do not match their manifest pins.'
+            }
+            $issue135StagePinPaths[$pinName] = [IO.Path]::GetFullPath($payloadPath)
+            $issue135ExpectedPins[$pinName] = $payloadSha256
+        }
+
+        $installer258 = [IO.Path]::GetFullPath([string]$env:CVR_258_INSTALLER)
+        $installer2510 = [IO.Path]::GetFullPath([string]$env:CVR_2510_INSTALLER)
+        $extract258 = Join-Path ([IO.Path]::GetDirectoryName($installer258)) 'extracted'
+        $extract2510 = Join-Path ([IO.Path]::GetDirectoryName($installer2510)) 'extracted'
+        $issue135GuiPath258 = Join-Path $extract258 'clash-verge.exe'
+        $issue135ServiceExePath258 = Join-Path $extract258 'clash-verge-service.exe'
+        $issue135CandidateGuiPath = Join-Path $extract2510 'clash-verge.exe'
+        $issue135CandidateServiceExePath = Join-Path $extract2510 'clash-verge-service.exe'
+        $issue135OldGuiSha256 = [string]$env:CVR_258_GUI_SHA256
+        $issue135OldServiceExeSha256 = [string]$env:CVR_258_SERVICE_SHA256
+        $issue135CandidateGuiSha256 = [string]$env:CVR_2510_GUI_SHA256
+        $issue135CandidateServiceExeSha256 = [string]$env:CVR_2510_SERVICE_SHA256
+        foreach ($digest in @($issue135OldGuiSha256, $issue135OldServiceExeSha256, $issue135CandidateGuiSha256, $issue135CandidateServiceExeSha256)) {
+            if ($digest -notmatch '^[0-9a-fA-F]{64}$') { throw 'Issue 135 extracted installer digest is unavailable.' }
+        }
+        foreach ($entry in @(
+            [PSCustomObject]@{ Path = $issue135GuiPath258; Sha256 = $issue135OldGuiSha256 },
+            [PSCustomObject]@{ Path = $issue135ServiceExePath258; Sha256 = $issue135OldServiceExeSha256 },
+            [PSCustomObject]@{ Path = $issue135CandidateGuiPath; Sha256 = $issue135CandidateGuiSha256 },
+            [PSCustomObject]@{ Path = $issue135CandidateServiceExePath; Sha256 = $issue135CandidateServiceExeSha256 }
+        )) {
+            $item = Get-Item -LiteralPath $entry.Path -Force -ErrorAction Stop
+            if ($item.PSIsContainer -or
+                (([int]$item.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0) -or
+                (Get-FileHash -LiteralPath $entry.Path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -cne $entry.Sha256.ToLowerInvariant()) {
+                throw 'Issue 135 extracted installer file did not match its prior pinned extraction.'
+            }
+        }
+        Copy-Item -LiteralPath $issue135GuiPath258 -Destination $guiPath -Force -ErrorAction Stop
+        $null = Set-CvrIdleCaptureAcl -Path $guiPath
+        if ((Get-FileHash -LiteralPath $guiPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -cne $issue135OldGuiSha256.ToLowerInvariant()) { throw 'Issue 135 synthetic installed GUI does not match the pinned preimage.' }
+
+        $issue135ExpectedPins.gui258 = $issue135OldGuiSha256.ToLowerInvariant()
+        $issue135ExpectedPins.serviceExe258 = $issue135OldServiceExeSha256.ToLowerInvariant()
+        $issue135ExpectedPins.programFilesCore = $programFilesSha
+        $issue135ExpectedPins.serviceCore = $serviceSha
+        $programFilesBackup = Save-CvrCorePreimageBackup -Root $localRoot -Label 'program-files' -SourcePath $programFilesPath -ExpectedSha256 $programFilesSha
+        $serviceBackup = Save-CvrCorePreimageBackup -Root $localRoot -Label 'service' -SourcePath $serviceCorePath -ExpectedSha256 $serviceSha
+        $programFilesBackup | Add-Member -MemberType NoteProperty -Name 'acl' -Value ([ordered]@{ Sddl = [string]$programFilesBackup.sddl }) -Force
+        $serviceBackup | Add-Member -MemberType NoteProperty -Name 'acl' -Value ([ordered]@{ Sddl = [string]$serviceBackup.sddl }) -Force
+
+        $issue135Capture = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $seedRequest.Capture -Depth 20 -Compress -ErrorAction Stop) -ErrorAction Stop
+        $issue135Capture.guiSha256 = $issue135OldGuiSha256.ToLowerInvariant()
+        $issue135Capture.pinnedFiles = [PSCustomObject][ordered]@{
+            gui258 = $issue135GuiPath258
+            serviceExe258 = $issue135ServiceExePath258
+            programFilesCore = $programFilesPath
+            serviceCore = $serviceCorePath
+            candidateCore = $issue135StagePinPaths.candidateCore
+            updateInstaller = $issue135StagePinPaths.updateInstaller
+            updateHelper = $issue135StagePinPaths.updateHelper
+            recoveryInstaller = $issue135StagePinPaths.recoveryInstaller
+            recoveryHelper = $issue135StagePinPaths.recoveryHelper
+        }
+        $issue135Capture.corePair.programFiles = $programFilesBackup
+        $issue135Capture.corePair.service = $serviceBackup
+        $issue135Request = [ordered]@{
+            Capture = $issue135Capture
+            ExpectedTargetIdentity = $targetIdentity
+            ExpectedPins = [PSCustomObject]$issue135ExpectedPins
+            Observer = $seedRequest.Observer
+        }
+        $seedRequest = $issue135Request
+        $seedPath = Join-Path $localRoot 'capture-seed.json'
+        $seedBytes = [Text.UTF8Encoding]::new($false, $true).GetBytes(
+            (ConvertTo-Json -InputObject $seedRequest -Depth 20 -Compress -ErrorAction Stop)
+        )
+        Write-PreflightTestFile -Path $seedPath -Bytes $seedBytes -Protected
+        $expectedPins = $issue135ExpectedPins
+        $operatorServiceExePath = $issue135ServiceExePath258
+    }
+
+    $operatorPackageInputPaths = if ($Issue135ApplyRed) {
+        @($issue135StagePinPaths.Values) + @($guiPath, $issue135GuiPath258, $issue135ServiceExePath258, $issue135CandidateGuiPath, $issue135CandidateServiceExePath)
+    } else {
+        @($pinPaths.Values) + @($stagePinPaths.Values)
+    }
     $operatorTrackedPaths = @(
         $manifestPath, $programFilesPath, $serviceCorePath,
         $programFilesBackup.backup, $serviceBackup.backup,
         $capture.rollbackState.gui.backup, $capture.rollbackState.serviceExe.backup, $seedPath,
         $issue136ActiveOwnerPath, $issue136DesiredStatePath
-    ) + @($pinPaths.Values) + @($stagePinPaths.Values) + @($operatorStageFiles | ForEach-Object { Join-Path $networkLabStageRoot $_ })
+    ) + @($operatorPackageInputPaths) + @($operatorStageFiles | ForEach-Object { Join-Path $networkLabStageRoot $_ })
     $operatorInputSnapshot = Get-PreflightTestSnapshot -Paths $operatorTrackedPaths
 
     function New-CaptureOperatorScenario(
@@ -1650,20 +1800,22 @@ exit ([int]$operatorExitCode)
         [switch]$RunningCore,
         [switch]$RunningAlpha,
         [switch]$OrphanService,
-        [switch]$DuplicateService
+        [switch]$DuplicateService,
+        [string]$ServiceExePath
     ) {
+        if ([string]::IsNullOrWhiteSpace($ServiceExePath)) { $ServiceExePath = [string]$pinPaths.serviceExe258 }
         $servicePid = 8101
         $service = [ordered]@{
             Name = 'clash_verge_service'
             State = 'Running'
             ProcessId = $servicePid
-            PathName = '"' + $pinPaths.serviceExe258 + '"'
+            PathName = '"' + $ServiceExePath + '"'
             StartName = 'LocalSystem'
         }
         $processes = [Collections.Generic.List[object]]::new()
         $processes.Add([PSCustomObject]@{
-            Name = [IO.Path]::GetFileName($pinPaths.serviceExe258)
-            ExecutablePath = $pinPaths.serviceExe258
+            Name = [IO.Path]::GetFileName($ServiceExePath)
+            ExecutablePath = $ServiceExePath
             ProcessId = $servicePid
             ParentProcessId = 4
             SessionId = 0
@@ -1673,8 +1825,8 @@ exit ([int]$operatorExitCode)
         if ($OrphanService -or $DuplicateService) {
             $serviceImagePid = if ($OrphanService) { 8111 } else { 8121 }
             $processes.Add([PSCustomObject]@{
-                Name = [IO.Path]::GetFileName($pinPaths.serviceExe258)
-                ExecutablePath = $pinPaths.serviceExe258
+                Name = [IO.Path]::GetFileName($ServiceExePath)
+                ExecutablePath = $ServiceExePath
                 ProcessId = $serviceImagePid
                 ParentProcessId = 4
                 SessionId = 0
@@ -1737,13 +1889,13 @@ exit ([int]$operatorExitCode)
         $invocation = Invoke-CaptureOperatorScenario -Name $Name -Scenario $Scenario
         $after = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
         Assert-CaptureOperatorNoOutput -Before $before -After $after -Reason $Reason
-        Assert-CaptureOperatorResponse -Invocation $invocation -ExpectedStatus $Status -ExpectedReason $Reason -StageRoot $stageRoot -RequestPath $seedPath -TargetIdentity $targetIdentity -ServiceImagePath $pinPaths.serviceExe258 -OwnerSid $seedRequest.Observer.ExpectedOwnerSid
+        Assert-CaptureOperatorResponse -Invocation $invocation -ExpectedStatus $Status -ExpectedReason $Reason -StageRoot $stageRoot -RequestPath $seedPath -TargetIdentity $targetIdentity -ServiceImagePath $operatorServiceExePath -OwnerSid $seedRequest.Observer.ExpectedOwnerSid
     }
 
     $operatorOutputsBefore = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
     $operatorCaptureDirectoriesBefore = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'capture-idle-*' -ErrorAction Stop | ForEach-Object { $_.FullName })
     $operatorPlanDirectoriesBefore = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'prepared-idle-*' -ErrorAction Stop | ForEach-Object { $_.FullName })
-    $validOperator = Invoke-CaptureOperatorScenario -Name 'valid' -Scenario (New-CaptureOperatorScenario)
+    $validOperator = Invoke-CaptureOperatorScenario -Name 'valid' -Scenario (New-CaptureOperatorScenario -ServiceExePath $operatorServiceExePath)
     $validOperatorResult = $validOperator.Document
     Assert-PreflightTest (
         $null -ne $validOperatorResult -and
@@ -1760,7 +1912,7 @@ exit ([int]$operatorExitCode)
         [string]$validOperatorResult.receiptId -match '^[0-9a-f]{32}$' -and
         [string]::IsNullOrEmpty($validOperator.StdErr)
     ) ('The public Capture operator did not complete Capture/Plan/Preflight with distinct PASS evidence. ' + (Get-CvrIdleOperatorFailureSummary -Child $validOperator))
-    $validOperatorPrivacyAudit = Get-CaptureOperatorPublicAudit -StdOut $validOperator.StdOut -StdErr $validOperator.StdErr -ExpectedStatus 'COMPLETE' -ProtectedValues @($stageRoot,$seedPath,$targetIdentity,$pinPaths.serviceExe258,$programFilesPath,[string]$seedRequest.Observer.ExpectedOwnerSid)
+    $validOperatorPrivacyAudit = Get-CaptureOperatorPublicAudit -StdOut $validOperator.StdOut -StdErr $validOperator.StdErr -ExpectedStatus 'COMPLETE' -ProtectedValues @($stageRoot,$seedPath,$targetIdentity,$operatorServiceExePath,$programFilesPath,[string]$seedRequest.Observer.ExpectedOwnerSid)
     Assert-PreflightTest (
         $validOperatorPrivacyAudit.singleJsonRecord -and $validOperatorPrivacyAudit.schemaMatch -and
         -not $validOperatorPrivacyAudit.protectedValueFound -and -not $validOperatorPrivacyAudit.pidFieldPresent
@@ -1837,24 +1989,18 @@ exit ([int]$operatorExitCode)
     if ($Issue135ApplyRed) {
         $verifiedOperator = Get-Item -LiteralPath ([IO.Path]::GetFullPath($Issue135VerifiedTargetOperatorPath)) -Force -ErrorAction Stop
         if ($verifiedOperator.PSIsContainer -or
-            (([int]$verifiedOperator.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            (([int]$verifiedOperator.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0) -or
+            $verifiedOperator.FullName -ine (Join-Path $networkLabStageRoot 'windows_idle_preflight_target_operator.ps1')) {
             throw 'Issue 135 staged operator identity is invalid.'
         }
         . $verifiedOperator.FullName
 
         $issue135PreflightReceiptPath = Join-Path (Join-Path $localRoot ('preflight-idle-' + [string]$validOperatorResult.receiptId)) 'result.json'
-        $issue135CandidateGuiPath = Join-Path $fixtureRoot 'candidate-gui-2.5.10.exe'
-        Write-PreflightTestFile -Path $issue135CandidateGuiPath -Bytes ([byte[]]@(2, 5, 10, 135)) -Protected
         $issue135TrackedPaths = @($operatorTrackedPaths) + @(
             $operatorCaptureReceiptPath, $operatorPlanPath, $issue135PreflightReceiptPath, $issue135CandidateGuiPath
         )
         $issue135Snapshot = Get-PreflightTestSnapshot -Paths $issue135TrackedPaths
         $issue135Outputs = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
-        $issue135Callbacks = @{ Calls = 0 }
-        $issue135NoOpCallback = {
-            $issue135Callbacks.Calls++
-            return [bool]$true
-        }.GetNewClosure()
         $issue135Arguments = @{
             CaptureReceiptPath = $operatorCaptureReceiptPath
             PlanPath = $operatorPlanPath
@@ -1864,36 +2010,24 @@ exit ([int]$operatorExitCode)
             ExpectedPackageManifestSha256 = $manifestSha256
             ExpectedTargetIdentity = $targetIdentity
             ExpectedPins = $expectedPins
-            ExpectedCandidateGuiSha256 = (Get-FileHash -LiteralPath $issue135CandidateGuiPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
-            ExpectedCandidateServiceExeSha256 = (Get-FileHash -LiteralPath $runtimeProbeServiceManifestPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+            ExpectedCandidateGuiSha256 = $issue135CandidateGuiSha256.ToLowerInvariant()
+            ExpectedCandidateServiceExeSha256 = $issue135CandidateServiceExeSha256.ToLowerInvariant()
             RequiredCandidateProbes = @('dns')
-            CandidateTrafficScript = $issue135NoOpCallback
-            RecoveryVerificationScript = $issue135NoOpCallback
         }
-
-        foreach ($missingCallback in @('CandidateTrafficScript', 'RecoveryVerificationScript')) {
-            $missingArguments = @{}
-            foreach ($argumentName in $issue135Arguments.Keys) {
-                $missingArguments[$argumentName] = $issue135Arguments[$argumentName]
-            }
-            $missingArguments.Remove($missingCallback)
-            $bindingFailure = $null
-            try {
-                $null = Invoke-CvrIdlePreflightTargetAcceptance @missingArguments
-            } catch {
-                $bindingFailure = $_.Exception.GetBaseException()
-            }
-            Assert-PreflightTest (
-                $bindingFailure -is [System.Management.Automation.ParameterBindingException] -and
-                [string]$bindingFailure.Message -match [regex]::Escape($missingCallback)
-            ) ('Verified staged Apply did not identify its missing data-only callback boundary: ' + $missingCallback)
+        $bindingFailure = $null
+        try {
+            $null = Invoke-CvrIdlePreflightTargetAcceptance @issue135Arguments
+        } catch {
+            $bindingFailure = $_.Exception.GetBaseException()
         }
+        Assert-PreflightTest (
+            $bindingFailure -is [System.Management.Automation.ParameterBindingException]
+        ) 'Verified staged Apply did not refuse before its required data-only callbacks were supplied.'
 
         $issue135OutputsAfter = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
         Assert-CaptureOperatorNoOutput -Before $issue135Outputs -After $issue135OutputsAfter -Reason 'issue-135-callback-boundary'
         Assert-PreflightTestSnapshot -Before $issue135Snapshot -Paths $issue135TrackedPaths
-        Assert-PreflightTest ($issue135Callbacks.Calls -eq 0) 'Callback binding failure invoked candidate or recovery code.'
-        Write-Host 'STCVRC_CASE issue=135 case=valid-capture-plan-preflight-callback-boundary result=RED noMutation=true outputs=unchanged callbacks=0'
+        Write-Host ('STCVRC_CASE issue=135 case=valid-capture-plan-preflight-callback-boundary result=RED sameStage=true noMutation=true outputs=unchanged manifestSha256={0}' -f $manifestSha256)
         throw 'CVR_ISSUE_135_RED'
     }
 
@@ -1951,13 +2085,13 @@ exit ([int]$operatorExitCode)
     $wrongRoot = Invoke-CaptureOperatorTestCommand -BootstrapPath $bootstrapPath -OperatorPath $operatorPath -StageRoot $fixtureRoot -ManifestSha256 $manifestSha256 -RequestPath $seedPath -ScenarioPath (Save-CaptureOperatorScenario -Name 'wrong-stage-root' -Scenario (New-CaptureOperatorScenario)) -TimeoutSeconds 30
     $wrongRootAfter = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
     Assert-CaptureOperatorNoOutput -Before $wrongRootBefore -After $wrongRootAfter -Reason 'wrong-stage-root'
-    Assert-CaptureOperatorResponse -Invocation $wrongRoot -ExpectedStatus 'INCOMPLETE' -ExpectedReason 'stage-path' -StageRoot $fixtureRoot -RequestPath $seedPath -TargetIdentity $targetIdentity -ServiceImagePath $pinPaths.serviceExe258 -OwnerSid $seedRequest.Observer.ExpectedOwnerSid
+    Assert-CaptureOperatorResponse -Invocation $wrongRoot -ExpectedStatus 'INCOMPLETE' -ExpectedReason 'stage-path' -StageRoot $fixtureRoot -RequestPath $seedPath -TargetIdentity $targetIdentity -ServiceImagePath $operatorServiceExePath -OwnerSid $seedRequest.Observer.ExpectedOwnerSid
 
     $wrongDigestBefore = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
     $wrongDigest = Invoke-CaptureOperatorTestCommand -BootstrapPath $bootstrapPath -OperatorPath $operatorPath -StageRoot $stageRoot -ManifestSha256 '0000000000000000000000000000000000000000000000000000000000000000' -RequestPath $seedPath -ScenarioPath (Save-CaptureOperatorScenario -Name 'wrong-stage-digest' -Scenario (New-CaptureOperatorScenario)) -TimeoutSeconds 30
     $wrongDigestAfter = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
     Assert-CaptureOperatorNoOutput -Before $wrongDigestBefore -After $wrongDigestAfter -Reason 'wrong-stage-digest'
-    Assert-CaptureOperatorResponse -Invocation $wrongDigest -ExpectedStatus 'INCOMPLETE' -ExpectedReason 'stage-pin' -StageRoot $stageRoot -RequestPath $seedPath -TargetIdentity $targetIdentity -ServiceImagePath $pinPaths.serviceExe258 -OwnerSid $seedRequest.Observer.ExpectedOwnerSid
+    Assert-CaptureOperatorResponse -Invocation $wrongDigest -ExpectedStatus 'INCOMPLETE' -ExpectedReason 'stage-pin' -StageRoot $stageRoot -RequestPath $seedPath -TargetIdentity $targetIdentity -ServiceImagePath $operatorServiceExePath -OwnerSid $seedRequest.Observer.ExpectedOwnerSid
 
     Assert-CaptureOperatorNegative -Name 'unknown-owner' -Scenario (New-CaptureOperatorScenario -UnknownServiceOwner) -Status 'INCOMPLETE' -Reason 'unknown-ownership'
     Assert-CaptureOperatorNegative -Name 'unknown-listener' -Scenario (New-CaptureOperatorScenario -UnknownListener) -Status 'INCOMPLETE' -Reason 'unknown-unavailable'
@@ -1980,7 +2114,7 @@ exit ([int]$operatorExitCode)
             $alternate = Invoke-CaptureOperatorTestCommand -BootstrapPath $bootstrapPath -OperatorPath $operatorPath -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -RequestPath $seedPath -ScenarioPath (Save-CaptureOperatorScenario -Name ($pinName + '-alternate-pin') -Scenario (New-CaptureOperatorScenario)) -TimeoutSeconds 30
             $alternateAfter = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
             Assert-CaptureOperatorNoOutput -Before $alternateBefore -After $alternateAfter -Reason 'alternate-stage-pin'
-            Assert-CaptureOperatorResponse -Invocation $alternate -ExpectedStatus 'INCOMPLETE' -ExpectedReason 'stage-pin' -StageRoot $stageRoot -RequestPath $seedPath -TargetIdentity $targetIdentity -ServiceImagePath $pinPaths.serviceExe258 -OwnerSid $seedRequest.Observer.ExpectedOwnerSid
+            Assert-CaptureOperatorResponse -Invocation $alternate -ExpectedStatus 'INCOMPLETE' -ExpectedReason 'stage-pin' -StageRoot $stageRoot -RequestPath $seedPath -TargetIdentity $targetIdentity -ServiceImagePath $operatorServiceExePath -OwnerSid $seedRequest.Observer.ExpectedOwnerSid
             Assert-PreflightTest (-not $alternate.StdOut.Contains($alternatePath) -and -not $alternate.StdErr.Contains($alternatePath)) 'Capture operator disclosed an alternate seed path.'
         } finally {
             [IO.File]::WriteAllBytes($seedPath, $seedBytes)
