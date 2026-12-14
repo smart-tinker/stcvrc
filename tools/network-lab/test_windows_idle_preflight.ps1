@@ -1713,10 +1713,22 @@ exit ([int]$operatorExitCode)
         $installer2510 = [IO.Path]::GetFullPath([string]$env:CVR_2510_INSTALLER)
         $extract258 = Join-Path ([IO.Path]::GetDirectoryName($installer258)) 'extracted'
         $extract2510 = Join-Path ([IO.Path]::GetDirectoryName($installer2510)) 'extracted'
-        $issue135GuiPath258 = Join-Path $extract258 'clash-verge.exe'
-        $issue135ServiceExePath258 = Join-Path $extract258 'clash-verge-service.exe'
-        $issue135CandidateGuiPath = Join-Path $extract2510 'clash-verge.exe'
-        $issue135CandidateServiceExePath = Join-Path $extract2510 'clash-verge-service.exe'
+        $issue135ExtractedFiles258 = @(Get-ChildItem -LiteralPath $extract258 -File -Recurse -ErrorAction Stop)
+        $issue135ExtractedFiles2510 = @(Get-ChildItem -LiteralPath $extract2510 -File -Recurse -ErrorAction Stop)
+        $issue135GuiFiles258 = @($issue135ExtractedFiles258 | Where-Object { $_.Name -ieq 'clash-verge.exe' })
+        $issue135ServiceExeFiles258 = @($issue135ExtractedFiles258 | Where-Object { $_.Name -ieq 'clash-verge-service.exe' })
+        $issue135CandidateGuiFiles = @($issue135ExtractedFiles2510 | Where-Object { $_.Name -ieq 'clash-verge.exe' })
+        $issue135CandidateServiceExeFiles = @($issue135ExtractedFiles2510 | Where-Object { $_.Name -ieq 'clash-verge-service.exe' })
+        if ($issue135GuiFiles258.Count -ne 1 -or $issue135ServiceExeFiles258.Count -ne 1 -or
+            $issue135CandidateGuiFiles.Count -ne 1 -or $issue135CandidateServiceExeFiles.Count -ne 1) {
+            throw 'Issue 135 installer extraction paths are missing or ambiguous.'
+        }
+        $issue135GuiSourcePath258 = [IO.Path]::GetFullPath([string]$issue135GuiFiles258[0].FullName)
+        $issue135ServiceExeSourcePath258 = [IO.Path]::GetFullPath([string]$issue135ServiceExeFiles258[0].FullName)
+        $issue135GuiPath258 = [IO.Path]::GetFullPath($guiPath)
+        $issue135ServiceExePath258 = [IO.Path]::GetFullPath($serviceExePath)
+        $issue135CandidateGuiPath = [IO.Path]::GetFullPath([string]$issue135CandidateGuiFiles[0].FullName)
+        $issue135CandidateServiceExePath = [IO.Path]::GetFullPath([string]$issue135CandidateServiceExeFiles[0].FullName)
         $issue135OldGuiSha256 = [string]$env:CVR_258_GUI_SHA256
         $issue135OldServiceExeSha256 = [string]$env:CVR_258_SERVICE_SHA256
         $issue135CandidateGuiSha256 = [string]$env:CVR_2510_GUI_SHA256
@@ -1725,8 +1737,8 @@ exit ([int]$operatorExitCode)
             if ($digest -notmatch '^[0-9a-fA-F]{64}$') { throw 'Issue 135 extracted installer digest is unavailable.' }
         }
         foreach ($entry in @(
-            [PSCustomObject]@{ Path = $issue135GuiPath258; Sha256 = $issue135OldGuiSha256 },
-            [PSCustomObject]@{ Path = $issue135ServiceExePath258; Sha256 = $issue135OldServiceExeSha256 },
+            [PSCustomObject]@{ Path = $issue135GuiSourcePath258; Sha256 = $issue135OldGuiSha256 },
+            [PSCustomObject]@{ Path = $issue135ServiceExeSourcePath258; Sha256 = $issue135OldServiceExeSha256 },
             [PSCustomObject]@{ Path = $issue135CandidateGuiPath; Sha256 = $issue135CandidateGuiSha256 },
             [PSCustomObject]@{ Path = $issue135CandidateServiceExePath; Sha256 = $issue135CandidateServiceExeSha256 }
         )) {
@@ -1737,8 +1749,15 @@ exit ([int]$operatorExitCode)
                 throw 'Issue 135 extracted installer file did not match its prior pinned extraction.'
             }
         }
-        Copy-Item -LiteralPath $issue135GuiPath258 -Destination $guiPath -Force -ErrorAction Stop
-        $null = Set-CvrIdleCaptureAcl -Path $guiPath
+        if ([IO.Path]::GetFullPath($issue135GuiPath258) -ine [IO.Path]::GetFullPath($guiPath) -or
+            [IO.Path]::GetFullPath($issue135ServiceExePath258) -ine [IO.Path]::GetFullPath((Join-Path $serviceExeDirectory 'clash-verge-service.exe'))) {
+            throw 'Issue 135 synthetic installed GUI or service executable path is invalid.'
+        }
+        [IO.File]::WriteAllBytes($issue135GuiPath258, [IO.File]::ReadAllBytes($issue135GuiSourcePath258))
+        $null = Set-CvrIdleCaptureAcl -Path $issue135GuiPath258
+        [IO.File]::WriteAllBytes($issue135ServiceExePath258, [IO.File]::ReadAllBytes($issue135ServiceExeSourcePath258))
+        $null = Set-CvrIdleCaptureAcl -Path $issue135ServiceExePath258
+        if ((Get-FileHash -LiteralPath $issue135ServiceExePath258 -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -cne $issue135OldServiceExeSha256.ToLowerInvariant()) { throw 'Issue 135 synthetic service executable does not match the pinned preimage.' }
         if ((Get-FileHash -LiteralPath $guiPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -cne $issue135OldGuiSha256.ToLowerInvariant()) { throw 'Issue 135 synthetic installed GUI does not match the pinned preimage.' }
 
         $issue135ExpectedPins.gui258 = $issue135OldGuiSha256.ToLowerInvariant()
@@ -1747,9 +1766,6 @@ exit ([int]$operatorExitCode)
         $issue135ExpectedPins.serviceCore = $serviceSha
         $programFilesBackup = Save-CvrCorePreimageBackup -Root $localRoot -Label 'program-files' -SourcePath $programFilesPath -ExpectedSha256 $programFilesSha
         $serviceBackup = Save-CvrCorePreimageBackup -Root $localRoot -Label 'service' -SourcePath $serviceCorePath -ExpectedSha256 $serviceSha
-        $programFilesBackup | Add-Member -MemberType NoteProperty -Name 'acl' -Value ([ordered]@{ Sddl = [string]$programFilesBackup.sddl }) -Force
-        $serviceBackup | Add-Member -MemberType NoteProperty -Name 'acl' -Value ([ordered]@{ Sddl = [string]$serviceBackup.sddl }) -Force
-
         $issue135Capture = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $seedRequest.Capture -Depth 20 -Compress -ErrorAction Stop) -ErrorAction Stop
         $issue135Capture.guiSha256 = $issue135OldGuiSha256.ToLowerInvariant()
         $issue135Capture.pinnedFiles = [PSCustomObject][ordered]@{
@@ -1763,8 +1779,20 @@ exit ([int]$operatorExitCode)
             recoveryInstaller = $issue135StagePinPaths.recoveryInstaller
             recoveryHelper = $issue135StagePinPaths.recoveryHelper
         }
-        $issue135Capture.corePair.programFiles = $programFilesBackup
-        $issue135Capture.corePair.service = $serviceBackup
+        foreach ($backupSpec in @(
+            [PSCustomObject]@{ Entry = $issue135Capture.corePair.programFiles; Backup = $programFilesBackup; Sha256 = $programFilesSha },
+            [PSCustomObject]@{ Entry = $issue135Capture.corePair.service; Backup = $serviceBackup; Sha256 = $serviceSha }
+        )) {
+            if ([string]$backupSpec.Entry.path -cne [string]$backupSpec.Entry.pathPin -or
+                [string]$backupSpec.Entry.sha256 -cne [string]$backupSpec.Sha256 -or
+                [string]$backupSpec.Entry.sddl -cne [string]$backupSpec.Entry.acl.Sddl -or
+                [string]$backupSpec.Backup.sha256 -cne [string]$backupSpec.Sha256) {
+                throw 'Issue 135 live core-pair identity changed before backup metadata binding.'
+            }
+            foreach ($name in @('backup','backupPathPin','backupRoot','backupSddl','backupDirectorySddl')) {
+                $backupSpec.Entry | Add-Member -MemberType NoteProperty -Name $name -Value $backupSpec.Backup.$name -Force
+            }
+        }
         $issue135Request = [ordered]@{
             Capture = $issue135Capture
             ExpectedTargetIdentity = $targetIdentity
@@ -1782,7 +1810,7 @@ exit ([int]$operatorExitCode)
     }
 
     $operatorPackageInputPaths = if ($Issue135ApplyRed) {
-        @($issue135StagePinPaths.Values) + @($guiPath, $issue135GuiPath258, $issue135ServiceExePath258, $issue135CandidateGuiPath, $issue135CandidateServiceExePath)
+        @($issue135StagePinPaths.Values) + @($issue135GuiPath258, $issue135GuiSourcePath258, $issue135ServiceExePath258, $issue135ServiceExeSourcePath258, $issue135CandidateGuiPath, $issue135CandidateServiceExePath)
     } else {
         @($pinPaths.Values) + @($stagePinPaths.Values)
     }
@@ -1999,8 +2027,6 @@ exit ([int]$operatorExitCode)
         $issue135TrackedPaths = @($operatorTrackedPaths) + @(
             $operatorCaptureReceiptPath, $operatorPlanPath, $issue135PreflightReceiptPath, $issue135CandidateGuiPath
         )
-        $issue135Snapshot = Get-PreflightTestSnapshot -Paths $issue135TrackedPaths
-        $issue135Outputs = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
         $issue135Arguments = @{
             CaptureReceiptPath = $operatorCaptureReceiptPath
             PlanPath = $operatorPlanPath
@@ -2014,19 +2040,37 @@ exit ([int]$operatorExitCode)
             ExpectedCandidateServiceExeSha256 = $issue135CandidateServiceExeSha256.ToLowerInvariant()
             RequiredCandidateProbes = @('dns')
         }
-        $bindingFailure = $null
-        try {
-            $null = Invoke-CvrIdlePreflightTargetAcceptance @issue135Arguments
-        } catch {
-            $bindingFailure = $_.Exception.GetBaseException()
+        $script:issue135CallbackCalls = 0
+        $issue135NoOpCallback = { $script:issue135CallbackCalls++; throw 'Issue 135 callback ran before binding refusal.' }
+        foreach ($callbackCase in @(
+            [PSCustomObject]@{ Name = 'candidate-traffic'; Missing = 'CandidateTrafficScript'; Supplied = 'RecoveryVerificationScript' },
+            [PSCustomObject]@{ Name = 'recovery-verification'; Missing = 'RecoveryVerificationScript'; Supplied = 'CandidateTrafficScript' }
+        )) {
+            $callbackArguments = @{}
+            foreach ($name in $issue135Arguments.Keys) { $callbackArguments[$name] = $issue135Arguments[$name] }
+            $callbackArguments[$callbackCase.Supplied] = $issue135NoOpCallback
+            $callbackOutputsBefore = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
+            $callbackSnapshotBefore = Get-PreflightTestSnapshot -Paths $issue135TrackedPaths
+            $bindingFailure = $null
+            try {
+                $null = Invoke-CvrIdlePreflightTargetAcceptance @callbackArguments
+            } catch {
+                $bindingFailure = $_
+            }
+            $bindingException = if ($bindingFailure) { $bindingFailure.Exception.GetBaseException() } else { $null }
+            $bindingErrorId = if ($bindingFailure) { [string]$bindingFailure.FullyQualifiedErrorId } else { 'missing' }
+            $bindingParameter = if ($bindingException -and $bindingException.PSObject.Properties['ParameterName']) { [string]$bindingException.ParameterName } else { 'missing' }
+            Assert-PreflightTest (
+                $bindingException -is [System.Management.Automation.ParameterBindingException] -and
+                $bindingErrorId -ceq 'MissingMandatoryParameter,Invoke-CvrIdlePreflightTargetAcceptance' -and
+                $bindingParameter -ceq [string]$callbackCase.Missing
+            ) ('Verified staged Apply did not reject the missing ' + $callbackCase.Missing + ' callback with the exact mandatory-parameter error. observedId=' + $bindingErrorId + ' observedParameter=' + $bindingParameter)
+            $callbackOutputsAfter = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
+            Assert-CaptureOperatorNoOutput -Before $callbackOutputsBefore -After $callbackOutputsAfter -Reason ('issue-135-missing-' + $callbackCase.Name)
+            Assert-PreflightTestSnapshot -Before $callbackSnapshotBefore -Paths $issue135TrackedPaths
+            Assert-PreflightTest ($script:issue135CallbackCalls -eq 0) 'Verified staged Apply invoked a callback before rejecting the other missing callback.'
+            Write-Host ('STCVRC_CASE issue=135 case=missing-{0}-callback result=PASS noMutation=true outputs=unchanged errorId={1} parameter={2}' -f $callbackCase.Name, $bindingErrorId, $bindingParameter)
         }
-        Assert-PreflightTest (
-            $bindingFailure -is [System.Management.Automation.ParameterBindingException]
-        ) 'Verified staged Apply did not refuse before its required data-only callbacks were supplied.'
-
-        $issue135OutputsAfter = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
-        Assert-CaptureOperatorNoOutput -Before $issue135Outputs -After $issue135OutputsAfter -Reason 'issue-135-callback-boundary'
-        Assert-PreflightTestSnapshot -Before $issue135Snapshot -Paths $issue135TrackedPaths
         Write-Host ('STCVRC_CASE issue=135 case=valid-capture-plan-preflight-callback-boundary result=RED sameStage=true noMutation=true outputs=unchanged manifestSha256={0}' -f $manifestSha256)
         throw 'CVR_ISSUE_135_RED'
     }
