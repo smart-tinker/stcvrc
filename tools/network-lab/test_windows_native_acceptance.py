@@ -164,7 +164,8 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
             "if ($existingService.Status -ne 'Running')",
             "Assert-LiveServiceIdentity",
             "Wait-ServiceReady",
-            "Assert-LiveCoreIdentity",
+            "$serviceIdentity = Get-CvrNativeServiceProcessEvidence",
+            "Assert-LiveCoreIdentity -ExpectedServiceProcessId $serviceIdentity.ProcessId -ExpectedServiceStartTimeUtcTicks $serviceIdentity.StartTimeUtcTicks",
         ):
             with self.subTest(assertion=assertion):
                 self.assertIn(assertion, recovery_start)
@@ -172,15 +173,21 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, recovery_start)
         self.assertLess(recovery_start.index("$beforeStartSha"), recovery_start.index("Wait-ServiceReady"))
-        self.assertLess(recovery_start.index("Wait-ServiceReady"), recovery_start.index("Assert-LiveCoreIdentity"))
+        self.assertLess(recovery_start.index("Wait-ServiceReady"), recovery_start.index("$serviceIdentity = Get-CvrNativeServiceProcessEvidence"))
+        self.assertLess(recovery_start.index("$serviceIdentity = Get-CvrNativeServiceProcessEvidence"), recovery_start.index("Assert-LiveCoreIdentity"))
 
         live_identity = source.split("function Assert-LiveCoreIdentity", 1)[1].split(
-            "function Install-CvrRecoveryService", 1
+            "function Get-CvrNativeSavedIntentObservation", 1
         )[0]
-        for assertion in ("$serviceCore", "ParentProcessId", "$serviceRecord.ProcessId",
-                          "$script:expectedServiceCoreSha", "$script:verifiedCorePid"):
+        for assertion in ("$serviceCore", "ParentProcessId", "$ExpectedServiceProcessId",
+                          "$ExpectedServiceStartTimeUtcTicks", "$serviceBefore.ProcessId",
+                          "$serviceAfter.ProcessId", "$script:expectedServiceCoreSha",
+                          "$script:verifiedCorePid"):
             with self.subTest(assertion=assertion):
                 self.assertIn(assertion, live_identity)
+        self.assertEqual(live_identity.count("Get-CvrNativeServiceProcessEvidence"), 2)
+        self.assertLess(live_identity.index("$serviceBefore ="), live_identity.index("$allCores ="))
+        self.assertLess(live_identity.index("$allCores ="), live_identity.index("$serviceAfter ="))
 
         selected_ready = source.split("function Assert-SelectedProfileReady", 1)[1].split(
             "function Assert-SelectedSidecarProfileReady", 1
@@ -375,7 +382,8 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         identity = source.split("function Assert-LiveServiceIdentity", 1)[1].split("function Get-RuntimeYaml", 1)[0]
         for assertion in (
             "Get-CimInstance Win32_Service",
-            "$serviceRecord.ProcessId",
+            "$ExpectedServiceProcessId",
+            "$ExpectedServiceStartTimeUtcTicks",
             "$processes[0].ParentProcessId",
             "$processes[0].ExecutablePath",
             "$serviceCore",
