@@ -1754,9 +1754,9 @@ exit ([int]$operatorExitCode)
             throw 'Issue 135 synthetic installed GUI or service executable path is invalid.'
         }
         [IO.File]::WriteAllBytes($issue135GuiPath258, [IO.File]::ReadAllBytes($issue135GuiSourcePath258))
-        $null = Set-CvrIdleCaptureAcl -Path $issue135GuiPath258
+        $null = Assert-CvrIdleCaptureAcl -Path $issue135GuiPath258
         [IO.File]::WriteAllBytes($issue135ServiceExePath258, [IO.File]::ReadAllBytes($issue135ServiceExeSourcePath258))
-        $null = Set-CvrIdleCaptureAcl -Path $issue135ServiceExePath258
+        $null = Assert-CvrIdleCaptureAcl -Path $issue135ServiceExePath258
         if ((Get-FileHash -LiteralPath $issue135ServiceExePath258 -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -cne $issue135OldServiceExeSha256.ToLowerInvariant()) { throw 'Issue 135 synthetic service executable does not match the pinned preimage.' }
         if ((Get-FileHash -LiteralPath $guiPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -cne $issue135OldGuiSha256.ToLowerInvariant()) { throw 'Issue 135 synthetic installed GUI does not match the pinned preimage.' }
 
@@ -2063,7 +2063,7 @@ exit ([int]$operatorExitCode)
             Assert-PreflightTest (
                 $bindingException -is [System.Management.Automation.ParameterBindingException] -and
                 $bindingErrorId -ceq 'MissingMandatoryParameter,Invoke-CvrIdlePreflightTargetAcceptance' -and
-                $bindingParameter -ceq [string]$callbackCase.Missing
+                $bindingParameter -ceq ('-' + [string]$callbackCase.Missing)
             ) ('Verified staged Apply did not reject the missing ' + $callbackCase.Missing + ' callback with the exact mandatory-parameter error. observedId=' + $bindingErrorId + ' observedParameter=' + $bindingParameter)
             $callbackOutputsAfter = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
             Assert-CaptureOperatorNoOutput -Before $callbackOutputsBefore -After $callbackOutputsAfter -Reason ('issue-135-missing-' + $callbackCase.Name)
