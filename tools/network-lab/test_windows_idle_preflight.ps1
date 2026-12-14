@@ -2063,7 +2063,7 @@ exit ([int]$operatorExitCode)
             Assert-PreflightTest (
                 $bindingException -is [System.Management.Automation.ParameterBindingException] -and
                 $bindingErrorId -ceq 'MissingMandatoryParameter,Invoke-CvrIdlePreflightTargetAcceptance' -and
-                $bindingParameter -ceq ('-' + [string]$callbackCase.Missing)
+                $bindingParameter -ceq (' ' + [string]$callbackCase.Missing)
             ) ('Verified staged Apply did not reject the missing ' + $callbackCase.Missing + ' callback with the exact mandatory-parameter error. observedId=' + $bindingErrorId + ' observedParameter=' + $bindingParameter)
             $callbackOutputsAfter = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
             Assert-CaptureOperatorNoOutput -Before $callbackOutputsBefore -After $callbackOutputsAfter -Reason ('issue-135-missing-' + $callbackCase.Name)
