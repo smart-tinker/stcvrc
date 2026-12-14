@@ -981,8 +981,18 @@ function Get-CvrNativeSavedIntentObservation {
 }
 function Assert-CvrNativePositiveIntent {
     param([string]$ExpectedGeneration,[string]$ExpectedConfigSha256)
-    $observation = Get-CvrNativeSavedIntentObservation
-    if (-not $observation.ActiveOwnerPresent -or -not $observation.ActiveOwnerMatches -or -not $observation.DesiredStatePresent -or -not $observation.CoreShouldBeRunning -or -not $observation.LastClashConfigPresent -or [string]::IsNullOrEmpty([string]$observation.Generation) -or [string]::IsNullOrEmpty([string]$observation.LastClashConfigSha256)) { throw 'Synthetic saved-running intent is not owned by the current runner or lacks a valid saved config.' }
+    try {
+        $observation = Get-CvrNativeSavedIntentObservation
+    } catch {
+        Write-Host 'STCVRC_REPLAY_FIXTURE stage=positive-intent outcome=observation-unavailable'
+        throw
+    }
+    $generationPresent = -not [string]::IsNullOrEmpty([string]$observation.Generation)
+    $configHashPresent = -not [string]::IsNullOrEmpty([string]$observation.LastClashConfigSha256)
+    if (-not $observation.ActiveOwnerPresent -or -not $observation.ActiveOwnerMatches -or -not $observation.DesiredStatePresent -or -not $observation.CoreShouldBeRunning -or -not $observation.LastClashConfigPresent -or -not $generationPresent -or -not $configHashPresent) {
+        Write-Host "STCVRC_REPLAY_FIXTURE stage=positive-intent outcome=refused owner_present=$($observation.ActiveOwnerPresent) owner_matches=$($observation.ActiveOwnerMatches) desired_present=$($observation.DesiredStatePresent) running=$($observation.CoreShouldBeRunning) config_present=$($observation.LastClashConfigPresent) generation_present=$generationPresent config_hash_present=$configHashPresent"
+        throw 'Synthetic saved-running intent is not owned by the current runner or lacks a valid saved config.'
+    }
     if ($PSBoundParameters.ContainsKey('ExpectedGeneration') -and -not [StringComparer]::Ordinal.Equals([string]$observation.Generation,$ExpectedGeneration)) { throw 'Synthetic saved-running intent generation changed during the controlled replay.' }
     if ($PSBoundParameters.ContainsKey('ExpectedConfigSha256') -and -not [StringComparer]::Ordinal.Equals([string]$observation.LastClashConfigSha256,$ExpectedConfigSha256)) { throw 'Synthetic saved config changed during the controlled replay.' }
     return $observation

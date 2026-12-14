@@ -120,6 +120,29 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         self.assertIn("original pair after native recovery", source)
 
 
+    def test_positive_intent_refusal_logs_presence_flags_only(self):
+        source = NATIVE_SMOKE.read_text(encoding="utf-8")
+        guard = source.split("function Assert-CvrNativePositiveIntent", 1)[1].split(
+            "function Assert-CvrNativeExplicitIdleIntent", 1
+        )[0]
+        refusal = next(line for line in guard.splitlines() if "outcome=refused" in line)
+        for field in (
+            "owner_present=$($observation.ActiveOwnerPresent)",
+            "owner_matches=$($observation.ActiveOwnerMatches)",
+            "desired_present=$($observation.DesiredStatePresent)",
+            "running=$($observation.CoreShouldBeRunning)",
+            "config_present=$($observation.LastClashConfigPresent)",
+            "generation_present=$generationPresent",
+            "config_hash_present=$configHashPresent",
+        ):
+            with self.subTest(field=field):
+                self.assertIn(field, refusal)
+        for value in ("$observation.Generation", "$observation.LastClashConfigSha256"):
+            with self.subTest(value=value):
+                self.assertNotIn(value, refusal)
+        self.assertIn("outcome=observation-unavailable", guard)
+
+
     def test_recovery_keeps_helper_service_running_and_checks_service_readiness(self):
         source = NATIVE_SMOKE.read_text(encoding="utf-8")
         recovery_install = source.split("function Install-CvrRecoveryService", 1)[1].split(
