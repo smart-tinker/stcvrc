@@ -142,6 +142,23 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
                 self.assertNotIn(value, refusal)
         self.assertIn("outcome=observation-unavailable", guard)
 
+        replay = source.split("function Invoke-CvrNativeServiceIntentReplayAcceptance", 1)[1].split(
+            "function Install-CvrRecoveryService", 1
+        )[0]
+        boundaries = (
+            "substep=intent outcome=begin",
+            "$intentBeforeReplay = Assert-CvrNativePositiveIntent",
+            "substep=intent outcome=pass",
+            "substep=service-identity outcome=begin",
+            "$beforeReplayService = Get-CvrNativeServiceProcessEvidence",
+            "substep=service-identity outcome=pass",
+            "substep=core-identity outcome=begin",
+            "$beforeReplay = Get-CvrNativeServiceCoreEvidence -ExpectedService $beforeReplayService",
+            "substep=core-identity outcome=pass",
+        )
+        offsets = [replay.index(boundary) for boundary in boundaries]
+        self.assertEqual(offsets, sorted(offsets))
+
 
     def test_recovery_keeps_helper_service_running_and_checks_service_readiness(self):
         source = NATIVE_SMOKE.read_text(encoding="utf-8")

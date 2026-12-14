@@ -1258,9 +1258,17 @@ function Invoke-CvrNativeServiceIntentReplayAcceptance {
         if (([string]$runtime.mode).ToLowerInvariant() -cne 'service' -or ([string]$runtime.service).ToLowerInvariant() -cne 'ready' -or -not [bool]$runtime.serviceUsable) { throw 'The preflight runtime is not verified service mode.' }
         Test-CvrNativeServiceReplayEvidenceGuardFixtures
         $stage = 'verify positive intent from the completed seed restart'
+        Write-Host 'STCVRC_REPLAY_FIXTURE stage=positive-intent substep=intent outcome=begin'
         $intentBeforeReplay = Assert-CvrNativePositiveIntent
+        Write-Host 'STCVRC_REPLAY_FIXTURE stage=positive-intent substep=intent outcome=pass'
+        $stage = 'capture service identity before controlled replay'
+        Write-Host 'STCVRC_REPLAY_FIXTURE stage=positive-intent substep=service-identity outcome=begin'
         $beforeReplayService = Get-CvrNativeServiceProcessEvidence
+        Write-Host 'STCVRC_REPLAY_FIXTURE stage=positive-intent substep=service-identity outcome=pass'
+        $stage = 'capture service-owned core identity before controlled replay'
+        Write-Host 'STCVRC_REPLAY_FIXTURE stage=positive-intent substep=core-identity outcome=begin'
         $beforeReplay = Get-CvrNativeServiceCoreEvidence -ExpectedService $beforeReplayService
+        Write-Host 'STCVRC_REPLAY_FIXTURE stage=positive-intent substep=core-identity outcome=pass'
 
         $stage = 'SCM shutdown with intent preserved'
         $null = Set-CvrNativeScmServiceState -TargetState 'Stopped'
