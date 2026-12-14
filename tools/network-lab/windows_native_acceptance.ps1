@@ -1215,6 +1215,7 @@ function Test-CvrNativeServiceReplayEvidenceGuardFixtures {
     Write-CvrNativeGuardFixtureResult -CaseName 'service-creation-time-binding' -Observed $observed -ExpectedOutcome expected-refusal -Failures $failed
 
     $serviceEvidenceCommand = Get-Command -Name Get-CvrNativeServiceProcessEvidence -CommandType Function -ErrorAction Stop
+    $serviceEvidenceScriptBlock = $serviceEvidenceCommand.ScriptBlock
     $serviceEvidenceState = [PSCustomObject]@{
         Calls = 0
         First = $service
@@ -1232,10 +1233,20 @@ function Test-CvrNativeServiceReplayEvidenceGuardFixtures {
             Assert-LiveCoreIdentity -ExpectedServiceProcessId ([int]$service.ProcessId) -ExpectedServiceStartTimeUtcTicks ([long]$service.StartTimeUtcTicks)
         }
     } finally {
-        $null = Set-Item -Path 'Function:\Get-CvrNativeServiceProcessEvidence' -Value $serviceEvidenceCommand.ScriptBlock
+        $null = Set-Item -Path 'Function:\Get-CvrNativeServiceProcessEvidence' -Value $serviceEvidenceScriptBlock
+    }
+    $serviceEvidenceRestoredCommand = Get-Command -Name Get-CvrNativeServiceProcessEvidence -CommandType Function -ErrorAction Stop
+    if (-not [object]::ReferenceEquals($serviceEvidenceScriptBlock, $serviceEvidenceRestoredCommand.ScriptBlock)) {
+        throw 'Synthetic service process evidence function was not restored by reference.'
+    }
+    $restoredServiceEvidence = Get-CvrNativeServiceProcessEvidence
+    if ([int]$restoredServiceEvidence.ProcessId -ne [int]$service.ProcessId -or
+        [long]$restoredServiceEvidence.StartTimeUtcTicks -ne [long]$service.StartTimeUtcTicks -or
+        $serviceEvidenceState.Calls -ne 2) {
+        throw 'Synthetic service evidence mock escaped its bounded replacement fixture.'
     }
     Write-CvrNativeGuardFixtureResult -CaseName 'service-replacement-between-samples' -Observed $observed -ExpectedOutcome expected-refusal -Failures $failed
-    Write-Host "STCVRC_REPLAY_FIXTURE stage=service-intent-guard case=service-replacement-between-samples samples=$($serviceEvidenceState.Calls)"
+    Write-Host "STCVRC_REPLAY_FIXTURE stage=service-intent-guard case=service-replacement-between-samples samples=$($serviceEvidenceState.Calls) provider-restored=True"
 
     Write-Host "STCVRC_REPLAY_FIXTURE stage=service-intent-guard cases=7 failures=$($failed.Count) outcome=$(if ($failed.Count) { 'fail' } else { 'pass' })"
     if ($failed.Count) { throw ('Synthetic service-intent evidence fixtures failed: ' + ($failed -join ', ')) }
