@@ -24,83 +24,6 @@ function Assert-CvrIdlePackagedRestoreState {
     return [bool]$true
 }
 
-function Assert-CvrIdleCandidateTrafficVerification {
-    param(
-        [Parameter(Mandatory)][object]$Verification,
-        [Parameter(Mandatory)][object]$Request,
-        [Parameter(Mandatory)][DateTime]$StartedUtc,
-        [Parameter(Mandatory)][DateTime]$CompletedUtc
-    )
-    if ($StartedUtc.Kind -ne [DateTimeKind]::Utc -or $CompletedUtc.Kind -ne [DateTimeKind]::Utc -or
-        $CompletedUtc -lt $StartedUtc) { throw 'Candidate traffic verification interval is invalid.' }
-    if ([string]$Request.challenge -notmatch '^[0-9a-f]{32}$' -or
-        [string]$Request.candidateCoreSha256 -notmatch '^[0-9a-f]{64}$' -or
-        [string]$Request.candidateGuiSha256 -notmatch '^[0-9a-f]{64}$' -or
-        [string]$Request.candidateServiceExeSha256 -notmatch '^[0-9a-f]{64}$') {
-        throw 'Candidate traffic request identity is incomplete.'
-    }
-    $schema = $Verification.PSObject.Properties['schemaVersion']
-    $status = $Verification.PSObject.Properties['status']
-    $candidateGui = $Verification.PSObject.Properties['candidateGuiSha256']
-    $candidateServiceExe = $Verification.PSObject.Properties['candidateServiceExeSha256']
-    if (-not $schema -or ($schema.Value -isnot [int] -and $schema.Value -isnot [long]) -or
-        [long]$schema.Value -ne 1 -or -not $status -or [string]$status.Value -cne 'PASS' -or
-        [string]$Verification.challenge -cne [string]$Request.challenge -or
-        [string]$Verification.candidateCoreSha256 -cne [string]$Request.candidateCoreSha256 -or
-        -not $candidateGui -or [string]$candidateGui.Value -cne [string]$Request.candidateGuiSha256 -or
-        -not $candidateServiceExe -or [string]$candidateServiceExe.Value -cne [string]$Request.candidateServiceExeSha256) {
-        throw 'Candidate traffic verification receipt is missing or does not bind to this candidate.'
-    }
-    $required = @($Request.requiredProbes)
-    if (-not $required.Count -or @($required | Where-Object { $_ -cnotin @('dns','http','https','udp') }).Count) {
-        throw 'Candidate traffic request contains a noncanonical probe name.'
-    }
-    $probes = @($Verification.probes)
-    if ($required.Count -lt 1 -or $probes.Count -ne $required.Count) {
-        throw 'Candidate traffic verification did not cover every approved probe.'
-    }
-    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    $processIds = [Collections.Generic.List[int]]::new()
-    foreach ($probe in $probes) {
-        $protocolProperty = $probe.PSObject.Properties['protocol']
-        $passedProperty = $probe.PSObject.Properties['passed']
-        $timeProperty = $probe.PSObject.Properties['observedAtUtcMs']
-        $pidProperty = $probe.PSObject.Properties['processId']
-        $hashProperty = $probe.PSObject.Properties['coreSha256']
-        $observedAtUtc = $null
-        if ($timeProperty -and ($timeProperty.Value -is [int] -or $timeProperty.Value -is [long]) -and [long]$timeProperty.Value -gt 0) {
-            try { $observedAtUtc = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$timeProperty.Value).UtcDateTime } catch {
-                throw 'Candidate traffic probe observation time is invalid.'
-            }
-        }
-        if (-not $protocolProperty -or $protocolProperty.Value -isnot [string] -or
-            $required -cnotcontains [string]$protocolProperty.Value -or
-            -not $seen.Add([string]$protocolProperty.Value) -or
-            -not $passedProperty -or $passedProperty.Value -isnot [bool] -or -not $passedProperty.Value -or
-            -not $observedAtUtc -or $observedAtUtc -lt $StartedUtc -or $observedAtUtc -gt $CompletedUtc -or
-            -not $pidProperty -or ($pidProperty.Value -isnot [int] -and $pidProperty.Value -isnot [long]) -or [long]$pidProperty.Value -le 0 -or
-            -not $hashProperty -or [string]$hashProperty.Value -cne [string]$Request.candidateCoreSha256) {
-            throw 'Candidate traffic probe evidence is incomplete or does not match the candidate.'
-        }
-        if ($processIds.Count -and $processIds[0] -ne [int]$pidProperty.Value) {
-            throw 'Candidate traffic probes were not served by one stable candidate core process.'
-        }
-        $processIds.Add([int]$pidProperty.Value)
-    }
-    foreach ($protocol in $required) {
-        if (-not $seen.Contains([string]$protocol)) { throw 'Candidate traffic verification omitted an approved probe.' }
-    }
-    return [PSCustomObject]@{
-        status = 'PASS'
-        protocols = [string[]]$required
-        processIds = [int[]]$processIds.ToArray()
-        candidateCoreSha256 = [string]$Request.candidateCoreSha256
-        candidateGuiSha256 = [string]$Request.candidateGuiSha256
-        candidateServiceExeSha256 = [string]$Request.candidateServiceExeSha256
-        verifiedAtUtc = $CompletedUtc
-    }
-}
-
 function Get-CvrIdleLegacyRestoreDiagnosticDetails {
     [CmdletBinding()]
     param([AllowNull()][string]$Message)
@@ -276,17 +199,10 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
         [Parameter(Mandatory)][System.Collections.IDictionary]$ExpectedPins,
         [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedCandidateGuiSha256,
         [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedCandidateServiceExeSha256,
-        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][ValidateSet('dns','http','https','udp')][string[]]$RequiredCandidateProbes,
-        [Parameter(Mandatory)][scriptblock]$CandidateTrafficScript,
-        [Parameter(Mandatory)][scriptblock]$RecoveryVerificationScript,
         [AllowEmptyCollection()][Collections.Generic.List[string]]$NativeFailures,
         [AllowEmptyCollection()][Collections.Generic.List[object]]$NativeIntervals,
         [AllowEmptyCollection()][Collections.Generic.List[object]]$PhaseBoundaries
     )
-    if (@($RequiredCandidateProbes | Where-Object { $_ -cnotin @('dns','http','https','udp') }).Count -or
-        @($RequiredCandidateProbes | Select-Object -Unique).Count -ne $RequiredCandidateProbes.Count) {
-        throw 'Approved candidate probe names must be canonical and unique.'
-    }
     if ($null -eq $NativeFailures) { $NativeFailures = [Collections.Generic.List[string]]::new() }
     if ($null -eq $NativeIntervals) { $NativeIntervals = [Collections.Generic.List[object]]::new() }
     if ($null -eq $PhaseBoundaries) { $PhaseBoundaries = [Collections.Generic.List[object]]::new() }
@@ -305,7 +221,9 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
             'windows_legacy_state_transaction.ps1',
             'windows_idle_transaction.ps1',
             'windows_idle_capture_operator.ps1',
-            'windows_idle_target_runtime.ps1'
+            'windows_native_waits.ps1',
+            'windows_idle_target_runtime.ps1',
+            'windows_idle_runtime_probes.ps1'
         )) {
             $relative = 'tools/network-lab/' + $name
             if (@($manifest.files | Where-Object { [string]$_.path -ceq $relative }).Count -ne 1) {
@@ -316,7 +234,13 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
             if ($item.PSIsContainer -or (([int]$item.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0)) {
                 throw 'Verified target operator dependency is not a regular stage file.'
             }
-            . $path
+            if ($name -ceq 'windows_native_waits.ps1') {
+                . $path
+            } elseif ($name -ceq 'windows_idle_runtime_probes.ps1') {
+                . $path -Mode Library -ExpectedStageRoot $verifiedStageRoot -ExpectedPackageManifestSha256 $verifiedPackageManifestSha256
+            } else {
+                . $path
+            }
         }
 
     $callbackFunctions = @{}
@@ -333,12 +257,9 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
     $candidateGuiSha = $ExpectedCandidateGuiSha256.ToLowerInvariant()
     $candidateServiceExeSha = $ExpectedCandidateServiceExeSha256.ToLowerInvariant()
     $refreshPins = $normalizedExpectedPins
-    $candidateTrafficScript = $CandidateTrafficScript
-    $recoveryVerificationScript = $RecoveryVerificationScript
-    $requiredCandidateProbes = [string[]]$RequiredCandidateProbes
-    $trafficSummary = [PSCustomObject]@{
-        value = [PSCustomObject]@{ status='NOT_RUN'; protocols=@(); processIds=@(); candidateCoreSha256=$null; candidateGuiSha256=$null; candidateServiceExeSha256=$null; verifiedAtUtc=$null }
-    }
+    $requiredCandidateProbes = [string[]]@('dns','http')
+    $trafficSummary = [PSCustomObject]@{ value = [PSCustomObject]@{ status='NOT_RUN'; phase='candidate'; protocols=@(); coreProcessId=$null; coreSha256=$null; tunEnabled=$false; cleanupConfirmed=$false; verifiedAtUtc=$null } }
+    $recoveryTrafficSummary = [PSCustomObject]@{ value = [PSCustomObject]@{ status='NOT_RUN'; phase='recovery'; protocols=@(); coreProcessId=$null; coreSha256=$null; tunEnabled=$false; cleanupConfirmed=$false; verifiedAtUtc=$null } }
     $progressState = [ordered]@{ ActionStep='not-started'; RestoreStep='not-started' }
 
     $targetTransactionArguments = @{
@@ -391,7 +312,10 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
             $null = Stop-CvrRunnerRuntime
 
             $progressState.ActionStep = 'action-candidate-traffic'
-            $trafficChallenge = [Guid]::NewGuid().ToString('N')
+            $trafficStartedUtc = [DateTime]::UtcNow
+            $trafficVerification = Invoke-CvrIdleHostCoreExercise -Context $context -Phase candidate -NativeIntervals $runtimeLists.NativeIntervals -PhaseBoundaries $runtimeLists.PhaseBoundaries
+            $trafficCompletedUtc = [DateTime]::UtcNow
+            $trafficChallenge = [string]$trafficVerification.challenge
             $trafficRequest = [PSCustomObject]@{
                 challenge = $trafficChallenge
                 installDirectory = $install2510
@@ -402,20 +326,6 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
                 serviceCorePath = [IO.Path]::GetFullPath((Join-Path $env:ProgramData 'clash-verge-service\cores\verge-mihomo.exe'))
                 requiredProbes = $requiredCandidateProbes
             }
-            $callbackRequest = [PSCustomObject]@{
-                challenge = [string]$trafficRequest.challenge
-                installDirectory = [string]$trafficRequest.installDirectory
-                candidateCoreSha256 = [string]$trafficRequest.candidateCoreSha256
-                candidateGuiSha256 = [string]$trafficRequest.candidateGuiSha256
-                candidateServiceExeSha256 = [string]$trafficRequest.candidateServiceExeSha256
-                programFilesCorePath = [string]$trafficRequest.programFilesCorePath
-                serviceCorePath = [string]$trafficRequest.serviceCorePath
-                requiredProbes = [string[]]@($trafficRequest.requiredProbes)
-            }
-            $trafficStartedUtc = [DateTime]::UtcNow
-            $trafficVerification = $null
-            try { $trafficVerification = Invoke-CvrIdleCallback -Callback $candidateTrafficScript -FunctionContext $callbackFunctions -Arguments @($callbackRequest) }
-            finally { $trafficCompletedUtc = [DateTime]::UtcNow }
             return [PSCustomObject]@{
                 version = '2.5.10'
                 sourceManifestSha256 = [string]$context.SourceManifestSha256
@@ -434,7 +344,7 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
             $progressState.ActionStep = 'candidate-verify-identity'
             $null = Assert-CvrIdlePackagedCandidateIdentity -Context $context -ActionResult $actionResult
             $progressState.ActionStep = 'candidate-verify-traffic'
-            $trafficSummary.value = Assert-CvrIdleCandidateTrafficVerification -Verification $actionResult.trafficVerification -Request $actionResult.trafficRequest -StartedUtc $actionResult.trafficStartedUtc -CompletedUtc $actionResult.trafficCompletedUtc
+            $trafficSummary.value = Assert-CvrIdleCoreExerciseReceipt -Verification $actionResult.trafficVerification -Context $context -Phase candidate -Challenge ([string]$actionResult.trafficChallenge) -StartedUtc $actionResult.trafficStartedUtc -CompletedUtc $actionResult.trafficCompletedUtc
             $capture = $context.Capture
             $installDirectory = [IO.Path]::GetFullPath([string]$capture.installDirectory)
             $candidateCoreSha = [string]$context.ExpectedPins.candidateCore
@@ -525,10 +435,7 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
 
             $progressState.RestoreStep = 'restore-stop-before-preimages'
             $preimageRestore = {
-                param(
-                    $restoreProgressState,
-                    [Parameter(Mandatory = $true)][scriptblock]$recoveryVerificationCallback
-                )
+                param($restoreProgressState)
                 Write-Host 'Idle preimage callback entered.'
                 try {
                     Write-Host 'Idle preimage stage=restore-preimage-gui-file'
@@ -606,17 +513,14 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
                             expectedServiceCoreSha256 = [string]$capture.corePair.service.sha256
                             recoveryServiceCorePreimagePath = [string]$capture.corePair.service.backup
                         }
-                        $recoveryVerified = Invoke-CvrIdleCallback -Callback $recoveryVerificationCallback -FunctionContext $callbackFunctions -Arguments @($recoveryRequest)
-                        if ($recoveryVerified -isnot [bool] -or -not $recoveryVerified) { throw 'Recovery acceptance callback did not pass.' }
+                        $recoveryStartedUtc = [DateTime]::UtcNow
+                        $recoveryVerification = Invoke-CvrIdleHostCoreExercise -Context $context -Phase recovery -NativeIntervals $runtimeLists.NativeIntervals -PhaseBoundaries $runtimeLists.PhaseBoundaries
+                        $recoveryCompletedUtc = [DateTime]::UtcNow
+                        $recoveryTrafficSummary.value = Assert-CvrIdleCoreExerciseReceipt -Verification $recoveryVerification -Context $context -Phase recovery -Challenge ([string]$recoveryVerification.challenge) -StartedUtc $recoveryStartedUtc -CompletedUtc $recoveryCompletedUtc
                     } catch {
                         $recoveryErrorRecord = $_
                         $recoveryException = $recoveryErrorRecord.Exception.GetBaseException()
                         $restoreState.recoveryVerificationErrorType = $recoveryException.GetType().Name
-                        $callbackValueType = 'null'
-                        if ($null -ne $recoveryVerificationCallback) {
-                            $callbackValueType = $recoveryVerificationCallback.GetType().Name
-                            if ($callbackValueType -notmatch '^[A-Za-z][A-Za-z0-9_.]{0,63}$') { $callbackValueType = 'unknown' }
-                        }
                         $commandName = 'unknown'
                         $commandProperty = $recoveryException.PSObject.Properties['CommandName']
                         if ($commandProperty -and $commandProperty.Value -is [string]) {
@@ -644,20 +548,17 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
                             $candidateLine = [int]$invocationInfo.ScriptLineNumber
                             if ($candidateLine -gt 0 -and $candidateLine -le 100000) { $callsiteLine = [string]$candidateLine }
                         }
-                        Write-Host ('Idle recovery verification diagnostic type={0} command={1} parameter={2} callback={3} callsite={4}@{5}:{6}' -f $restoreState.recoveryVerificationErrorType, $commandName, $parameterName, $callbackValueType, $callsiteFunction, $callsiteFile, $callsiteLine) -ForegroundColor Red
+                        Write-Host ('Idle recovery verification diagnostic type={0} command={1} parameter={2} callsite={3}@{4}:{5}' -f $restoreState.recoveryVerificationErrorType, $commandName, $parameterName, $callsiteFunction, $callsiteFile, $callsiteLine) -ForegroundColor Red
                     }
                 } else {
                     $restoreState.recoveryVerificationErrorType = 'PreimageRestoreIncomplete'
                 }
             }.GetNewClosure()
-            $null = Invoke-CvrIdleStoppedMutation -StopScript $stopScript -MutationScript $preimageRestore -CallbackFunctions $callbackFunctions -MutationArguments @($progressState, $recoveryVerificationScript)
+            $null = Invoke-CvrIdleStoppedMutation -StopScript $stopScript -MutationScript $preimageRestore -CallbackFunctions $callbackFunctions -MutationArguments @($progressState)
 
             $progressState.RestoreStep = 'restore-stop-before-final-preimages'
             $finalRestore = {
-                param(
-                    $restoreProgressState,
-                    [Parameter(Mandatory = $true)][scriptblock]$recoveryVerificationCallback
-                )
+                param($restoreProgressState)
                 $restoreProgressState.RestoreStep = 'restore-final-gui-preimage'
                 try {
                     $null = Restore-CvrIdleFilePreimage -Entry $capture.rollbackState.gui -Role 'gui' -ExpectedPath ([string]$capture.pinnedFiles.gui258) -ExpectedLocalRoot $localRoot -ExpectedDirectory $installDirectory -ExpectedSha256 ([string]$context.ExpectedPins.gui258)
@@ -738,7 +639,7 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
                 $restoreProgressState.RestoreStep = 'restore-final-return'
                 return $restored
             }.GetNewClosure()
-            return Invoke-CvrIdleStoppedMutation -StopScript $stopScript -MutationScript $finalRestore -CallbackFunctions $callbackFunctions -MutationArguments @($progressState, $recoveryVerificationScript)
+            return Invoke-CvrIdleStoppedMutation -StopScript $stopScript -MutationScript $finalRestore -CallbackFunctions $callbackFunctions -MutationArguments @($progressState)
         }.GetNewClosure()
         VerifyScript = {
             param($context,$restored,$actionResult)
@@ -761,6 +662,7 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
         restoreFailureLocation = $targetTransactionResult.restoreFailureLocation
         restoreFailureFrames = $targetTransactionResult.restoreFailureFrames
         candidateTrafficVerification = $trafficSummary.value
+        recoveryTrafficVerification = $recoveryTrafficSummary.value
     }
     } finally {
         foreach ($handle in @($binding.OpenFiles)) { if ($handle) { $handle.Dispose() } }

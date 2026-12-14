@@ -1340,3 +1340,493 @@ function Stop-CvrRuntimeProcessTree {
     Set-CvrRuntimeStopUnconfirmed
     throw 'CVR process tree remained present after the bounded stop.'
 }
+
+function Get-CvrIdleHostExercisePort([Collections.Generic.HashSet[int]]$UsedPorts,[ValidateSet('tcp','udp')][string]$Transport) {
+    if ($Transport -ceq 'tcp') {
+        $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+        try { $listener.Start(); $port = [int]$listener.LocalEndpoint.Port } finally { $listener.Stop() }
+    } else {
+        $socket = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
+        try { $port = [int]$socket.Client.LocalEndPoint.Port } finally { $socket.Dispose() }
+    }
+    if ($port -lt 1 -or -not $UsedPorts.Add($port)) { throw 'Host exercise could not reserve a distinct loopback port.' }
+    return $port
+}
+
+function New-CvrIdleHostProtectedFile([string]$Path, [byte[]]$Bytes) {
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    $stream.Dispose()
+    $null = Set-CvrIdleCaptureAcl -Path $Path
+    [IO.File]::WriteAllBytes($Path, $Bytes)
+    $null = Assert-CvrIdleCaptureAcl -Path $Path
+}
+
+function Get-CvrIdleHostExerciseProcessIdentity {
+    param(
+        [Parameter(Mandatory)][object]$NativeProcess,
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Sha256,
+        [Parameter(Mandatory)][DateTime]$LaunchStartedUtc,
+        [Parameter(Mandatory)][string]$ExpectedOwnerSid
+    )
+    $jobSnapshot = Get-CvrNativeJobProcessIdSnapshot -NativeProcess $NativeProcess
+    if (-not $jobSnapshot.Complete -or -not $jobSnapshot.Stable -or $jobSnapshot.RootExited -or
+        [uint64]$jobSnapshot.RootProcessId -eq 0 -or
+        @($jobSnapshot.ProcessIds).Count -ne 1 -or
+        [uint64]$jobSnapshot.ProcessIds[0] -ne [uint64]$jobSnapshot.RootProcessId) {
+        throw 'Host exercise process job identity is ambiguous.'
+    }
+    $processId = [int]$jobSnapshot.RootProcessId
+    $rows = @(Get-CvrRuntimeProcessSnapshot | Where-Object { [int]$_.ProcessId -eq $processId })
+    if ($rows.Count -ne 1 -or
+        [IO.Path]::GetFullPath([string]$rows[0].ExecutablePath) -ine [IO.Path]::GetFullPath($Path) -or
+        [string]$rows[0].Name -ine [IO.Path]::GetFileName($Path) -or
+        $null -eq $rows[0].CreationUtc -or
+        $rows[0].CreationUtc -lt $LaunchStartedUtc.AddSeconds(-3) -or
+        $rows[0].CreationUtc -gt [DateTime]::UtcNow.AddSeconds(1)) {
+        throw 'Host exercise process start identity is invalid.'
+    }
+    $ownerSid = Get-CvrRuntimeProcessOwnerSid -Process $rows[0]
+    if ($ownerSid -cne $ExpectedOwnerSid) { throw 'Host exercise process owner differs from the current operator.' }
+    $aclSha = Get-CvrRuntimeProbeAclSha -Path $Path
+    $expected = [PSCustomObject]@{
+        processId = $processId
+        imagePath = [IO.Path]::GetFullPath($Path)
+        imageName = [IO.Path]::GetFileName($Path)
+        sha256 = $Sha256.ToLowerInvariant()
+        aclSha256 = $aclSha
+    }
+    $verified = Assert-CvrRuntimeProbeProcess -Expected $expected -CanonicalPath ([string]$expected.imagePath) -ExpectedOwnerSid $ExpectedOwnerSid
+    return [PSCustomObject]@{
+        processId = [int]$verified.ProcessId
+        startTimeUtc = [DateTime]$rows[0].CreationUtc
+        imagePath = [string]$expected.imagePath
+        sha256 = [string]$verified.Sha256
+        ownerSid = [string]$ExpectedOwnerSid
+        aclSha256 = [string]$verified.AclSha256
+    }
+}
+
+function Assert-CvrIdleCoreExerciseReceipt {
+    param(
+        [Parameter(Mandatory)][object]$Verification,
+        [Parameter(Mandatory)][object]$Context,
+        [Parameter(Mandatory)][ValidateSet('candidate','recovery')][string]$Phase,
+        [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{32}$')][string]$Challenge,
+        [Parameter(Mandatory)][DateTime]$StartedUtc,
+        [Parameter(Mandatory)][DateTime]$CompletedUtc
+    )
+    $corePath = if ($Phase -ceq 'candidate') {
+        [IO.Path]::GetFullPath((Join-Path ([string]$Context.Capture.installDirectory) 'verge-mihomo.exe'))
+    } else {
+        [IO.Path]::GetFullPath([string]$Context.Capture.corePair.service.path)
+    }
+    $coreSha = if ($Phase -ceq 'candidate') { [string]$Context.ExpectedPins.candidateCore } else { [string]$Context.ExpectedPins.serviceCore }
+    $expectedOwnerSid = [string]$Context.Capture.rollbackState.observer.ownerSid
+    $currentOwnerSid = [string](Get-CvrRuntimeCurrentProcessOwner).Sid
+    $expectedServerPath = [IO.Path]::GetFullPath((Join-Path $PSHOME 'powershell.exe'))
+    $core = $Verification.PSObject.Properties['coreProcess']
+    $server = $Verification.PSObject.Properties['serverProcess']
+    $cleanup = $Verification.PSObject.Properties['cleanup']
+    $schema = $Verification.PSObject.Properties['schemaVersion']
+    $probes = @($Verification.probes)
+    if ($StartedUtc.Kind -ne [DateTimeKind]::Utc -or $CompletedUtc.Kind -ne [DateTimeKind]::Utc -or
+        $CompletedUtc -lt $StartedUtc -or
+        -not $schema -or ($schema.Value -isnot [int] -and $schema.Value -isnot [long]) -or [long]$schema.Value -ne 1 -or
+        [string]$Verification.status -cne 'PASS' -or
+        [string]$Verification.phase -cne $Phase -or
+        [string]$Verification.challenge -cne $Challenge -or
+        $expectedOwnerSid -notmatch '^S-\d(-\d+)+$' -or $currentOwnerSid -cne $expectedOwnerSid -or
+        [string]$Verification.sourceManifestSha256 -ine [string]$Context.SourceManifestSha256 -or
+        $Verification.tunEnabled -isnot [bool] -or $Verification.tunEnabled -or
+        $Verification.startedAtUtc -isnot [DateTime] -or $Verification.startedAtUtc -lt $StartedUtc -or $Verification.startedAtUtc -gt $CompletedUtc -or
+        $Verification.completedAtUtc -isnot [DateTime] -or $Verification.completedAtUtc -lt $StartedUtc -or $Verification.completedAtUtc -gt $CompletedUtc -or
+        -not $core -or $core.Value -isnot [PSCustomObject] -or
+        ($core.Value.processId -isnot [int] -and $core.Value.processId -isnot [long]) -or [long]$core.Value.processId -le 0 -or
+        $core.Value.startTimeUtc -isnot [DateTime] -or $core.Value.startTimeUtc -lt $StartedUtc -or $core.Value.startTimeUtc -gt $CompletedUtc -or
+        [IO.Path]::GetFullPath([string]$core.Value.imagePath) -ine $corePath -or
+        [string]$core.Value.sha256 -cne $coreSha -or
+        [string]$core.Value.ownerSid -cne $expectedOwnerSid -or
+        [string]$core.Value.aclSha256 -notmatch '^[0-9a-f]{64}$' -or
+        -not $server -or $server.Value -isnot [PSCustomObject] -or
+        ($server.Value.processId -isnot [int] -and $server.Value.processId -isnot [long]) -or [long]$server.Value.processId -le 0 -or
+        [int]$server.Value.processId -eq [int]$core.Value.processId -or
+        $server.Value.startTimeUtc -isnot [DateTime] -or $server.Value.startTimeUtc -lt $StartedUtc -or $server.Value.startTimeUtc -gt $CompletedUtc -or
+        [IO.Path]::GetFullPath([string]$server.Value.imagePath) -ine $expectedServerPath -or
+        [string]$server.Value.ownerSid -cne $expectedOwnerSid -or
+        [string]$server.Value.sha256 -notmatch '^[0-9a-f]{64}$' -or
+        (Get-FileHash -LiteralPath $expectedServerPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -cne [string]$server.Value.sha256 -or
+        [string]$server.Value.aclSha256 -notmatch '^[0-9a-f]{64}$' -or
+        -not $cleanup -or $cleanup.Value -isnot [PSCustomObject] -or
+        $cleanup.Value.coreTreeStopped -isnot [bool] -or -not $cleanup.Value.coreTreeStopped -or
+        $cleanup.Value.serverTreeStopped -isnot [bool] -or -not $cleanup.Value.serverTreeStopped -or
+        $cleanup.Value.listenersReleased -isnot [bool] -or -not $cleanup.Value.listenersReleased -or
+        $cleanup.Value.temporaryStateRemoved -isnot [bool] -or -not $cleanup.Value.temporaryStateRemoved -or
+        $probes.Count -ne 2) {
+        throw 'Host exercise receipt does not bind the expected owner, core, challenge, probes and cleanup.'
+    }
+    $expectedHttpSha = Get-CvrRuntimeProbeSha256 -Bytes ([Text.UTF8Encoding]::new($false,$true).GetBytes('STCVRC-ISSUE135-' + $Challenge))
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($probe in $probes) {
+        $protocol = [string]$probe.protocol
+        $responseSha = [string]$probe.responseSha256
+        if ($protocol -cnotin @('dns','http') -or
+            -not $seen.Add($protocol) -or
+            $probe.passed -isnot [bool] -or -not $probe.passed -or
+            ($probe.processId -isnot [int] -and $probe.processId -isnot [long]) -or
+            [int]$probe.processId -ne [int]$core.Value.processId -or
+            ($probe.listenerOwnerPid -isnot [int] -and $probe.listenerOwnerPid -isnot [long]) -or
+            [int]$probe.listenerOwnerPid -ne [int]$core.Value.processId -or
+            [string]$probe.coreSha256 -cne $coreSha -or
+            $responseSha -notmatch '^[0-9a-f]{64}$' -or
+            ($protocol -ceq 'http' -and
+                (($probe.targetListenerOwnerPid -isnot [int] -and $probe.targetListenerOwnerPid -isnot [long]) -or
+                    [int]$probe.targetListenerOwnerPid -ne [int]$server.Value.processId -or $responseSha -cne $expectedHttpSha)) -or
+            $probe.observedAtUtc -isnot [DateTime] -or
+            $probe.observedAtUtc -lt $StartedUtc -or $probe.observedAtUtc -gt $CompletedUtc) {
+            throw 'Host exercise receipt contains invalid DNS or HTTP evidence.'
+        }
+    }
+    if (-not $seen.Contains('dns') -or -not $seen.Contains('http')) { throw 'Host exercise receipt omitted a required loopback probe.' }
+    return [PSCustomObject]@{
+        status = 'PASS'
+        phase = $Phase
+        challenge = $Challenge
+        coreProcessId = [int]$core.Value.processId
+        coreStartTimeUtc = [DateTime]$core.Value.startTimeUtc
+        coreSha256 = $coreSha
+        protocols = [string[]]@('dns','http')
+        tunEnabled = [bool]$false
+        cleanupConfirmed = [bool]$true
+        verifiedAtUtc = $CompletedUtc
+    }
+}
+function Invoke-CvrIdleHostCoreExercise {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][object]$Context,
+        [Parameter(Mandatory)][ValidateSet('candidate','recovery')][string]$Phase,
+        [AllowEmptyCollection()][Collections.Generic.List[object]]$NativeIntervals,
+        [AllowEmptyCollection()][Collections.Generic.List[object]]$PhaseBoundaries
+    )
+    if ($null -eq $NativeIntervals) { $NativeIntervals = [Collections.Generic.List[object]]::new() }
+    if ($null -eq $PhaseBoundaries) { $PhaseBoundaries = [Collections.Generic.List[object]]::new() }
+    Initialize-CvrRuntimeProcessContainment
+    $stageRoot = [IO.Path]::GetFullPath([string]$Context.StageRoot)
+    $manifestSha = [string]$Context.SourceManifestSha256
+    $binding = Get-CvrIdlePackageStageBinding -StageRoot $stageRoot -ExpectedStageRoot $stageRoot -ExpectedPackageManifestSha256 $manifestSha
+    $coreNative = $null
+    $serverNative = $null
+    $serverDeadlineWatch = $null
+    $coreDeadlineWatch = $null
+    $startedUtc = [DateTime]::UtcNow
+    $coreStartedUtc = $null
+    $challenge = [Guid]::NewGuid().ToString('N')
+    $workDirectory = $null
+    $receipt = $null
+    $coreStopped = $true
+    $serverStopped = $true
+    $listenersReleased = $false
+    $temporaryStateRemoved = $false
+    $tcpPorts = [Collections.Generic.List[int]]::new()
+    $udpPorts = [Collections.Generic.List[int]]::new()
+    try {
+        if ([string]$binding.SourceManifestSha256 -ine $manifestSha -or
+            $manifestSha -notmatch '^[0-9a-f]{64}$') {
+            throw 'Host exercise stage manifest pin changed.'
+        }
+        $manifestPath = Join-Path $stageRoot 'source-manifest.json'
+        $manifest = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($manifestPath, [Text.UTF8Encoding]::new($false,$true))) -ErrorAction Stop
+        $coreManifestEntries = @($manifest.files | Where-Object { [string]$_.path -ceq 'payload/verge-mihomo.exe' })
+        if ($coreManifestEntries.Count -ne 1 -or
+            [string]$Context.ExpectedPins.candidateCore -ine [string]$coreManifestEntries[0].sha256) {
+            throw 'Host exercise candidate core differs from the verified stage.'
+        }
+        $corePath = if ($Phase -ceq 'candidate') {
+            [IO.Path]::GetFullPath((Join-Path ([string]$Context.Capture.installDirectory) 'verge-mihomo.exe'))
+        } else {
+            [IO.Path]::GetFullPath([string]$Context.Capture.corePair.service.path)
+        }
+        $coreSha = if ($Phase -ceq 'candidate') {
+            [string]$Context.ExpectedPins.candidateCore
+        } else {
+            [string]$Context.ExpectedPins.serviceCore
+        }
+        $allowedCorePath = if ($Phase -ceq 'candidate') { $corePath } else { [IO.Path]::GetFullPath([string]$Context.Capture.corePair.service.path) }
+        if ($coreSha -notmatch '^[0-9a-f]{64}$' -or
+            $corePath -ine $allowedCorePath -or
+            -not (Test-Path -LiteralPath $corePath -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $corePath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -cne $coreSha) {
+            throw 'Host exercise core path or digest differs from the verified target.'
+        }
+        $null = Assert-CvrRuntimeProbeNoReparsePath -Path $corePath
+        $originalCoreSddl = (Get-Acl -LiteralPath $corePath -ErrorAction Stop).Sddl
+        $owner = Get-CvrRuntimeCurrentProcessOwner
+        if (-not $owner.Sid -or [string]$owner.Sid -notmatch '^S-\d(-\d+)+$') { throw 'Host exercise process owner is unavailable.' }
+        $localRoot = [IO.Path]::GetFullPath((Join-Path $stageRoot 'local'))
+        $null = Assert-CvrIdleCaptureAcl -Path $localRoot -Directory
+        if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($localRoot)) -ine $stageRoot) { throw 'Host exercise local root is invalid.' }
+        $workDirectory = Join-Path $localRoot ('host-exercise-' + [Guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $workDirectory -ErrorAction Stop
+        $null = Set-CvrIdleCaptureAcl -Path $workDirectory -Directory
+        $null = Assert-CvrIdleCaptureAcl -Path $workDirectory -Directory
+
+        $usedPorts = [Collections.Generic.HashSet[int]]::new()
+        $mixedPort = Get-CvrIdleHostExercisePort -UsedPorts $usedPorts -Transport tcp
+        $dnsPort = Get-CvrIdleHostExercisePort -UsedPorts $usedPorts -Transport udp
+        $serverPort = Get-CvrIdleHostExercisePort -UsedPorts $usedPorts -Transport tcp
+        $tcpPorts.Add($mixedPort); $tcpPorts.Add($serverPort); $udpPorts.Add($dnsPort)
+        $body = 'STCVRC-ISSUE135-' + $challenge
+        $bodyBytes = [Text.UTF8Encoding]::new($false,$true).GetBytes($body)
+        $bodySha = Get-CvrRuntimeProbeSha256 -Bytes $bodyBytes
+        $hostName = 'cvr-' + $challenge + '.invalid'
+        $config = @'
+mixed-port: {0}
+allow-lan: false
+bind-address: 127.0.0.1
+mode: rule
+log-level: silent
+ipv6: false
+find-process-mode: strict
+tun:
+  enable: false
+dns:
+  enable: true
+  listen: "127.0.0.1:{1}"
+  enhanced-mode: redir-host
+  use-hosts: true
+  nameserver:
+    - "127.0.0.1:9"
+  hosts:
+    "{2}": 127.0.0.1
+proxies: []
+proxy-groups: []
+rules:
+  - MATCH,DIRECT
+'@ -f $mixedPort,$dnsPort,$hostName
+        $configPath = Join-Path $workDirectory 'config.yaml'
+        $serverScriptPath = Join-Path $workDirectory 'loopback-http.ps1'
+        $readyPath = Join-Path $workDirectory 'listener.ready'
+        New-CvrIdleHostProtectedFile -Path $configPath -Bytes ([Text.UTF8Encoding]::new($false,$true).GetBytes($config))
+        $serverSource = @'
+param(
+    [Parameter(Mandatory=$true)][int]$Port,
+    [Parameter(Mandatory=$true)][string]$Challenge,
+    [Parameter(Mandatory=$true)][string]$HostName,
+    [Parameter(Mandatory=$true)][string]$BodyBase64,
+    [Parameter(Mandatory=$true)][string]$ReadyPath
+)
+$ErrorActionPreference = 'Stop'
+$listener = $null
+$client = $null
+$reader = $null
+$exitCode = 0
+try {
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,$Port)
+    $listener.Server.ExclusiveAddressUse = $true
+    $listener.Start()
+    [IO.File]::WriteAllText($ReadyPath,("READY:" + $Challenge),[Text.Encoding]::ASCII)
+    $client = $listener.AcceptTcpClient()
+    $client.ReceiveTimeout = 5000
+    $client.SendTimeout = 5000
+    if (-not [Net.IPAddress]::IsLoopback($client.Client.RemoteEndPoint.Address)) { throw 'remote' }
+    $stream = $client.GetStream()
+    $reader = [IO.StreamReader]::new($stream,[Text.Encoding]::ASCII,$false,1024,$true)
+    $requestLine = $reader.ReadLine()
+    $request = [regex]::Match([string]$requestLine,'^GET ([^ ]{1,2048}) HTTP/1\.[01]$')
+    $headers = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $headerBytes = 0
+    $headerCount = 0
+    while ($true) {
+        $line = $reader.ReadLine()
+        if ($null -eq $line) { throw 'headers' }
+        $headerBytes += $line.Length + 2
+        if ($headerBytes -gt 16384 -or $headerCount -gt 64) { throw 'headers' }
+        if ($line.Length -eq 0) { break }
+        $header = [regex]::Match($line,'^([^:]{1,128}):[ \t]*(.{0,4096})$')
+        if (-not $header.Success -or $headers.ContainsKey($header.Groups[1].Value)) { throw 'headers' }
+        $headers.Add($header.Groups[1].Value,$header.Groups[2].Value)
+        $headerCount++
+    }
+    $requestPath = ''
+    $requestHost = [string]$headers['Host']
+    if ($request.Success) {
+        $target = [string]$request.Groups[1].Value
+        if ($target.StartsWith('/',[StringComparison]::Ordinal)) {
+            $requestPath = $target
+        } else {
+            $targetUri = [Uri]::new($target,[UriKind]::Absolute)
+            $requestPath = $targetUri.PathAndQuery
+            if ([string]$targetUri.Host -ine $HostName -or [int]$targetUri.Port -ne $Port) { throw 'target' }
+        }
+    }
+    $valid = $request.Success -and
+        $requestPath -ceq ('/' + $Challenge) -and
+        $requestHost -ieq ('{0}:{1}' -f $HostName,$Port) -and
+        $headers.ContainsKey('X-CVR-Probe-Challenge') -and
+        [string]$headers['X-CVR-Probe-Challenge'] -ceq $Challenge
+    if (-not $valid) { throw 'challenge' }
+    $bytes = [Convert]::FromBase64String($BodyBase64)
+    $crlf = [string][char]13 + [string][char]10
+    $headerText = 'HTTP/1.1 200 OK' + $crlf +
+        ('Content-Length: {0}' -f $bytes.Length) + $crlf +
+        'Content-Type: application/octet-stream' + $crlf +
+        'Connection: close' + $crlf + $crlf
+    $head = [Text.Encoding]::ASCII.GetBytes($headerText)
+    $stream.Write($head,0,$head.Length)
+    $stream.Write($bytes,0,$bytes.Length)
+    $stream.Flush()
+} catch {
+    $exitCode = 2
+} finally {
+    if ($reader) { try { $reader.Dispose() } catch { $exitCode = 2 } }
+    if ($client) { try { $client.Close() } catch { $exitCode = 2 } }
+    if ($listener) {
+        try { $listener.Stop() } catch { $exitCode = 2 }
+    }
+}
+exit $exitCode
+'@
+        New-CvrIdleHostProtectedFile -Path $serverScriptPath -Bytes ([Text.UTF8Encoding]::new($false,$true).GetBytes($serverSource))
+
+        $powershellPath = [IO.Path]::GetFullPath((Join-Path $PSHOME 'powershell.exe'))
+        if ([IO.Path]::GetDirectoryName($powershellPath) -ine [IO.Path]::GetFullPath($PSHOME)) { throw 'Host exercise server executable path is invalid.' }
+        $powershellSha = (Get-FileHash -LiteralPath $powershellPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+        $serverStartedUtc = [DateTime]::UtcNow
+        $serverDeadlineWatch = [Diagnostics.Stopwatch]::StartNew()
+        try {
+            $serverNative = Start-CvrNativeJobProcess -Role 'fixture-server' -FilePath $powershellPath -ExpectedSha256 $powershellSha -ArgumentList @(
+                '-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File',$serverScriptPath,
+                '-Port',[string]$serverPort,'-Challenge',$challenge,'-HostName',$hostName,'-BodyBase64',[Convert]::ToBase64String($bodyBytes),'-ReadyPath',$readyPath
+            ) -WorkingDirectory $workDirectory -DeadlineWatch $serverDeadlineWatch -DeadlineMilliseconds 30000 -CleanupTimeoutMilliseconds 10000
+            $serverStopped = $false
+        } catch {
+            $serverStopped = $_.Exception -is [Stcvrc.CvrNativeProcessException] -and [bool]$_.Exception.TreeStopped
+            throw
+        }
+        $serverProcess = Get-CvrIdleHostExerciseProcessIdentity -NativeProcess $serverNative -Path $powershellPath -Sha256 $powershellSha -LaunchStartedUtc $serverStartedUtc -ExpectedOwnerSid ([string]$owner.Sid)
+        $serverDeadline = [DateTime]::UtcNow.AddSeconds(10)
+        while ([DateTime]::UtcNow -lt $serverDeadline) {
+            if (Test-Path -LiteralPath $readyPath -PathType Leaf) { break }
+            Start-Sleep -Milliseconds 50
+        }
+        if (-not (Test-Path -LiteralPath $readyPath -PathType Leaf) -or
+            [IO.File]::ReadAllText($readyPath,[Text.Encoding]::ASCII) -cne ('READY:' + $challenge)) {
+            throw 'Host exercise HTTP listener did not reach ready state.'
+        }
+        $serverListener = Assert-CvrRuntimeProbeListener -Transport 'tcp' -Address '127.0.0.1' -Port $serverPort -ExpectedProcessId ([int]$serverProcess.processId)
+        if ([int]$serverListener.OwnerProcessId -ne [int]$serverProcess.processId) { throw 'Host exercise listener is not owned by its bounded server process.' }
+
+        $existingCores = @(Get-CvrRuntimeProcessSnapshot | Where-Object { [string]$_.Name -match '^(?i:verge-mihomo|verge-mihomo-alpha)\.exe$' })
+        if ($existingCores.Count -ne 0) { throw 'Host exercise refused an existing CVR core process.' }
+        $coreShaBefore = (Get-FileHash -LiteralPath $corePath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+        $coreStartedUtc = [DateTime]::UtcNow
+        $coreDeadlineWatch = [Diagnostics.Stopwatch]::StartNew()
+        try {
+            $coreNative = Start-CvrNativeJobProcess -Role 'fixture-helper' -FilePath $corePath -ExpectedSha256 $coreSha -ArgumentList @('-d',$workDirectory,'-f',$configPath) -WorkingDirectory $workDirectory -DeadlineWatch $coreDeadlineWatch -DeadlineMilliseconds 30000 -CleanupTimeoutMilliseconds 10000
+            $coreStopped = $false
+        } catch {
+            $coreStopped = $_.Exception -is [Stcvrc.CvrNativeProcessException] -and [bool]$_.Exception.TreeStopped
+            throw
+        }
+        $coreProcess = Get-CvrIdleHostExerciseProcessIdentity -NativeProcess $coreNative -Path $corePath -Sha256 $coreSha -LaunchStartedUtc $coreStartedUtc -ExpectedOwnerSid ([string]$owner.Sid)
+
+        $dnsProbe = [PSCustomObject]@{
+            protocol = 'dns'; address = '127.0.0.1'; port = $dnsPort; questionName = $hostName
+            expectedAddress = '127.0.0.1'; timeoutMs = 5000
+        }
+        $httpProbe = [PSCustomObject]@{
+            protocol = 'http'; proxyAddress = '127.0.0.1'; proxyPort = $mixedPort
+            url = ("http://{0}:{1}/{2}" -f $hostName,$serverPort,$challenge)
+            expectedStatus = 200; expectedBodySha256 = $bodySha; timeoutMs = 10000
+        }
+        $probeStartedUtc = [DateTime]::UtcNow
+        $dnsEvidence = Invoke-CvrRuntimeProbeDns -Probe $dnsProbe -CoreProcessId ([int]$coreProcess.processId)
+        $httpEvidence = Invoke-CvrRuntimeProbeHttp -Probe $httpProbe -CoreProcessId ([int]$coreProcess.processId) -Challenge $challenge
+        $serverCompletion = Complete-CvrNativeJobProcess -NativeProcess $serverNative -OperationTimeoutMilliseconds 5000
+        $probeCompletedUtc = [DateTime]::UtcNow
+        $coreAfter = Get-CvrIdleHostExerciseProcessIdentity -NativeProcess $coreNative -Path $corePath -Sha256 $coreSha -LaunchStartedUtc $coreStartedUtc -ExpectedOwnerSid ([string]$owner.Sid)
+        if ($coreAfter.processId -ne $coreProcess.processId -or
+            $coreAfter.startTimeUtc -ne $coreProcess.startTimeUtc -or
+            (Get-FileHash -LiteralPath $corePath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -cne $coreShaBefore -or
+            (Get-Acl -LiteralPath $corePath -ErrorAction Stop).Sddl -cne $originalCoreSddl) {
+            throw 'Host exercise core identity changed during loopback traffic.'
+        }
+        $receipt = [PSCustomObject]@{
+            schemaVersion = 1
+            status = 'PASS'
+            phase = $Phase
+            sourceManifestSha256 = $manifestSha
+            challenge = $challenge
+            tunEnabled = [bool]$false
+            coreProcess = $coreProcess
+            serverProcess = $serverProcess
+            probes = @(
+                [PSCustomObject]@{ protocol='dns'; passed=[bool]$true; observedAtUtc=([DateTimeOffset]::FromUnixTimeMilliseconds([long]$dnsEvidence.ObservedAtUtcMs).UtcDateTime); processId=[int]$dnsEvidence.ProcessId; coreSha256=$coreSha; listenerOwnerPid=[int]$dnsEvidence.ProcessId; responseSha256=[string]$dnsEvidence.ResponseSha256 }
+                [PSCustomObject]@{ protocol='http'; passed=[bool]$true; observedAtUtc=([DateTimeOffset]::FromUnixTimeMilliseconds([long]$httpEvidence.ObservedAtUtcMs).UtcDateTime); processId=[int]$httpEvidence.ProcessId; coreSha256=$coreSha; listenerOwnerPid=[int]$httpEvidence.ProcessId; targetListenerOwnerPid=[int]$serverListener.OwnerProcessId; responseSha256=[string]$httpEvidence.ResponseSha256 }
+            )
+        }
+    } catch {
+        $failure = $_.Exception.GetBaseException()
+    } finally {
+        if ($coreNative) {
+            try {
+                $coreStop = Stop-CvrNativeProcessTree -NativeProcess $coreNative
+                $coreStopped = [bool]$coreStop.confirmed
+            } catch { $coreStopped = $false }
+        }
+        if ($serverNative) {
+            try {
+                $serverStop = Stop-CvrNativeProcessTree -NativeProcess $serverNative
+                $serverStopped = [bool]$serverStop.confirmed
+            } catch { $serverStopped = $false }
+        }
+        if (-not $coreStopped -or -not $serverStopped) { Set-CvrRuntimeStopUnconfirmed }
+        if ($coreStopped -and $serverStopped) {
+            try {
+                foreach ($port in $tcpPorts) {
+                    if (@(Get-NetTCPConnection -State Listen -LocalPort ([int]$port) -ErrorAction Stop).Count) { throw 'listener-active' }
+                }
+                foreach ($port in $udpPorts) {
+                    if (@(Get-NetUDPEndpoint -LocalPort ([int]$port) -ErrorAction Stop).Count) { throw 'listener-active' }
+                }
+                $listenersReleased = $true
+            } catch { $listenersReleased = $false }
+        }
+        if ($workDirectory -and $coreStopped -and $serverStopped -and $listenersReleased) {
+            try {
+                $workItem = Get-Item -LiteralPath $workDirectory -Force -ErrorAction Stop
+                if (-not $workItem.PSIsContainer -or
+                    (([int]$workItem.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0) -or
+                    [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($workDirectory)) -ine [IO.Path]::GetFullPath((Join-Path $stageRoot 'local'))) {
+                    throw 'temp-path'
+                }
+                Remove-Item -LiteralPath $workDirectory -Recurse -Force -ErrorAction Stop
+                $temporaryStateRemoved = -not (Test-Path -LiteralPath $workDirectory)
+            } catch { $temporaryStateRemoved = $false }
+        }
+        if ($coreStartedUtc) {
+            $endedUtc = [DateTime]::UtcNow
+            $NativeIntervals.Add([PSCustomObject]@{ phase=('issue135-' + $Phase); startUtc=$coreStartedUtc; endUtc=$endedUtc })
+            $PhaseBoundaries.Add([PSCustomObject]@{ phase=('host-exercise-' + $Phase); startUtc=$coreStartedUtc; endUtc=$endedUtc })
+        }
+        foreach ($handle in @($binding.OpenFiles)) { if ($handle) { try { $handle.Dispose() } catch {} } }
+        if ($coreDeadlineWatch) { $coreDeadlineWatch.Stop() }
+        if ($serverDeadlineWatch) { $serverDeadlineWatch.Stop() }
+    }
+    $completedUtc = [DateTime]::UtcNow
+    if ($failure) { throw $failure }
+    if (-not $coreStopped -or -not $serverStopped -or -not $listenersReleased -or -not $temporaryStateRemoved -or -not $receipt) {
+        Set-CvrRuntimeStopUnconfirmed
+        throw 'Host exercise cleanup or receipt verification is incomplete.'
+    }
+    $receipt | Add-Member -NotePropertyName startedAtUtc -NotePropertyValue $startedUtc
+    $receipt | Add-Member -NotePropertyName completedAtUtc -NotePropertyValue $completedUtc
+    $receipt | Add-Member -NotePropertyName cleanup -NotePropertyValue ([PSCustomObject]@{
+        coreTreeStopped=[bool]$coreStopped
+        serverTreeStopped=[bool]$serverStopped
+        listenersReleased=[bool]$listenersReleased
+        temporaryStateRemoved=[bool]$temporaryStateRemoved
+    })
+    return $receipt
+}

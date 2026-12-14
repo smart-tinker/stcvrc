@@ -1,12 +1,12 @@
 [CmdletBinding()]
 param(
-    [switch]$Issue135ApplyRed,
+    [switch]$Issue135ApplyCheck,
     [string]$Issue135VerifiedTargetOperatorPath,
     [string]$Issue135VerifiedStageRoot,
     [string]$Issue135ExpectedPackageManifestSha256
 )
 
-if ($Issue135ApplyRed) {
+if ($Issue135ApplyCheck) {
     if ([string]::IsNullOrWhiteSpace($Issue135VerifiedTargetOperatorPath) -or
         [string]::IsNullOrWhiteSpace($Issue135VerifiedStageRoot) -or
         $Issue135ExpectedPackageManifestSha256 -notmatch '^[0-9a-fA-F]{64}$') {
@@ -15,7 +15,7 @@ if ($Issue135ApplyRed) {
 } elseif (-not [string]::IsNullOrWhiteSpace($Issue135VerifiedTargetOperatorPath) -or
     -not [string]::IsNullOrWhiteSpace($Issue135VerifiedStageRoot) -or
     -not [string]::IsNullOrWhiteSpace($Issue135ExpectedPackageManifestSha256)) {
-    throw 'Issue 135 verified-stage inputs require the callback-boundary test mode.'
+    throw 'Issue 135 verified-stage inputs require the verified-stage Apply test mode.'
 }
 
 $ErrorActionPreference = 'Stop'
@@ -1646,7 +1646,7 @@ exit ([int]$operatorExitCode)
 '@
     Write-PreflightTestFile -Path $bootstrapPath -Bytes ([Text.UTF8Encoding]::new($false, $true).GetBytes($bootstrapSource)) -Protected
     $operatorServiceExePath = [string]$pinPaths.serviceExe258
-    if ($Issue135ApplyRed) {
+    if ($Issue135ApplyCheck) {
         $stageRoot = [IO.Path]::GetFullPath($Issue135VerifiedStageRoot)
         $manifestSha256 = $Issue135ExpectedPackageManifestSha256.ToLowerInvariant()
         $manifestPath = Join-Path $stageRoot 'source-manifest.json'
@@ -1809,7 +1809,7 @@ exit ([int]$operatorExitCode)
         $operatorServiceExePath = $issue135ServiceExePath258
     }
 
-    $operatorPackageInputPaths = if ($Issue135ApplyRed) {
+    $operatorPackageInputPaths = if ($Issue135ApplyCheck) {
         @($issue135StagePinPaths.Values) + @($issue135GuiPath258, $issue135GuiSourcePath258, $issue135ServiceExePath258, $issue135ServiceExeSourcePath258, $issue135CandidateGuiPath, $issue135CandidateServiceExePath)
     } else {
         @($pinPaths.Values) + @($stagePinPaths.Values)
@@ -2014,7 +2014,7 @@ exit ([int]$operatorExitCode)
     }
     Assert-PreflightReceipt -Invocation $operatorPreflightInvocation -ExpectedResult 'PASS' -ExpectedExitCode 0 -ExpectedChildExitCode 0 -ExpectedTimedOut $false -StageRoot $stageRoot
 
-    if ($Issue135ApplyRed) {
+    if ($Issue135ApplyCheck) {
         $verifiedOperator = Get-Item -LiteralPath ([IO.Path]::GetFullPath($Issue135VerifiedTargetOperatorPath)) -Force -ErrorAction Stop
         if ($verifiedOperator.PSIsContainer -or
             (([int]$verifiedOperator.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0) -or
@@ -2038,43 +2038,56 @@ exit ([int]$operatorExitCode)
             ExpectedPins = $expectedPins
             ExpectedCandidateGuiSha256 = $issue135CandidateGuiSha256.ToLowerInvariant()
             ExpectedCandidateServiceExeSha256 = $issue135CandidateServiceExeSha256.ToLowerInvariant()
-            RequiredCandidateProbes = @('dns')
         }
-        $script:issue135CallbackCalls = 0
-        $issue135NoOpCallback = { $script:issue135CallbackCalls++; throw 'Issue 135 callback ran before binding refusal.' }
-        foreach ($callbackCase in @(
-            [PSCustomObject]@{ Name = 'candidate-traffic'; Missing = 'CandidateTrafficScript'; Supplied = 'RecoveryVerificationScript' },
-            [PSCustomObject]@{ Name = 'recovery-verification'; Missing = 'RecoveryVerificationScript'; Supplied = 'CandidateTrafficScript' }
-        )) {
-            $callbackArguments = @{}
-            foreach ($name in $issue135Arguments.Keys) { $callbackArguments[$name] = $issue135Arguments[$name] }
-            $callbackArguments[$callbackCase.Supplied] = $issue135NoOpCallback
-            $callbackOutputsBefore = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
-            $callbackSnapshotBefore = Get-PreflightTestSnapshot -Paths $issue135TrackedPaths
-            $bindingFailure = $null
-            try {
-                $null = Invoke-CvrIdlePreflightTargetAcceptance @callbackArguments
-            } catch {
-                $bindingFailure = $_
-            }
-            $bindingException = if ($bindingFailure) { $bindingFailure.Exception.GetBaseException() } else { $null }
-            $bindingErrorId = if ($bindingFailure) { [string]$bindingFailure.FullyQualifiedErrorId } else { 'missing' }
-            $bindingParameter = if ($bindingException -and $bindingException.PSObject.Properties['ParameterName']) { [string]$bindingException.ParameterName } else { 'missing' }
-            Assert-PreflightTest (
-                $bindingException -is [System.Management.Automation.ParameterBindingException] -and
-                $bindingErrorId -ceq 'MissingMandatoryParameter,Invoke-CvrIdlePreflightTargetAcceptance' -and
-                $bindingParameter -ceq (' ' + [string]$callbackCase.Missing)
-            ) ('Verified staged Apply did not reject the missing ' + $callbackCase.Missing + ' callback with the exact mandatory-parameter error. observedId=' + $bindingErrorId + ' observedParameter=' + $bindingParameter)
-            $callbackOutputsAfter = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
-            Assert-CaptureOperatorNoOutput -Before $callbackOutputsBefore -After $callbackOutputsAfter -Reason ('issue-135-missing-' + $callbackCase.Name)
-            Assert-PreflightTestSnapshot -Before $callbackSnapshotBefore -Paths $issue135TrackedPaths
-            Assert-PreflightTest ($script:issue135CallbackCalls -eq 0) 'Verified staged Apply invoked a callback before rejecting the other missing callback.'
-            Write-Host ('STCVRC_CASE issue=135 case=missing-{0}-callback result=PASS noMutation=true outputs=unchanged errorId={1} parameter={2}' -f $callbackCase.Name, $bindingErrorId, $bindingParameter)
-        }
-        Write-Host ('STCVRC_CASE issue=135 case=valid-capture-plan-preflight-callback-boundary result=RED sameStage=true noMutation=true outputs=unchanged manifestSha256={0}' -f $manifestSha256)
-        throw 'CVR_ISSUE_135_RED'
-    }
 
+        $invalidPlanArguments = @{}
+        foreach ($name in $issue135Arguments.Keys) { $invalidPlanArguments[$name] = $issue135Arguments[$name] }
+        $invalidPlanArguments.ExpectedPlanSha256 = '0000000000000000000000000000000000000000000000000000000000000000'
+        $invalidPlanOutputsBefore = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
+        $invalidPlanSnapshotBefore = Get-PreflightTestSnapshot -Paths $issue135TrackedPaths
+        $invalidPlanFailure = $null
+        try { $null = Invoke-CvrIdlePreflightTargetAcceptance @invalidPlanArguments } catch { $invalidPlanFailure = $_ }
+        Assert-PreflightTest (
+            $invalidPlanFailure -and
+            $invalidPlanFailure.Exception.GetBaseException() -is [System.Management.Automation.RuntimeException] -and
+            [string]$invalidPlanFailure.Exception.GetBaseException().Message -ceq 'Idle handoff Plan or stage pin mismatch.'
+        ) 'Verified staged Apply did not refuse an altered Plan digest at the authorization boundary.'
+        $invalidPlanOutputsAfter = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
+        Assert-CaptureOperatorNoOutput -Before $invalidPlanOutputsBefore -After $invalidPlanOutputsAfter -Reason 'issue-135-invalid-plan-pin'
+        Assert-PreflightTestSnapshot -Before $invalidPlanSnapshotBefore -Paths $issue135TrackedPaths
+        Write-Host 'STCVRC_CASE issue=135 case=invalid-plan-pin result=PASS action=not-reached outputs=unchanged'
+
+        $issue135ApplyResult = Invoke-CvrIdlePreflightTargetAcceptance @issue135Arguments
+        $candidateTraffic = $issue135ApplyResult.candidateTrafficVerification
+        $recoveryTraffic = $issue135ApplyResult.recoveryTrafficVerification
+        foreach ($entry in @(
+            [PSCustomObject]@{ name='candidate'; summary=$candidateTraffic; expectedSha=[string]$expectedPins.candidateCore },
+            [PSCustomObject]@{ name='recovery'; summary=$recoveryTraffic; expectedSha=[string]$expectedPins.serviceCore }
+        )) {
+            if ([string]$entry.summary.status -cne 'PASS' -or
+                [string]$entry.summary.phase -cne [string]$entry.name -or
+                [string]$entry.summary.challenge -notmatch '^[0-9a-f]{32}$' -or
+                [string]$entry.summary.coreSha256 -cne [string]$entry.expectedSha -or
+                ($entry.summary.coreProcessId -isnot [int] -and $entry.summary.coreProcessId -isnot [long]) -or
+                [int]$entry.summary.coreProcessId -le 0 -or
+                @($entry.summary.protocols | Where-Object { $_ -cin @('dns','http') }).Count -ne 2 -or
+                $entry.summary.tunEnabled -isnot [bool] -or $entry.summary.tunEnabled -or
+                $entry.summary.cleanupConfirmed -isnot [bool] -or -not $entry.summary.cleanupConfirmed) {
+                throw ('Issue 135 ' + [string]$entry.name + ' same-stage traffic receipt is invalid.')
+            }
+        }
+        if ([string]$issue135ApplyResult.status -cne 'PASS' -or
+            $null -ne $issue135ApplyResult.actionErrorType -or
+            $null -ne $issue135ApplyResult.restoreErrorType) {
+            throw 'Issue 135 staged Apply did not complete and restore the idle baseline.'
+        }
+        $null = Assert-CvrCorePairPreimage -Preimage $issue135Capture.corePair -Phase 'issue 135 packaged Apply final state'
+        $null = Assert-CvrLegacyState -Expected $issue135Capture.legacyState -Phase 'issue 135 packaged Apply final state'
+        $null = Assert-CvrIdleRollbackState -Capture $issue135Capture -ExpectedPins $expectedPins -ExpectedLocalRoot $localRoot
+        $issue135Fresh = Get-CvrIdleOperatorFreshObservation -Capture $issue135Capture -ExpectedPins $expectedPins
+        $null = Assert-CvrIdleFreshObservation -Capture $issue135Capture -Fresh $issue135Fresh
+        Write-Host 'STCVRC_CASE issue=135 case=verified-stage-apply result=PASS sameStage=true candidate=dns,http recovery=dns,http tun=false idleRestored=true'
+    }
     # Issue 136: a persisted positive core intent refuses public Capture before creating handoff output.
     $issue136PositiveBaseline = [byte[]]$script:issue136DesiredStateBaseline
     try {

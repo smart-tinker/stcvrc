@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 $stageManifestSha256 = $ExpectedPackageManifestSha256
 $stageBinding = $null
 $phase = 'stage-root'
-$redObserved = $false
+$applyPassed = $false
 $fixtureFailureType = $null
 $fixtureFailureCommand = 'unknown'
 $fixtureFailureParameter = 'unknown'
@@ -77,19 +77,12 @@ try {
     $phase = 'stage-binding'
     $stageBinding = Get-CvrIdlePackageStageBinding -StageRoot $stagePath -ExpectedStageRoot $stagePath -ExpectedPackageManifestSha256 $stageManifestSha256
 
-    $phase = 'capture-plan-preflight-callback-boundary'
+    $phase = 'capture-plan-preflight-verified-stage-apply'
     $preflightTestPath = Join-Path $PSScriptRoot 'test_windows_idle_preflight.ps1'
     $verifiedTargetOperatorPath = Join-Path $networkLabRoot 'windows_idle_preflight_target_operator.ps1'
     try {
-        $null = & $preflightTestPath -Issue135ApplyRed -Issue135VerifiedTargetOperatorPath $verifiedTargetOperatorPath -Issue135VerifiedStageRoot $stagePath -Issue135ExpectedPackageManifestSha256 $stageManifestSha256
-    } catch {
-        $failure = $_.Exception.GetBaseException()
-        if ($failure.GetType().FullName -ceq 'System.Management.Automation.RuntimeException' -and
-            [string]$failure.Message -ceq 'CVR_ISSUE_135_RED') {
-            $redObserved = $true
-        } else {
-            throw
-        }
+        $null = & $preflightTestPath -Issue135ApplyCheck -Issue135VerifiedTargetOperatorPath $verifiedTargetOperatorPath -Issue135VerifiedStageRoot $stagePath -Issue135ExpectedPackageManifestSha256 $stageManifestSha256
+        $applyPassed = $true
     }
 } catch {
     $errorRecord = $_
@@ -118,9 +111,9 @@ if ($fixtureFailureType) {
     [Console]::Error.WriteLine(('CVR_ISSUE_135_FIXTURE_INVALID: phase={0} type={1} command={2} parameter={3} errorId={4} line={5}' -f $phase, $fixtureFailureType, $fixtureFailureCommand, $fixtureFailureParameter, $fixtureFailureErrorId, $fixtureFailureLine))
     exit 2
 }
-if ($redObserved) {
-    [Console]::Error.WriteLine('CVR_ISSUE_135_RED: verified staged acceptance still requires caller-provided callback code.')
-    exit 1
+if ($applyPassed) {
+    [Console]::Error.WriteLine('CVR_ISSUE_135_PASS: same-stage candidate traffic, pinned recovery, and exact idle rollback verified.')
+    exit 0
 }
-[Console]::Error.WriteLine('CVR_ISSUE_135_FIXTURE_INVALID: callback-boundary result was not classified.')
+[Console]::Error.WriteLine('CVR_ISSUE_135_FIXTURE_INVALID: verified-stage-apply result was not classified.')
 exit 2

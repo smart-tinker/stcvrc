@@ -1,9 +1,9 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)][ValidateSet('Probe')][string]$Mode,
+    [Parameter(Mandatory = $true)][ValidateSet('Probe','Library')][string]$Mode,
     [Parameter(Mandatory = $true)][string]$ExpectedStageRoot,
     [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedPackageManifestSha256,
-    [Parameter(Mandatory = $true)][string]$RequestPath
+    [string]$RequestPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -678,6 +678,8 @@ function Invoke-CvrRuntimeProbeHttp {
     if ([DateTime]::UtcNow -ge $deadline) { Stop-CvrRuntimeProbe 'http-timeout' }
     return New-CvrRuntimeProbeHttpSuccess -Probe $Probe -CoreProcessId $CoreProcessId -BodySha256 $bodySha -Deadline $deadline
 }
+
+if ($Mode -ceq 'Library') { return }
 
 try {
     if ($Mode -cne 'Probe') { Stop-CvrRuntimeProbe 'input-invalid' }
