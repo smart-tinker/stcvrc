@@ -80,10 +80,8 @@ try {
     $phase = 'capture-plan-preflight-verified-stage-apply'
     $preflightTestPath = Join-Path $PSScriptRoot 'test_windows_idle_preflight.ps1'
     $verifiedTargetOperatorPath = Join-Path $networkLabRoot 'windows_idle_preflight_target_operator.ps1'
-    try {
-        $null = & $preflightTestPath -Issue135ApplyCheck -Issue135VerifiedTargetOperatorPath $verifiedTargetOperatorPath -Issue135VerifiedStageRoot $stagePath -Issue135ExpectedPackageManifestSha256 $stageManifestSha256
-        $applyPassed = $true
-    }
+    $null = & $preflightTestPath -Issue135ApplyCheck -Issue135VerifiedTargetOperatorPath $verifiedTargetOperatorPath -Issue135VerifiedStageRoot $stagePath -Issue135ExpectedPackageManifestSha256 $stageManifestSha256
+    $applyPassed = $true
 } catch {
     $errorRecord = $_
     $failure = $errorRecord.Exception.GetBaseException()

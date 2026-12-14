@@ -1506,6 +1506,7 @@ function Invoke-CvrIdleHostCoreExercise {
     param(
         [Parameter(Mandatory)][object]$Context,
         [Parameter(Mandatory)][ValidateSet('candidate','recovery')][string]$Phase,
+        [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{32}$')][string]$Challenge,
         [AllowEmptyCollection()][Collections.Generic.List[object]]$NativeIntervals,
         [AllowEmptyCollection()][Collections.Generic.List[object]]$PhaseBoundaries
     )
@@ -1521,9 +1522,10 @@ function Invoke-CvrIdleHostCoreExercise {
     $coreDeadlineWatch = $null
     $startedUtc = [DateTime]::UtcNow
     $coreStartedUtc = $null
-    $challenge = [Guid]::NewGuid().ToString('N')
+    $challenge = $Challenge
     $workDirectory = $null
     $receipt = $null
+    $stopFailure = $null
     $coreStopped = $true
     $serverStopped = $true
     $listenersReleased = $false
@@ -1590,6 +1592,8 @@ ipv6: false
 find-process-mode: strict
 tun:
   enable: false
+hosts:
+  "{2}": 127.0.0.1
 dns:
   enable: true
   listen: "127.0.0.1:{1}"
@@ -1597,8 +1601,6 @@ dns:
   use-hosts: true
   nameserver:
     - "127.0.0.1:9"
-  hosts:
-    "{2}": 127.0.0.1
 proxies: []
 proxy-groups: []
 rules:
@@ -1773,15 +1775,22 @@ exit $exitCode
             try {
                 $coreStop = Stop-CvrNativeProcessTree -NativeProcess $coreNative
                 $coreStopped = [bool]$coreStop.confirmed
-            } catch { $coreStopped = $false }
+                if (-not $coreStopped -and $coreStop.exception -and $null -eq $stopFailure) { $stopFailure = $coreStop.exception }
+            } catch {
+                $coreStopped = $false
+                if ($null -eq $stopFailure) { $stopFailure = $_.Exception.GetBaseException() }
+            }
         }
         if ($serverNative) {
             try {
                 $serverStop = Stop-CvrNativeProcessTree -NativeProcess $serverNative
                 $serverStopped = [bool]$serverStop.confirmed
-            } catch { $serverStopped = $false }
+                if (-not $serverStopped -and $serverStop.exception -and $null -eq $stopFailure) { $stopFailure = $serverStop.exception }
+            } catch {
+                $serverStopped = $false
+                if ($null -eq $stopFailure) { $stopFailure = $_.Exception.GetBaseException() }
+            }
         }
-        if (-not $coreStopped -or -not $serverStopped) { Set-CvrRuntimeStopUnconfirmed }
         if ($coreStopped -and $serverStopped) {
             try {
                 foreach ($port in $tcpPorts) {
@@ -1815,8 +1824,16 @@ exit $exitCode
         if ($serverDeadlineWatch) { $serverDeadlineWatch.Stop() }
     }
     $completedUtc = [DateTime]::UtcNow
+    if (-not $coreStopped -or -not $serverStopped) {
+        Set-CvrRuntimeStopUnconfirmed
+        if ($stopFailure -is [Stcvrc.CvrNativeProcessException] -and -not [bool]$stopFailure.TreeStopped) { throw $stopFailure }
+        $stopRole = if (-not $coreStopped) { 'fixture-helper' } else { 'fixture-server' }
+        $stopWatch = if (-not $coreStopped) { $coreDeadlineWatch } else { $serverDeadlineWatch }
+        $elapsedMs = if ($stopWatch) { [long]$stopWatch.ElapsedMilliseconds } else { 0L }
+        throw (New-CvrNativeProcessException -Role $stopRole -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false -ElapsedMilliseconds $elapsedMs)
+    }
     if ($failure) { throw $failure }
-    if (-not $coreStopped -or -not $serverStopped -or -not $listenersReleased -or -not $temporaryStateRemoved -or -not $receipt) {
+    if (-not $listenersReleased -or -not $temporaryStateRemoved -or -not $receipt) {
         Set-CvrRuntimeStopUnconfirmed
         throw 'Host exercise cleanup or receipt verification is incomplete.'
     }

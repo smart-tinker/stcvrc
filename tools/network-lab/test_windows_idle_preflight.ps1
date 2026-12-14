@@ -1763,10 +1763,29 @@ exit ([int]$operatorExitCode)
         $issue135ExpectedPins.gui258 = $issue135OldGuiSha256.ToLowerInvariant()
         $issue135ExpectedPins.serviceExe258 = $issue135OldServiceExeSha256.ToLowerInvariant()
         $issue135ExpectedPins.programFilesCore = $programFilesSha
+        if ([IO.Path]::GetFullPath($serviceCorePath) -ine [IO.Path]::GetFullPath([string]$seedRequest.Capture.corePair.service.path)) {
+            throw 'Issue 135 synthetic recovery core path differs from the captured service preimage.'
+        }
+        $serviceCoreItem = Get-Item -LiteralPath $serviceCorePath -Force -ErrorAction Stop
+        if ($serviceCoreItem.PSIsContainer -or (([int]$serviceCoreItem.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw 'Issue 135 synthetic recovery core is not a regular file.'
+        }
+        # The synthetic 2.5.8 service preimage must be runnable for the recovery traffic check.
+        $serviceCoreBytes = [IO.File]::ReadAllBytes([string]$issue135StagePinPaths.candidateCore)
+        [IO.File]::WriteAllBytes($serviceCorePath, $serviceCoreBytes)
+        $serviceSha = (Get-FileHash -LiteralPath $serviceCorePath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+        if ($serviceSha -cne [string]$issue135ExpectedPins.candidateCore) {
+            throw 'Issue 135 synthetic recovery core does not match the verified stage core.'
+        }
+        $null = Assert-CvrIdleCaptureAcl -Path $serviceCorePath
+        $serviceSddl = (Get-Acl -LiteralPath $serviceCorePath -ErrorAction Stop).Sddl
         $issue135ExpectedPins.serviceCore = $serviceSha
         $programFilesBackup = Save-CvrCorePreimageBackup -Root $localRoot -Label 'program-files' -SourcePath $programFilesPath -ExpectedSha256 $programFilesSha
         $serviceBackup = Save-CvrCorePreimageBackup -Root $localRoot -Label 'service' -SourcePath $serviceCorePath -ExpectedSha256 $serviceSha
         $issue135Capture = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $seedRequest.Capture -Depth 20 -Compress -ErrorAction Stop) -ErrorAction Stop
+        $issue135Capture.corePair.service.sha256 = $serviceSha
+        $issue135Capture.corePair.service.sddl = $serviceSddl
+        $issue135Capture.corePair.service.acl.Sddl = $serviceSddl
         $issue135Capture.guiSha256 = $issue135OldGuiSha256.ToLowerInvariant()
         $issue135Capture.pinnedFiles = [PSCustomObject][ordered]@{
             gui258 = $issue135GuiPath258
@@ -2022,6 +2041,18 @@ exit ([int]$operatorExitCode)
             throw 'Issue 135 staged operator identity is invalid.'
         }
         . $verifiedOperator.FullName
+        $issue135RuntimePath = [IO.Path]::GetFullPath((Join-Path $networkLabStageRoot 'windows_idle_target_runtime.ps1'))
+        $issue135HostExerciseCommands = @(Get-Command -Name 'Invoke-CvrIdleHostCoreExercise' -CommandType Function -All | Where-Object {
+            -not [string]::IsNullOrWhiteSpace([string]$_.ScriptBlock.File) -and
+            [IO.Path]::GetFullPath([string]$_.ScriptBlock.File) -ieq $issue135RuntimePath
+        })
+        Assert-PreflightTest ($issue135HostExerciseCommands.Count -eq 1) 'Issue 135 could not select the single verified stage host-exercise function.'
+        $issue135HostExerciseScript = $issue135HostExerciseCommands[0].ScriptBlock
+        $global:issue135CallerShadowInvoked = $false
+        function global:Invoke-CvrIdleHostCoreExercise {
+            $global:issue135CallerShadowInvoked = $true
+            throw 'Issue 135 caller shadow must not execute.'
+        }
 
         $issue135PreflightReceiptPath = Join-Path (Join-Path $localRoot ('preflight-idle-' + [string]$validOperatorResult.receiptId)) 'result.json'
         $issue135TrackedPaths = @($operatorTrackedPaths) + @(
@@ -2058,6 +2089,9 @@ exit ([int]$operatorExitCode)
         Write-Host 'STCVRC_CASE issue=135 case=invalid-plan-pin result=PASS action=not-reached outputs=unchanged'
 
         $issue135ApplyResult = Invoke-CvrIdlePreflightTargetAcceptance @issue135Arguments
+        if ($global:issue135CallerShadowInvoked -isnot [bool] -or $global:issue135CallerShadowInvoked) {
+            throw 'Issue 135 caller-defined host-exercise function was invoked.'
+        }
         $candidateTraffic = $issue135ApplyResult.candidateTrafficVerification
         $recoveryTraffic = $issue135ApplyResult.recoveryTrafficVerification
         foreach ($entry in @(
@@ -2070,6 +2104,7 @@ exit ([int]$operatorExitCode)
                 [string]$entry.summary.coreSha256 -cne [string]$entry.expectedSha -or
                 ($entry.summary.coreProcessId -isnot [int] -and $entry.summary.coreProcessId -isnot [long]) -or
                 [int]$entry.summary.coreProcessId -le 0 -or
+                $entry.summary.coreStartTimeUtc -isnot [DateTime] -or
                 @($entry.summary.protocols | Where-Object { $_ -cin @('dns','http') }).Count -ne 2 -or
                 $entry.summary.tunEnabled -isnot [bool] -or $entry.summary.tunEnabled -or
                 $entry.summary.cleanupConfirmed -isnot [bool] -or -not $entry.summary.cleanupConfirmed) {
@@ -2081,11 +2116,132 @@ exit ([int]$operatorExitCode)
             $null -ne $issue135ApplyResult.restoreErrorType) {
             throw 'Issue 135 staged Apply did not complete and restore the idle baseline.'
         }
-        $null = Assert-CvrCorePairPreimage -Preimage $issue135Capture.corePair -Phase 'issue 135 packaged Apply final state'
-        $null = Assert-CvrLegacyState -Expected $issue135Capture.legacyState -Phase 'issue 135 packaged Apply final state'
-        $null = Assert-CvrIdleRollbackState -Capture $issue135Capture -ExpectedPins $expectedPins -ExpectedLocalRoot $localRoot
-        $issue135Fresh = Get-CvrIdleOperatorFreshObservation -Capture $issue135Capture -ExpectedPins $expectedPins
-        $null = Assert-CvrIdleFreshObservation -Capture $issue135Capture -Fresh $issue135Fresh
+        $null = Assert-CvrCorePairPreimage -Preimage $operatorCaptureReceipt.corePair -Phase 'issue 135 packaged Apply final state'
+        $null = Assert-CvrLegacyState -Expected $operatorCaptureReceipt.legacyState -Phase 'issue 135 packaged Apply final state'
+        $null = Assert-CvrIdleRollbackState -Capture $operatorCaptureReceipt -ExpectedPins $expectedPins -ExpectedLocalRoot $localRoot
+        $issue135Fresh = Get-CvrIdleOperatorFreshObservation -Capture $operatorCaptureReceipt -ExpectedPins $expectedPins
+        $null = Assert-CvrIdleFreshObservation -Capture $operatorCaptureReceipt -Fresh $issue135Fresh
+
+        $challengeExpected = [Guid]::NewGuid().ToString('N')
+        $challengeTampered = if ($challengeExpected -ceq ('0' * 32)) { '1' * 32 } else { '0' * 32 }
+        $challengeStart = [DateTime]::UtcNow.AddSeconds(-1)
+        $challengeEnd = [DateTime]::UtcNow
+        $challengeContext = [PSCustomObject]@{
+            Capture = $operatorCaptureReceipt
+            ExpectedPins = $expectedPins
+            SourceManifestSha256 = $manifestSha256
+        }
+        $tamperedChallengeVerification = [PSCustomObject]@{
+            schemaVersion = 1
+            status = 'PASS'
+            phase = 'candidate'
+            challenge = $challengeTampered
+            sourceManifestSha256 = $manifestSha256
+            tunEnabled = [bool]$false
+            startedAtUtc = $challengeStart
+            completedAtUtc = $challengeEnd
+        }
+        $challengeSnapshotBefore = Get-PreflightTestSnapshot -Paths $issue135TrackedPaths
+        $challengeOutputsBefore = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
+        $challengeFailure = $null
+        try {
+            $null = Assert-CvrIdleCoreExerciseReceipt -Verification $tamperedChallengeVerification -Context $challengeContext -Phase candidate -Challenge $challengeExpected -StartedUtc $challengeStart -CompletedUtc $challengeEnd
+        } catch { $challengeFailure = $_.Exception.GetBaseException() }
+        Assert-PreflightTest (
+            $challengeFailure -and
+            [string]$challengeFailure.Message -ceq 'Host exercise receipt does not bind the expected owner, core, challenge, probes and cleanup.'
+        ) 'Host exercise accepted a response challenge different from the caller-retained nonce.'
+        Assert-CaptureOperatorNoOutput -Before $challengeOutputsBefore -After (Get-CaptureOperatorOutputCounts -LocalRoot $localRoot) -Reason 'issue-135-challenge-mismatch'
+        Assert-PreflightTestSnapshot -Before $challengeSnapshotBefore -Paths $issue135TrackedPaths
+        Write-Host 'STCVRC_CASE issue=135 case=tampered-challenge result=PASS action=not-run outputs=unchanged'
+
+        $stopCoreDirectory = Join-Path $localRoot 'issue135-stop-core'
+        $null = New-Item -ItemType Directory -Path $stopCoreDirectory -ErrorAction Stop
+        $null = Set-CvrIdleCaptureAcl -Path $stopCoreDirectory -Directory
+        $stopCorePath = Join-Path $stopCoreDirectory 'verge-mihomo.exe'
+        New-CvrIdleHostProtectedFile -Path $stopCorePath -Bytes ([IO.File]::ReadAllBytes([string]$issue135StagePinPaths.candidateCore))
+        $stopCapture = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $operatorCaptureReceipt -Depth 20 -Compress -ErrorAction Stop) -ErrorAction Stop
+        $stopCapture.installDirectory = $stopCoreDirectory
+        $stopContext = [PSCustomObject]@{
+            Capture = $stopCapture
+            ExpectedPins = $expectedPins
+            StageRoot = $stageRoot
+            SourceManifestSha256 = $manifestSha256
+        }
+        $stopFixtureState = [PSCustomObject]@{
+            OriginalStop = (Get-Item -LiteralPath 'Function:\Stop-CvrNativeProcessTree' -ErrorAction Stop).ScriptBlock
+            ActualStops = [Collections.Generic.List[object]]::new()
+            Injected = [bool]$false
+        }
+        $stopWrapper = {
+            [CmdletBinding()]
+            param(
+                [Parameter(Mandatory)][object]$NativeProcess,
+                [ValidateRange(1,120000)][int]$GraceWaitMilliseconds = 1000
+            )
+            $rootProcessId = [int]$NativeProcess.Job.RootProcessId
+            $actual = & $stopFixtureState.OriginalStop -NativeProcess $NativeProcess -GraceWaitMilliseconds $GraceWaitMilliseconds
+            $stopFixtureState.ActualStops.Add([PSCustomObject]@{
+                role = [string]$NativeProcess.Role
+                rootProcessId = $rootProcessId
+                confirmed = [bool]$actual.confirmed
+            })
+            if (-not $stopFixtureState.Injected -and [string]$NativeProcess.Role -ceq 'fixture-helper') {
+                $stopFixtureState.Injected = $true
+                $typed = New-CvrNativeProcessException -Role 'fixture-helper' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false
+                return [PSCustomObject]@{ confirmed = [bool]$false; result = $actual.result; exception = $typed }
+            }
+            return $actual
+        }.GetNewClosure()
+        $stopFunctionPath = 'Function:\Stop-CvrNativeProcessTree'
+        $stopWorkDirectoriesBefore = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'host-exercise-*' -ErrorAction Stop | ForEach-Object { [IO.Path]::GetFullPath($_.FullName) })
+        $stopError = $null
+        Set-Item -LiteralPath $stopFunctionPath -Value $stopWrapper -Force -ErrorAction Stop
+        try {
+            $stopIntervals = [Collections.Generic.List[object]]::new()
+            $stopBoundaries = [Collections.Generic.List[object]]::new()
+            $null = & $issue135HostExerciseScript -Context $stopContext -Phase candidate -Challenge ([Guid]::NewGuid().ToString('N')) -NativeIntervals $stopIntervals -PhaseBoundaries $stopBoundaries
+        } catch { $stopError = $_.Exception.GetBaseException() } finally {
+            Set-Item -LiteralPath $stopFunctionPath -Value $stopFixtureState.OriginalStop -Force -ErrorAction Stop
+        }
+        $actualTreesStopped = (
+            $stopFixtureState.Injected -and
+            $stopFixtureState.ActualStops.Count -eq 2 -and
+            @($stopFixtureState.ActualStops | Where-Object { -not [bool]$_.confirmed }).Count -eq 0
+        )
+        $typedStopPropagated = (
+            $stopError -is [Stcvrc.CvrNativeProcessException] -and
+            [string]$stopError.Role -ceq 'fixture-helper' -and
+            [string]$stopError.Reason -ceq 'tree-stop-unconfirmed' -and
+            -not [bool]$stopError.TreeStopped -and
+            (Test-CvrNativeJobStopUnconfirmed -ErrorValue $stopError)
+        )
+        $mutationBlocked = $false
+        try { Assert-CvrRuntimeMutationAllowed } catch {
+            $mutationBlocked = [string]$_.Exception.GetBaseException().Message -ceq 'CVR runtime mutation is blocked because process stop was not proven.'
+        }
+        $stopWorkDirectoriesAfter = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'host-exercise-*' -ErrorAction Stop | ForEach-Object { [IO.Path]::GetFullPath($_.FullName) })
+        $newStopWorkDirectories = @($stopWorkDirectoriesAfter | Where-Object { $_ -notin $stopWorkDirectoriesBefore })
+        $stopWorkRetained = $newStopWorkDirectories.Count -eq 1
+        if ($stopWorkRetained) {
+            $stopWorkItem = Get-Item -LiteralPath $newStopWorkDirectories[0] -Force -ErrorAction Stop
+            $stopWorkRetained = $stopWorkItem.PSIsContainer -and
+                (([int]$stopWorkItem.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -eq 0) -and
+                [IO.Path]::GetDirectoryName($newStopWorkDirectories[0]) -ieq [IO.Path]::GetFullPath($localRoot)
+        }
+        Assert-PreflightTest (
+            $actualTreesStopped -and $typedStopPropagated -and $mutationBlocked -and $stopWorkRetained
+        ) 'Host exercise did not preserve typed stop-unconfirmed failure and block later runtime mutation.'
+        try {
+            Remove-Item -LiteralPath $newStopWorkDirectories[0] -Recurse -Force -ErrorAction Stop
+            $null = Assert-CvrIdleCaptureAcl -Path $stopCoreDirectory -Directory
+            Remove-Item -LiteralPath $stopCoreDirectory -Recurse -Force -ErrorAction Stop
+            $script:cvrRuntimeMutationBlocked = $false
+        } catch {
+            throw 'Issue 135 synthetic stop-failure fixture cleanup was not safe.'
+        }
+        Write-Host 'STCVRC_CASE issue=135 case=typed-host-stop-failure result=PASS typedRefusal=true mutationBlocked=true actualTreesStopped=true retainedWorkCleaned=true'
+        Assert-CaptureOperatorNoOutput -Before $challengeOutputsBefore -After (Get-CaptureOperatorOutputCounts -LocalRoot $localRoot) -Reason 'issue-135-runtime-fixtures'
         Write-Host 'STCVRC_CASE issue=135 case=verified-stage-apply result=PASS sameStage=true candidate=dns,http recovery=dns,http tun=false idleRestored=true'
     }
     # Issue 136: a persisted positive core intent refuses public Capture before creating handoff output.

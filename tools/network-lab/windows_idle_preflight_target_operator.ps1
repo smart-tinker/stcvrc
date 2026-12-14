@@ -243,9 +243,41 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
             }
         }
 
+    $callbackSourceFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in @(
+        'windows_core_preimage_paths.ps1',
+        'windows_idle_baseline_guard.ps1',
+        'windows_idle_service_state.ps1',
+        'windows_legacy_state_transaction.ps1',
+        'windows_idle_transaction.ps1',
+        'windows_idle_capture_operator.ps1',
+        'windows_native_waits.ps1',
+        'windows_idle_target_runtime.ps1',
+        'windows_idle_runtime_probes.ps1',
+        'windows_idle_preflight_target_operator.ps1'
+    )) {
+        $null = $callbackSourceFiles.Add([IO.Path]::GetFullPath((Join-Path $verifiedStageRoot ('tools\network-lab\' + $name))))
+    }
     $callbackFunctions = @{}
-    foreach ($functionInfo in Get-Command -CommandType Function) {
-        $callbackFunctions[$functionInfo.Name] = $functionInfo.ScriptBlock
+    foreach ($functionInfo in Get-Command -CommandType Function -All) {
+        $sourceFile = [string]$functionInfo.ScriptBlock.File
+        if ([string]::IsNullOrWhiteSpace($sourceFile)) { continue }
+        if ($callbackSourceFiles.Contains([IO.Path]::GetFullPath($sourceFile))) {
+            $callbackFunctions[$functionInfo.Name] = $functionInfo.ScriptBlock
+        }
+    }
+    foreach ($name in @(
+        'Assert-CvrIdlePackagedCandidateIdentity',
+        'Assert-CvrIdlePackagedRestoreState',
+        'Assert-CvrIdleCoreExerciseReceipt',
+        'Get-CvrIdleOperatorFreshObservation',
+        'Initialize-CvrIdleTargetRuntime',
+        'Invoke-CvrIdleHostCoreExercise',
+        'Stop-CvrRunnerRuntime'
+    )) {
+        if (-not $callbackFunctions.Contains($name)) {
+            throw 'Verified target operator did not load its required stage-owned callback function.'
+        }
     }
     $runtimeLists = [PSCustomObject]@{
         NativeFailures = $NativeFailures
@@ -254,6 +286,8 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
     }
     $normalizedExpectedPins = [ordered]@{}
     foreach ($pinName in $ExpectedPins.Keys) { $normalizedExpectedPins[$pinName] = [string]$ExpectedPins[$pinName] }
+    $candidateChallenge = [Guid]::NewGuid().ToString('N')
+    $recoveryChallenge = [Guid]::NewGuid().ToString('N')
     $candidateGuiSha = $ExpectedCandidateGuiSha256.ToLowerInvariant()
     $candidateServiceExeSha = $ExpectedCandidateServiceExeSha256.ToLowerInvariant()
     $refreshPins = $normalizedExpectedPins
@@ -313,9 +347,9 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
 
             $progressState.ActionStep = 'action-candidate-traffic'
             $trafficStartedUtc = [DateTime]::UtcNow
-            $trafficVerification = Invoke-CvrIdleHostCoreExercise -Context $context -Phase candidate -NativeIntervals $runtimeLists.NativeIntervals -PhaseBoundaries $runtimeLists.PhaseBoundaries
+            $trafficVerification = Invoke-CvrIdleHostCoreExercise -Context $context -Phase candidate -Challenge $candidateChallenge -NativeIntervals $runtimeLists.NativeIntervals -PhaseBoundaries $runtimeLists.PhaseBoundaries
             $trafficCompletedUtc = [DateTime]::UtcNow
-            $trafficChallenge = [string]$trafficVerification.challenge
+            $trafficChallenge = $candidateChallenge
             $trafficRequest = [PSCustomObject]@{
                 challenge = $trafficChallenge
                 installDirectory = $install2510
@@ -344,7 +378,7 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
             $progressState.ActionStep = 'candidate-verify-identity'
             $null = Assert-CvrIdlePackagedCandidateIdentity -Context $context -ActionResult $actionResult
             $progressState.ActionStep = 'candidate-verify-traffic'
-            $trafficSummary.value = Assert-CvrIdleCoreExerciseReceipt -Verification $actionResult.trafficVerification -Context $context -Phase candidate -Challenge ([string]$actionResult.trafficChallenge) -StartedUtc $actionResult.trafficStartedUtc -CompletedUtc $actionResult.trafficCompletedUtc
+            $trafficSummary.value = Assert-CvrIdleCoreExerciseReceipt -Verification $actionResult.trafficVerification -Context $context -Phase candidate -Challenge $candidateChallenge -StartedUtc $actionResult.trafficStartedUtc -CompletedUtc $actionResult.trafficCompletedUtc
             $capture = $context.Capture
             $installDirectory = [IO.Path]::GetFullPath([string]$capture.installDirectory)
             $candidateCoreSha = [string]$context.ExpectedPins.candidateCore
@@ -514,9 +548,9 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
                             recoveryServiceCorePreimagePath = [string]$capture.corePair.service.backup
                         }
                         $recoveryStartedUtc = [DateTime]::UtcNow
-                        $recoveryVerification = Invoke-CvrIdleHostCoreExercise -Context $context -Phase recovery -NativeIntervals $runtimeLists.NativeIntervals -PhaseBoundaries $runtimeLists.PhaseBoundaries
+                        $recoveryVerification = Invoke-CvrIdleHostCoreExercise -Context $context -Phase recovery -Challenge $recoveryChallenge -NativeIntervals $runtimeLists.NativeIntervals -PhaseBoundaries $runtimeLists.PhaseBoundaries
                         $recoveryCompletedUtc = [DateTime]::UtcNow
-                        $recoveryTrafficSummary.value = Assert-CvrIdleCoreExerciseReceipt -Verification $recoveryVerification -Context $context -Phase recovery -Challenge ([string]$recoveryVerification.challenge) -StartedUtc $recoveryStartedUtc -CompletedUtc $recoveryCompletedUtc
+                        $recoveryTrafficSummary.value = Assert-CvrIdleCoreExerciseReceipt -Verification $recoveryVerification -Context $context -Phase recovery -Challenge $recoveryChallenge -StartedUtc $recoveryStartedUtc -CompletedUtc $recoveryCompletedUtc
                     } catch {
                         $recoveryErrorRecord = $_
                         $recoveryException = $recoveryErrorRecord.Exception.GetBaseException()
