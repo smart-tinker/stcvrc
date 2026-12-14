@@ -929,7 +929,21 @@ function Assert-LiveCoreIdentity {
         $processes = @($allCores | Where-Object { $_.ExecutablePath -and [IO.Path]::GetFullPath($_.ExecutablePath) -eq [IO.Path]::GetFullPath($serviceCore) })
         if ($processes.Count -ne 1) { throw "Expected one live core at the service staging path; found $($processes.Count)." }
         $substep = 'core-parent-binding'
-        if ([uint32]$processes[0].ParentProcessId -ne [uint32]$ExpectedServiceProcessId) { throw 'The live core is not a direct child of the expected SCM service process.' }
+        if ([uint32]$processes[0].ParentProcessId -ne [uint32]$ExpectedServiceProcessId) {
+            $parentRole = 'unknown'
+            try {
+                $parentProcess = Get-CimInstance Win32_Process -Filter "ProcessId=$([uint32]$processes[0].ParentProcessId)" -ErrorAction SilentlyContinue
+                if ($null -eq $parentProcess) { $parentRole = 'missing' }
+                elseif (-not [string]::IsNullOrWhiteSpace([string]$parentProcess.ExecutablePath)) {
+                    $parentPath = [IO.Path]::GetFullPath([string]$parentProcess.ExecutablePath)
+                    if ([StringComparer]::OrdinalIgnoreCase.Equals($parentPath,[IO.Path]::GetFullPath($expectedServiceExe))) { $parentRole = 'service-image' }
+                    elseif ([StringComparer]::OrdinalIgnoreCase.Equals($parentPath,[IO.Path]::GetFullPath($guiPath))) { $parentRole = 'gui-image' }
+                    else { $parentRole = 'other' }
+                }
+            } catch { $parentRole = 'unknown' }
+            Write-Host "STCVRC_REPLAY_FIXTURE stage=live-core-identity substep=core-parent-binding outcome=failed parent_role=$parentRole"
+            throw 'The live core is not a direct child of the expected SCM service process.'
+        }
         $substep = 'core-hash-pin'
         if ((Get-FileHash -LiteralPath $processes[0].ExecutablePath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $script:expectedServiceCoreSha) { throw 'Live service core SHA256 mismatch.' }
         $substep = 'alpha-core-absence'

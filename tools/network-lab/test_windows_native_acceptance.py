@@ -428,6 +428,13 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         ):
             with self.subTest(substep=substep):
                 self.assertIn("$substep = '" + substep + "'", identity)
+        parent_diagnostic = next(line for line in identity.splitlines() if "parent_role=$parentRole" in line)
+        for field in ("ParentProcessId", "ExecutablePath", "$parentPath", "Sha256", "ProcessId"):
+            with self.subTest(field=field):
+                self.assertNotIn(field, parent_diagnostic)
+        for role in ("missing", "service-image", "gui-image", "other", "unknown"):
+            with self.subTest(role=role):
+                self.assertIn("$parentRole = '" + role + "'", identity)
         evidence = source.split("function Get-CvrNativeServiceCoreEvidence", 1)[1].split(
             "function Get-CvrNativeServiceLogSnapshot", 1
         )[0]
