@@ -415,6 +415,31 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         self.assertIn("DNS override on/off/confirmation", source)
 
 
+    def test_core_identity_diagnostic_uses_fixed_substeps(self):
+        source = NATIVE_SMOKE.read_text(encoding="utf-8")
+        identity = source.split("function Assert-LiveCoreIdentity", 1)[1].split(
+            "function Get-CvrNativeSavedIntentObservation", 1
+        )[0]
+        self.assertIn("stage=live-core-identity outcome=failed substep=$substep", identity)
+        for substep in (
+            "expected-service", "service-before", "service-before-binding", "core-enumeration",
+            "core-path-binding", "core-parent-binding", "core-hash-pin", "alpha-core-absence",
+            "service-after", "service-after-binding",
+        ):
+            with self.subTest(substep=substep):
+                self.assertIn("$substep = '" + substep + "'", identity)
+        evidence = source.split("function Get-CvrNativeServiceCoreEvidence", 1)[1].split(
+            "function Get-CvrNativeServiceLogSnapshot", 1
+        )[0]
+        self.assertIn("stage=service-core-identity outcome=failed substep=$substep", evidence)
+        for substep in (
+            "service-recheck", "expected-service-binding", "live-core-identity",
+            "core-process-open", "core-process-state", "core-start-time",
+        ):
+            with self.subTest(substep=substep):
+                self.assertIn("$substep = '" + substep + "'", evidence)
+
+
     def test_live_core_is_direct_child_of_ready_service(self):
         source = NATIVE_SMOKE.read_text(encoding="utf-8")
         readiness = source.split("function Wait-ServiceReady", 1)[1].split("function Assert-LiveServiceIdentity", 1)[0]

@@ -912,25 +912,40 @@ function Assert-LiveCoreIdentity {
         [Parameter(Mandatory)][int]$ExpectedServiceProcessId,
         [Parameter(Mandatory)][long]$ExpectedServiceStartTimeUtcTicks
     )
-    if ($ExpectedServiceProcessId -le 0 -or $ExpectedServiceStartTimeUtcTicks -le 0) { throw 'Expected SCM service identity is invalid.' }
-    $serviceBefore = Get-CvrNativeServiceProcessEvidence
-    if ([int]$serviceBefore.ProcessId -ne $ExpectedServiceProcessId -or
-        [long]$serviceBefore.StartTimeUtcTicks -ne $ExpectedServiceStartTimeUtcTicks) {
-        throw 'The live synthetic service process does not match the expected SCM instance.'
+    $substep = 'expected-service'
+    try {
+        if ($ExpectedServiceProcessId -le 0 -or $ExpectedServiceStartTimeUtcTicks -le 0) { throw 'Expected SCM service identity is invalid.' }
+        $substep = 'service-before'
+        $serviceBefore = Get-CvrNativeServiceProcessEvidence
+        $substep = 'service-before-binding'
+        if ([int]$serviceBefore.ProcessId -ne $ExpectedServiceProcessId -or
+            [long]$serviceBefore.StartTimeUtcTicks -ne $ExpectedServiceStartTimeUtcTicks) {
+            throw 'The live synthetic service process does not match the expected SCM instance.'
+        }
+        $substep = 'core-enumeration'
+        $allCores = @(Get-CimInstance Win32_Process -Filter "Name='verge-mihomo.exe'")
+        if ($allCores.Count -ne 1) { throw "Expected exactly one live core process; found $($allCores.Count)." }
+        $substep = 'core-path-binding'
+        $processes = @($allCores | Where-Object { $_.ExecutablePath -and [IO.Path]::GetFullPath($_.ExecutablePath) -eq [IO.Path]::GetFullPath($serviceCore) })
+        if ($processes.Count -ne 1) { throw "Expected one live core at the service staging path; found $($processes.Count)." }
+        $substep = 'core-parent-binding'
+        if ([uint32]$processes[0].ParentProcessId -ne [uint32]$ExpectedServiceProcessId) { throw 'The live core is not a direct child of the expected SCM service process.' }
+        $substep = 'core-hash-pin'
+        if ((Get-FileHash -LiteralPath $processes[0].ExecutablePath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $script:expectedServiceCoreSha) { throw 'Live service core SHA256 mismatch.' }
+        $substep = 'alpha-core-absence'
+        if (@(Get-CimInstance Win32_Process -Filter "Name='verge-mihomo-alpha.exe'" -ErrorAction SilentlyContinue).Count) { throw 'Alpha core process started during acceptance.' }
+        $substep = 'service-after'
+        $serviceAfter = Get-CvrNativeServiceProcessEvidence
+        $substep = 'service-after-binding'
+        if ([int]$serviceAfter.ProcessId -ne $ExpectedServiceProcessId -or
+            [long]$serviceAfter.StartTimeUtcTicks -ne $ExpectedServiceStartTimeUtcTicks) {
+            throw 'The live synthetic service process does not match the expected SCM instance.'
+        }
+        $script:verifiedCorePid = [int]$processes[0].ProcessId
+    } catch {
+        Write-Host "STCVRC_REPLAY_FIXTURE stage=live-core-identity outcome=failed substep=$substep"
+        throw
     }
-    $allCores = @(Get-CimInstance Win32_Process -Filter "Name='verge-mihomo.exe'")
-    if ($allCores.Count -ne 1) { throw "Expected exactly one live core process; found $($allCores.Count)." }
-    $processes = @($allCores | Where-Object { $_.ExecutablePath -and [IO.Path]::GetFullPath($_.ExecutablePath) -eq [IO.Path]::GetFullPath($serviceCore) })
-    if ($processes.Count -ne 1) { throw "Expected one live core at the service staging path; found $($processes.Count)." }
-    if ([uint32]$processes[0].ParentProcessId -ne [uint32]$ExpectedServiceProcessId) { throw 'The live core is not a direct child of the expected SCM service process.' }
-    if ((Get-FileHash -LiteralPath $processes[0].ExecutablePath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $script:expectedServiceCoreSha) { throw 'Live service core SHA256 mismatch.' }
-    if (@(Get-CimInstance Win32_Process -Filter "Name='verge-mihomo-alpha.exe'" -ErrorAction SilentlyContinue).Count) { throw 'Alpha core process started during acceptance.' }
-    $serviceAfter = Get-CvrNativeServiceProcessEvidence
-    if ([int]$serviceAfter.ProcessId -ne $ExpectedServiceProcessId -or
-        [long]$serviceAfter.StartTimeUtcTicks -ne $ExpectedServiceStartTimeUtcTicks) {
-        throw 'The live synthetic service process does not match the expected SCM instance.'
-    }
-    $script:verifiedCorePid = [int]$processes[0].ProcessId
 }
 function Get-CvrNativeSavedIntentObservation {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -1029,23 +1044,34 @@ function Get-CvrNativeServiceProcessEvidence {
 }
 function Get-CvrNativeServiceCoreEvidence {
     param([Parameter(Mandatory)][object]$ExpectedService)
-    $service = Get-CvrNativeServiceProcessEvidence
-    if ([int]$service.ProcessId -ne [int]$ExpectedService.ProcessId -or
-        [long]$service.StartTimeUtcTicks -ne [long]$ExpectedService.StartTimeUtcTicks) {
-        throw 'The live synthetic service process does not match the expected SCM instance.'
-    }
-    Assert-LiveCoreIdentity -ExpectedServiceProcessId ([int]$ExpectedService.ProcessId) -ExpectedServiceStartTimeUtcTicks ([long]$ExpectedService.StartTimeUtcTicks)
-    $process = [Diagnostics.Process]::GetProcessById([int]$script:verifiedCorePid)
+    $substep = 'service-recheck'
     try {
-        $process.Refresh()
-        if ($process.HasExited) { throw 'The verified synthetic CVR core exited during identity capture.' }
-        return [PSCustomObject]@{
-            ServiceProcessId = [int]$service.ProcessId
-            ServiceStartTimeUtcTicks = [long]$service.StartTimeUtcTicks
-            CoreProcessId = [int]$process.Id
-            CoreStartTimeUtcTicks = [long]$process.StartTime.ToUniversalTime().Ticks
+        $service = Get-CvrNativeServiceProcessEvidence
+        $substep = 'expected-service-binding'
+        if ([int]$service.ProcessId -ne [int]$ExpectedService.ProcessId -or
+            [long]$service.StartTimeUtcTicks -ne [long]$ExpectedService.StartTimeUtcTicks) {
+            throw 'The live synthetic service process does not match the expected SCM instance.'
         }
-    } finally { $process.Dispose() }
+        $substep = 'live-core-identity'
+        Assert-LiveCoreIdentity -ExpectedServiceProcessId ([int]$ExpectedService.ProcessId) -ExpectedServiceStartTimeUtcTicks ([long]$ExpectedService.StartTimeUtcTicks)
+        $substep = 'core-process-open'
+        $process = [Diagnostics.Process]::GetProcessById([int]$script:verifiedCorePid)
+        try {
+            $substep = 'core-process-state'
+            $process.Refresh()
+            if ($process.HasExited) { throw 'The verified synthetic CVR core exited during identity capture.' }
+            $substep = 'core-start-time'
+            return [PSCustomObject]@{
+                ServiceProcessId = [int]$service.ProcessId
+                ServiceStartTimeUtcTicks = [long]$service.StartTimeUtcTicks
+                CoreProcessId = [int]$process.Id
+                CoreStartTimeUtcTicks = [long]$process.StartTime.ToUniversalTime().Ticks
+            }
+        } finally { $process.Dispose() }
+    } catch {
+        Write-Host "STCVRC_REPLAY_FIXTURE stage=service-core-identity outcome=failed substep=$substep"
+        throw
+    }
 }
 function Get-CvrNativeServiceLogSnapshot {
     $path = Join-Path (Join-Path $serviceData 'logs') 'clash-verge-service_latest.log'
