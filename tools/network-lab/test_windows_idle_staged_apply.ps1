@@ -14,6 +14,7 @@ $fixtureFailureCommand = 'unknown'
 $fixtureFailureParameter = 'unknown'
 $fixtureFailureErrorId = 'unknown'
 $fixtureFailureLine = 0
+$fixtureFailureScriptRole = 'unknown'
 
 try {
     $stagePath = [IO.Path]::GetFullPath($StageRoot)
@@ -95,6 +96,21 @@ try {
     if ($errorId -match '^[A-Za-z][A-Za-z0-9_.-]{0,127}$') { $fixtureFailureErrorId = $errorId }
     $scriptLine = [int]$errorRecord.InvocationInfo.ScriptLineNumber
     if ($scriptLine -ge 0 -and $scriptLine -le 100000) { $fixtureFailureLine = $scriptLine }
+    $failureScriptName = [IO.Path]::GetFileName([string]$errorRecord.InvocationInfo.ScriptName)
+    switch -CaseSensitive ($failureScriptName) {
+        'test_windows_idle_staged_apply.ps1' { $fixtureFailureScriptRole = 'staged-apply-driver' }
+        'test_windows_idle_preflight.ps1' { $fixtureFailureScriptRole = 'preflight-fixture' }
+        'windows_idle_capture_operator.ps1' { $fixtureFailureScriptRole = 'capture-operator' }
+        'windows_idle_preflight_target_operator.ps1' { $fixtureFailureScriptRole = 'target-operator' }
+        'windows_idle_transaction.ps1' { $fixtureFailureScriptRole = 'idle-transaction' }
+        'windows_legacy_state_transaction.ps1' { $fixtureFailureScriptRole = 'legacy-state' }
+        'windows_idle_service_state.ps1' { $fixtureFailureScriptRole = 'service-state' }
+        'windows_idle_runtime_probes.ps1' { $fixtureFailureScriptRole = 'runtime-probes' }
+        'windows_core_preimage_paths.ps1' { $fixtureFailureScriptRole = 'core-preimage' }
+        'windows_idle_baseline_guard.ps1' { $fixtureFailureScriptRole = 'baseline-guard' }
+        'windows_native_waits.ps1' { $fixtureFailureScriptRole = 'native-waits' }
+        default { $fixtureFailureScriptRole = 'unknown' }
+    }
 } finally {
     if ($stageBinding -and $stageBinding.OpenFiles) {
         foreach ($handle in $stageBinding.OpenFiles) {
@@ -106,7 +122,7 @@ try {
 }
 
 if ($fixtureFailureType) {
-    [Console]::Error.WriteLine(('CVR_ISSUE_135_FIXTURE_INVALID: phase={0} type={1} command={2} parameter={3} errorId={4} line={5}' -f $phase, $fixtureFailureType, $fixtureFailureCommand, $fixtureFailureParameter, $fixtureFailureErrorId, $fixtureFailureLine))
+    [Console]::Error.WriteLine(('CVR_ISSUE_135_FIXTURE_INVALID: phase={0} role={1} type={2} command={3} parameter={4} errorId={5} line={6}' -f $phase, $fixtureFailureScriptRole, $fixtureFailureType, $fixtureFailureCommand, $fixtureFailureParameter, $fixtureFailureErrorId, $fixtureFailureLine))
     exit 2
 }
 if ($applyPassed) {
