@@ -890,7 +890,8 @@ function Start-CvrService {
         }
         Assert-LiveServiceIdentity
         $state = Wait-ServiceReady
-        Assert-LiveCoreIdentity
+        $serviceIdentity = Get-CvrNativeServiceProcessEvidence
+        Assert-LiveCoreIdentity -ExpectedServiceProcessId $serviceIdentity.ProcessId -ExpectedServiceStartTimeUtcTicks $serviceIdentity.StartTimeUtcTicks
         Write-Host "Fresh CVR GUI startup selected the pinned $expectedVersion service core; mode=$($state.mode); service=$($state.service)."
         return
     }
@@ -907,16 +908,28 @@ function Start-CvrService {
     Write-Host "Tauri install_service created and started the verified CVR $expectedVersion service."
 }
 function Assert-LiveCoreIdentity {
-    Assert-LiveServiceIdentity
+    param(
+        [Parameter(Mandatory)][int]$ExpectedServiceProcessId,
+        [Parameter(Mandatory)][long]$ExpectedServiceStartTimeUtcTicks
+    )
+    if ($ExpectedServiceProcessId -le 0 -or $ExpectedServiceStartTimeUtcTicks -le 0) { throw 'Expected SCM service identity is invalid.' }
+    $serviceBefore = Get-CvrNativeServiceProcessEvidence
+    if ([int]$serviceBefore.ProcessId -ne $ExpectedServiceProcessId -or
+        [long]$serviceBefore.StartTimeUtcTicks -ne $ExpectedServiceStartTimeUtcTicks) {
+        throw 'The live synthetic service process does not match the expected SCM instance.'
+    }
     $allCores = @(Get-CimInstance Win32_Process -Filter "Name='verge-mihomo.exe'")
     if ($allCores.Count -ne 1) { throw "Expected exactly one live core process; found $($allCores.Count)." }
     $processes = @($allCores | Where-Object { $_.ExecutablePath -and [IO.Path]::GetFullPath($_.ExecutablePath) -eq [IO.Path]::GetFullPath($serviceCore) })
     if ($processes.Count -ne 1) { throw "Expected one live core at the service staging path; found $($processes.Count)." }
-    $serviceRecord = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
-    if (-not $serviceRecord -or $serviceRecord.State -ne 'Running' -or [uint32]$serviceRecord.ProcessId -le 0) { throw 'The registered CVR service has no live process identity.' }
-    if ([uint32]$processes[0].ParentProcessId -ne [uint32]$serviceRecord.ProcessId) { throw 'The live core is not a direct child of the registered CVR service process.' }
+    if ([uint32]$processes[0].ParentProcessId -ne [uint32]$ExpectedServiceProcessId) { throw 'The live core is not a direct child of the expected SCM service process.' }
     if ((Get-FileHash -LiteralPath $processes[0].ExecutablePath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $script:expectedServiceCoreSha) { throw 'Live service core SHA256 mismatch.' }
     if (@(Get-CimInstance Win32_Process -Filter "Name='verge-mihomo-alpha.exe'" -ErrorAction SilentlyContinue).Count) { throw 'Alpha core process started during acceptance.' }
+    $serviceAfter = Get-CvrNativeServiceProcessEvidence
+    if ([int]$serviceAfter.ProcessId -ne $ExpectedServiceProcessId -or
+        [long]$serviceAfter.StartTimeUtcTicks -ne $ExpectedServiceStartTimeUtcTicks) {
+        throw 'The live synthetic service process does not match the expected SCM instance.'
+    }
     $script:verifiedCorePid = [int]$processes[0].ProcessId
 }
 function Get-CvrNativeSavedIntentObservation {
@@ -1005,8 +1018,13 @@ function Get-CvrNativeServiceProcessEvidence {
     } finally { $process.Dispose() }
 }
 function Get-CvrNativeServiceCoreEvidence {
+    param([Parameter(Mandatory)][object]$ExpectedService)
     $service = Get-CvrNativeServiceProcessEvidence
-    Assert-LiveCoreIdentity
+    if ([int]$service.ProcessId -ne [int]$ExpectedService.ProcessId -or
+        [long]$service.StartTimeUtcTicks -ne [long]$ExpectedService.StartTimeUtcTicks) {
+        throw 'The live synthetic service process does not match the expected SCM instance.'
+    }
+    Assert-LiveCoreIdentity -ExpectedServiceProcessId ([int]$ExpectedService.ProcessId) -ExpectedServiceStartTimeUtcTicks ([long]$ExpectedService.StartTimeUtcTicks)
     $process = [Diagnostics.Process]::GetProcessById([int]$script:verifiedCorePid)
     try {
         $process.Refresh()
@@ -1070,6 +1088,17 @@ function Assert-CvrNativeServiceReplayLogEvidence {
     param([Parameter(Mandatory)][string]$TailText,[Parameter(Mandatory)][string]$ExpectedGeneration)
     $restoreLine = 'Restoring core from desired state generation ' + [regex]::Escape($ExpectedGeneration) + '\r?\n'
     $restoreMatches = [regex]::Matches($TailText,$restoreLine)
+    $allRestoreMatches = [regex]::Matches($TailText,'Restoring core from desired state generation [0-9]+\r?\n')
+    foreach ($marker in @(
+        'Desired state restoration failed; keeping IPC available for GUI recovery:',
+        'Received StartClash command',
+        'Core started successfully'
+    )) {
+        if ($TailText.IndexOf($marker,[StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            throw 'The pinned synthetic service log contains conflicting restore or IPC-start evidence.'
+        }
+    }
+    if ($allRestoreMatches.Count -gt 1) { throw 'The pinned synthetic service log contains conflicting restore or IPC-start evidence.' }
     if ($restoreMatches.Count -ne 1) { throw 'The pinned synthetic service log lacks one complete desired-state restore line for the saved generation.' }
 }
 
@@ -1135,7 +1164,30 @@ function Test-CvrNativeServiceReplayEvidenceGuardFixtures {
     }
     Write-CvrNativeGuardFixtureResult -CaseName 'service-creation-time-binding' -Observed $observed -ExpectedOutcome expected-refusal -Failures $failed
 
-    Write-Host "STCVRC_REPLAY_FIXTURE stage=service-intent-guard cases=6 failures=$($failed.Count) outcome=$(if ($failed.Count) { 'fail' } else { 'pass' })"
+    $serviceEvidenceCommand = Get-Command -Name Get-CvrNativeServiceProcessEvidence -CommandType Function -ErrorAction Stop
+    $serviceEvidenceState = [PSCustomObject]@{
+        Calls = 0
+        First = $service
+        Replacement = [PSCustomObject]@{ ProcessId = $wrongProcessId; StartTimeUtcTicks = $wrongStartTime }
+    }
+    $serviceEvidenceReplacement = {
+        $serviceEvidenceState.Calls++
+        if ($serviceEvidenceState.Calls -eq 1) { return $serviceEvidenceState.First }
+        return $serviceEvidenceState.Replacement
+    }.GetNewClosure()
+    $observed = $null
+    try {
+        $null = Set-Item -Path 'Function:\Get-CvrNativeServiceProcessEvidence' -Value $serviceEvidenceReplacement
+        $observed = Get-CvrNativeGuardFixtureOutcome -ExpectedMessage $expectedIdentityFailure -Action {
+            Assert-LiveCoreIdentity -ExpectedServiceProcessId ([int]$service.ProcessId) -ExpectedServiceStartTimeUtcTicks ([long]$service.StartTimeUtcTicks)
+        }
+    } finally {
+        $null = Set-Item -Path 'Function:\Get-CvrNativeServiceProcessEvidence' -Value $serviceEvidenceCommand.ScriptBlock
+    }
+    Write-CvrNativeGuardFixtureResult -CaseName 'service-replacement-between-samples' -Observed $observed -ExpectedOutcome expected-refusal -Failures $failed
+    Write-Host "STCVRC_REPLAY_FIXTURE stage=service-intent-guard case=service-replacement-between-samples samples=$($serviceEvidenceState.Calls)"
+
+    Write-Host "STCVRC_REPLAY_FIXTURE stage=service-intent-guard cases=7 failures=$($failed.Count) outcome=$(if ($failed.Count) { 'fail' } else { 'pass' })"
     if ($failed.Count) { throw ('Synthetic service-intent evidence fixtures failed: ' + ($failed -join ', ')) }
 }
 function Set-CvrNativeScmServiceState {
@@ -1197,7 +1249,8 @@ function Invoke-CvrNativeServiceIntentReplayAcceptance {
         Test-CvrNativeServiceReplayEvidenceGuardFixtures
         $stage = 'verify positive intent from the completed seed restart'
         $intentBeforeReplay = Assert-CvrNativePositiveIntent
-        $beforeReplay = Get-CvrNativeServiceCoreEvidence
+        $beforeReplayService = Get-CvrNativeServiceProcessEvidence
+        $beforeReplay = Get-CvrNativeServiceCoreEvidence -ExpectedService $beforeReplayService
 
         $stage = 'SCM shutdown with intent preserved'
         $null = Set-CvrNativeScmServiceState -TargetState 'Stopped'
@@ -1210,7 +1263,7 @@ function Invoke-CvrNativeServiceIntentReplayAcceptance {
         if (-not $firstRunningService -or [int]$firstRunningService.ProcessId -le 0 -or [long]$firstRunningService.StartTimeUtcTicks -le 0) { throw 'The controlled SCM start has no verified service process identity.' }
         $null = Wait-ServiceReady
         $null = Assert-CvrNativePositiveIntent -ExpectedGeneration $intentBeforeReplay.Generation -ExpectedConfigSha256 $intentBeforeReplay.LastClashConfigSha256
-        $afterReplay = Get-CvrNativeServiceCoreEvidence
+        $afterReplay = Get-CvrNativeServiceCoreEvidence -ExpectedService $firstRunningService
         if ($afterReplay.ServiceProcessId -eq $beforeReplay.ServiceProcessId -or $afterReplay.CoreProcessId -eq $beforeReplay.CoreProcessId -or
             $afterReplay.ServiceStartTimeUtcTicks -le $beforeReplay.ServiceStartTimeUtcTicks -or $afterReplay.CoreStartTimeUtcTicks -le $beforeReplay.CoreStartTimeUtcTicks -or
             $afterReplay.ServiceProcessId -ne $firstRunningService.ProcessId -or $afterReplay.ServiceStartTimeUtcTicks -ne $firstRunningService.StartTimeUtcTicks) {
@@ -1220,7 +1273,7 @@ function Invoke-CvrNativeServiceIntentReplayAcceptance {
         Assert-SystemRoutesRemainScoped -OriginalDefaults $baselineDefaults -OriginalDns $baselineDns -Phase '2.5.8 service-intent replay postcondition'
 
         $stage = 'read restore evidence on the same service-owned process pair'
-        $beforeLog = Get-CvrNativeServiceCoreEvidence
+        $beforeLog = Get-CvrNativeServiceCoreEvidence -ExpectedService $firstRunningService
         if ($beforeLog.ServiceProcessId -ne $firstRunningService.ProcessId -or
             $beforeLog.ServiceStartTimeUtcTicks -ne $firstRunningService.StartTimeUtcTicks -or
             $beforeLog.CoreProcessId -ne $afterReplay.CoreProcessId -or
@@ -1229,7 +1282,7 @@ function Invoke-CvrNativeServiceIntentReplayAcceptance {
         }
         $null = Assert-CvrNativePositiveIntent -ExpectedGeneration $intentBeforeReplay.Generation -ExpectedConfigSha256 $intentBeforeReplay.LastClashConfigSha256
         Assert-CvrNativeServiceReplayLog -Checkpoint $logCheckpoint -ExpectedGeneration $intentBeforeReplay.Generation
-        $afterLog = Get-CvrNativeServiceCoreEvidence
+        $afterLog = Get-CvrNativeServiceCoreEvidence -ExpectedService $firstRunningService
         if ($afterLog.ServiceProcessId -ne $firstRunningService.ProcessId -or
             $afterLog.ServiceStartTimeUtcTicks -ne $firstRunningService.StartTimeUtcTicks -or
             $afterLog.CoreProcessId -ne $beforeLog.CoreProcessId -or
@@ -1595,7 +1648,8 @@ function Get-DnsReceiveDiagnostics {
 }
 function Assert-VerifiedRuntimeDnsListener {
     param([string]$Address, [int]$Port, [string]$FixtureName, [ValidateSet('profile','app','subscription')][string]$ExpectedResolver)
-    Assert-LiveCoreIdentity
+    $serviceIdentity = Get-CvrNativeServiceProcessEvidence
+    Assert-LiveCoreIdentity -ExpectedServiceProcessId $serviceIdentity.ProcessId -ExpectedServiceStartTimeUtcTicks $serviceIdentity.StartTimeUtcTicks
     $expectedPid = [int]$script:verifiedCorePid
     if ($expectedPid -le 0) { throw 'The verified service core has no process ID for DNS listener ownership.' }
     $allowedAddresses = @($Address)
@@ -1906,7 +1960,8 @@ function Assert-SelectedProfileReady {
     param([string[]]$OriginalDefaults, [string[]]$OriginalDns, [string]$Phase)
     $state = Wait-ServiceReady
     if (-not [bool]$state.tunCapable) { throw 'CVR reports no TUN capability.' }
-    Assert-LiveCoreIdentity
+    $serviceIdentity = Get-CvrNativeServiceProcessEvidence
+    Assert-LiveCoreIdentity -ExpectedServiceProcessId $serviceIdentity.ProcessId -ExpectedServiceStartTimeUtcTicks $serviceIdentity.StartTimeUtcTicks
     Assert-FixtureRoute
     Assert-SystemRoutesRemainScoped -OriginalDefaults $OriginalDefaults -OriginalDns $OriginalDns -Phase $Phase
 }
@@ -2232,7 +2287,8 @@ rules:
 
         Select-FixtureProfile -Uid $sshUid -AllowName $fixtureName -RejectName $rejectName -Route 'GLOBAL'
         Assert-SelectedProfileReady -OriginalDefaults $OriginalDefaults -OriginalDns $OriginalDns -Phase '2.5.10 service SSH private-key fixture'
-        Assert-LiveCoreIdentity
+        $serviceIdentity = Get-CvrNativeServiceProcessEvidence
+        Assert-LiveCoreIdentity -ExpectedServiceProcessId $serviceIdentity.ProcessId -ExpectedServiceStartTimeUtcTicks $serviceIdentity.StartTimeUtcTicks
         $serviceUsers = Join-Path $serviceData 'users'
         if (-not (Test-Path -LiteralPath $serviceUsers -PathType Container)) { throw "Service runtime users directory is absent: $serviceUsers" }
         $runtimeDirectories = @(Get-ServiceRuntimeDirectories -ServiceUsersPath $serviceUsers | ForEach-Object { $_.FullName })
