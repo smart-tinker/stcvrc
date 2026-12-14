@@ -745,8 +745,30 @@ try {
     $pinPaths.serviceExe258 = $serviceExePath
     $programFilesPath = Join-Path $programFilesDirectory 'verge-mihomo.exe'
     $serviceCorePath = Join-Path $serviceDirectory 'verge-mihomo.exe'
-    [IO.File]::WriteAllBytes($programFilesPath, [byte[]]@(2, 5, 8, 4))
-    [IO.File]::WriteAllBytes($serviceCorePath, [byte[]]@(2, 5, 8, 5))
+    $programFilesCoreBytes = [byte[]]@(2, 5, 8, 4)
+    $serviceCoreBytes = [byte[]]@(2, 5, 8, 5)
+    if ($Issue135ApplyCheck) {
+        $installer258 = [IO.Path]::GetFullPath([string]$env:CVR_258_INSTALLER)
+        $extract258 = Join-Path ([IO.Path]::GetDirectoryName($installer258)) 'extracted'
+        $recoveryCoreFiles258 = @(Get-ChildItem -LiteralPath $extract258 -File -Recurse -ErrorAction Stop | Where-Object { $_.Name -ieq 'verge-mihomo.exe' })
+        if ($recoveryCoreFiles258.Count -ne 1) { throw 'Issue 135 pinned 2.5.8 installer core is missing or ambiguous.' }
+        $issue135RecoveryCoreSourcePath258 = [IO.Path]::GetFullPath([string]$recoveryCoreFiles258[0].FullName)
+        $recoveryCoreItem258 = Get-Item -LiteralPath $issue135RecoveryCoreSourcePath258 -Force -ErrorAction Stop
+        if ($recoveryCoreItem258.PSIsContainer -or
+            (([int]$recoveryCoreItem258.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw 'Issue 135 pinned 2.5.8 installer core is not a regular file.'
+        }
+        $issue135RecoveryCoreBytes258 = [IO.File]::ReadAllBytes($issue135RecoveryCoreSourcePath258)
+        $issue135RecoveryCoreSha256 = Get-CvrByteArraySha256 -Bytes $issue135RecoveryCoreBytes258
+        if ($issue135RecoveryCoreSha256 -notmatch '^[0-9a-f]{64}$' -or
+            (Get-FileHash -LiteralPath $issue135RecoveryCoreSourcePath258 -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -cne $issue135RecoveryCoreSha256) {
+            throw 'Issue 135 pinned 2.5.8 installer core hash changed.'
+        }
+        $programFilesCoreBytes = [byte[]]$issue135RecoveryCoreBytes258
+        $serviceCoreBytes = [byte[]]$issue135RecoveryCoreBytes258
+    }
+    Write-PreflightTestFile -Path $programFilesPath -Bytes $programFilesCoreBytes -Protected:$Issue135ApplyCheck
+    Write-PreflightTestFile -Path $serviceCorePath -Bytes $serviceCoreBytes -Protected:$Issue135ApplyCheck
     $programFilesBackup = Save-CvrCorePreimageBackup -Root $localRoot -Label 'program-files' -SourcePath $programFilesPath -ExpectedSha256 (Get-FileHash -LiteralPath $programFilesPath -Algorithm SHA256).Hash
     $serviceBackup = Save-CvrCorePreimageBackup -Root $localRoot -Label 'service' -SourcePath $serviceCorePath -ExpectedSha256 (Get-FileHash -LiteralPath $serviceCorePath -Algorithm SHA256).Hash
     $programFilesSha = (Get-FileHash -LiteralPath $programFilesPath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -1717,9 +1739,12 @@ exit ([int]$operatorExitCode)
         $issue135ExtractedFiles2510 = @(Get-ChildItem -LiteralPath $extract2510 -File -Recurse -ErrorAction Stop)
         $issue135GuiFiles258 = @($issue135ExtractedFiles258 | Where-Object { $_.Name -ieq 'clash-verge.exe' })
         $issue135ServiceExeFiles258 = @($issue135ExtractedFiles258 | Where-Object { $_.Name -ieq 'clash-verge-service.exe' })
+        $issue135RecoveryCoreFiles258 = @($issue135ExtractedFiles258 | Where-Object { $_.Name -ieq 'verge-mihomo.exe' })
         $issue135CandidateGuiFiles = @($issue135ExtractedFiles2510 | Where-Object { $_.Name -ieq 'clash-verge.exe' })
         $issue135CandidateServiceExeFiles = @($issue135ExtractedFiles2510 | Where-Object { $_.Name -ieq 'clash-verge-service.exe' })
         if ($issue135GuiFiles258.Count -ne 1 -or $issue135ServiceExeFiles258.Count -ne 1 -or
+            $issue135RecoveryCoreFiles258.Count -ne 1 -or
+            [IO.Path]::GetFullPath([string]$issue135RecoveryCoreFiles258[0].FullName) -ine $issue135RecoveryCoreSourcePath258 -or
             $issue135CandidateGuiFiles.Count -ne 1 -or $issue135CandidateServiceExeFiles.Count -ne 1) {
             throw 'Issue 135 installer extraction paths are missing or ambiguous.'
         }
@@ -1739,6 +1764,7 @@ exit ([int]$operatorExitCode)
         foreach ($entry in @(
             [PSCustomObject]@{ Path = $issue135GuiSourcePath258; Sha256 = $issue135OldGuiSha256 },
             [PSCustomObject]@{ Path = $issue135ServiceExeSourcePath258; Sha256 = $issue135OldServiceExeSha256 },
+            [PSCustomObject]@{ Path = $issue135RecoveryCoreSourcePath258; Sha256 = $issue135RecoveryCoreSha256 },
             [PSCustomObject]@{ Path = $issue135CandidateGuiPath; Sha256 = $issue135CandidateGuiSha256 },
             [PSCustomObject]@{ Path = $issue135CandidateServiceExePath; Sha256 = $issue135CandidateServiceExeSha256 }
         )) {
@@ -1762,30 +1788,33 @@ exit ([int]$operatorExitCode)
 
         $issue135ExpectedPins.gui258 = $issue135OldGuiSha256.ToLowerInvariant()
         $issue135ExpectedPins.serviceExe258 = $issue135OldServiceExeSha256.ToLowerInvariant()
-        $issue135ExpectedPins.programFilesCore = $programFilesSha
-        if ([IO.Path]::GetFullPath($serviceCorePath) -ine [IO.Path]::GetFullPath([string]$seedRequest.Capture.corePair.service.path)) {
-            throw 'Issue 135 synthetic recovery core path differs from the captured service preimage.'
+        if ([IO.Path]::GetFullPath($programFilesPath) -ine [IO.Path]::GetFullPath([string]$seedRequest.Capture.corePair.programFiles.path) -or
+            [IO.Path]::GetFullPath($serviceCorePath) -ine [IO.Path]::GetFullPath([string]$seedRequest.Capture.corePair.service.path)) {
+            throw 'Issue 135 synthetic recovery core paths differ from the captured split-core preimages.'
         }
-        $serviceCoreItem = Get-Item -LiteralPath $serviceCorePath -Force -ErrorAction Stop
-        if ($serviceCoreItem.PSIsContainer -or (([int]$serviceCoreItem.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0)) {
-            throw 'Issue 135 synthetic recovery core is not a regular file.'
+        foreach ($corePath in @($programFilesPath, $serviceCorePath)) {
+            $coreItem = Get-Item -LiteralPath $corePath -Force -ErrorAction Stop
+            if ($coreItem.PSIsContainer -or
+                (([int]$coreItem.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0) -or
+                (Get-FileHash -LiteralPath $corePath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -cne $issue135RecoveryCoreSha256) {
+                throw 'Issue 135 synthetic split-core preimage does not match the pinned 2.5.8 installer core.'
+            }
+            $null = Assert-CvrIdleCaptureAcl -Path $corePath
         }
-        # The synthetic 2.5.8 service preimage must be runnable for the recovery traffic check.
-        $serviceCoreBytes = [IO.File]::ReadAllBytes([string]$issue135StagePinPaths.candidateCore)
-        [IO.File]::WriteAllBytes($serviceCorePath, $serviceCoreBytes)
+        $programFilesSha = (Get-FileHash -LiteralPath $programFilesPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
         $serviceSha = (Get-FileHash -LiteralPath $serviceCorePath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
-        if ($serviceSha -cne [string]$issue135ExpectedPins.candidateCore) {
-            throw 'Issue 135 synthetic recovery core does not match the verified stage core.'
-        }
-        $null = Assert-CvrIdleCaptureAcl -Path $serviceCorePath
+        $programFilesSddl = (Get-Acl -LiteralPath $programFilesPath -ErrorAction Stop).Sddl
         $serviceSddl = (Get-Acl -LiteralPath $serviceCorePath -ErrorAction Stop).Sddl
+        if ($programFilesSha -cne $issue135RecoveryCoreSha256 -or $serviceSha -cne $issue135RecoveryCoreSha256 -or
+            [string]$seedRequest.Capture.corePair.programFiles.sha256 -cne $programFilesSha -or
+            [string]$seedRequest.Capture.corePair.service.sha256 -cne $serviceSha -or
+            [string]$seedRequest.Capture.corePair.programFiles.sddl -cne $programFilesSddl -or
+            [string]$seedRequest.Capture.corePair.service.sddl -cne $serviceSddl) {
+            throw 'Issue 135 split-core preimage bytes or ACL changed before the Capture was bound.'
+        }
+        $issue135ExpectedPins.programFilesCore = $programFilesSha
         $issue135ExpectedPins.serviceCore = $serviceSha
-        $programFilesBackup = Save-CvrCorePreimageBackup -Root $localRoot -Label 'program-files' -SourcePath $programFilesPath -ExpectedSha256 $programFilesSha
-        $serviceBackup = Save-CvrCorePreimageBackup -Root $localRoot -Label 'service' -SourcePath $serviceCorePath -ExpectedSha256 $serviceSha
         $issue135Capture = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $seedRequest.Capture -Depth 20 -Compress -ErrorAction Stop) -ErrorAction Stop
-        $issue135Capture.corePair.service.sha256 = $serviceSha
-        $issue135Capture.corePair.service.sddl = $serviceSddl
-        $issue135Capture.corePair.service.acl.Sddl = $serviceSddl
         $issue135Capture.guiSha256 = $issue135OldGuiSha256.ToLowerInvariant()
         $issue135Capture.pinnedFiles = [PSCustomObject][ordered]@{
             gui258 = $issue135GuiPath258
@@ -1829,7 +1858,7 @@ exit ([int]$operatorExitCode)
     }
 
     $operatorPackageInputPaths = if ($Issue135ApplyCheck) {
-        @($issue135StagePinPaths.Values) + @($issue135GuiPath258, $issue135GuiSourcePath258, $issue135ServiceExePath258, $issue135ServiceExeSourcePath258, $issue135CandidateGuiPath, $issue135CandidateServiceExePath)
+        @($issue135StagePinPaths.Values) + @($issue135GuiPath258, $issue135GuiSourcePath258, $issue135ServiceExePath258, $issue135ServiceExeSourcePath258, $issue135CandidateGuiPath, $issue135CandidateServiceExePath, $issue135RecoveryCoreSourcePath258)
     } else {
         @($pinPaths.Values) + @($stagePinPaths.Values)
     }
