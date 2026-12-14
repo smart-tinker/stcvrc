@@ -9,6 +9,10 @@ $stageBinding = $null
 $phase = 'stage-root'
 $redObserved = $false
 $fixtureFailureType = $null
+$fixtureFailureCommand = 'unknown'
+$fixtureFailureParameter = 'unknown'
+$fixtureFailureErrorId = 'unknown'
+$fixtureFailureLine = 0
 
 try {
     $stagePath = [IO.Path]::GetFullPath($StageRoot)
@@ -87,8 +91,18 @@ try {
         }
     }
 } catch {
-    $failure = $_.Exception.GetBaseException()
+    $errorRecord = $_
+    $failure = $errorRecord.Exception.GetBaseException()
     $fixtureFailureType = $failure.GetType().Name
+
+    $commandName = [string]$errorRecord.InvocationInfo.CommandName
+    if ($commandName -match '^[A-Za-z][A-Za-z0-9_-]{0,63}$') { $fixtureFailureCommand = $commandName }
+    $parameterName = [string]$failure.ParameterName
+    if ($parameterName -match '^[A-Za-z][A-Za-z0-9_-]{0,63}$') { $fixtureFailureParameter = $parameterName }
+    $errorId = ([string]$errorRecord.FullyQualifiedErrorId -split ',', 2)[0]
+    if ($errorId -match '^[A-Za-z][A-Za-z0-9_.-]{0,127}$') { $fixtureFailureErrorId = $errorId }
+    $scriptLine = [int]$errorRecord.InvocationInfo.ScriptLineNumber
+    if ($scriptLine -ge 0 -and $scriptLine -le 100000) { $fixtureFailureLine = $scriptLine }
 } finally {
     if ($stageBinding -and $stageBinding.OpenFiles) {
         foreach ($handle in $stageBinding.OpenFiles) {
@@ -100,7 +114,7 @@ try {
 }
 
 if ($fixtureFailureType) {
-    [Console]::Error.WriteLine(('CVR_ISSUE_135_FIXTURE_INVALID: phase={0} type={1}' -f $phase, $fixtureFailureType))
+    [Console]::Error.WriteLine(('CVR_ISSUE_135_FIXTURE_INVALID: phase={0} type={1} command={2} parameter={3} errorId={4} line={5}' -f $phase, $fixtureFailureType, $fixtureFailureCommand, $fixtureFailureParameter, $fixtureFailureErrorId, $fixtureFailureLine))
     exit 2
 }
 if ($redObserved) {
