@@ -1,3 +1,14 @@
+[CmdletBinding()]
+param(
+    [switch]$Issue135ApplyRed,
+    [string]$Issue135VerifiedTargetOperatorPath
+)
+
+if (($Issue135ApplyRed -and [string]::IsNullOrWhiteSpace($Issue135VerifiedTargetOperatorPath)) -or
+    (-not $Issue135ApplyRed -and -not [string]::IsNullOrWhiteSpace($Issue135VerifiedTargetOperatorPath))) {
+    throw 'Issue 135 test mode requires only the verified staged operator path.'
+}
+
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'windows_core_preimage_paths.ps1')
 . (Join-Path $PSScriptRoot 'windows_idle_baseline_guard.ps1')
@@ -1822,6 +1833,69 @@ exit ([int]$operatorExitCode)
         Document = $validOperatorResult
     }
     Assert-PreflightReceipt -Invocation $operatorPreflightInvocation -ExpectedResult 'PASS' -ExpectedExitCode 0 -ExpectedChildExitCode 0 -ExpectedTimedOut $false -StageRoot $stageRoot
+
+    if ($Issue135ApplyRed) {
+        $verifiedOperator = Get-Item -LiteralPath ([IO.Path]::GetFullPath($Issue135VerifiedTargetOperatorPath)) -Force -ErrorAction Stop
+        if ($verifiedOperator.PSIsContainer -or
+            (([int]$verifiedOperator.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw 'Issue 135 staged operator identity is invalid.'
+        }
+        . $verifiedOperator.FullName
+
+        $issue135PreflightReceiptPath = Join-Path (Join-Path $localRoot ('preflight-idle-' + [string]$validOperatorResult.receiptId)) 'result.json'
+        $issue135CandidateGuiPath = Join-Path $fixtureRoot 'candidate-gui-2.5.10.exe'
+        Write-PreflightTestFile -Path $issue135CandidateGuiPath -Bytes ([byte[]]@(2, 5, 10, 135)) -Protected
+        $issue135TrackedPaths = @($operatorTrackedPaths) + @(
+            $operatorCaptureReceiptPath, $operatorPlanPath, $issue135PreflightReceiptPath, $issue135CandidateGuiPath
+        )
+        $issue135Snapshot = Get-PreflightTestSnapshot -Paths $issue135TrackedPaths
+        $issue135Outputs = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
+        $issue135Callbacks = @{ Calls = 0 }
+        $issue135NoOpCallback = {
+            $issue135Callbacks.Calls++
+            return [bool]$true
+        }.GetNewClosure()
+        $issue135Arguments = @{
+            CaptureReceiptPath = $operatorCaptureReceiptPath
+            PlanPath = $operatorPlanPath
+            PreflightReceiptPath = $issue135PreflightReceiptPath
+            ExpectedPlanSha256 = [string]$validOperatorResult.planSha256
+            ExpectedStageRoot = $stageRoot
+            ExpectedPackageManifestSha256 = $manifestSha256
+            ExpectedTargetIdentity = $targetIdentity
+            ExpectedPins = $expectedPins
+            ExpectedCandidateGuiSha256 = (Get-FileHash -LiteralPath $issue135CandidateGuiPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+            ExpectedCandidateServiceExeSha256 = (Get-FileHash -LiteralPath $runtimeProbeServiceManifestPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+            RequiredCandidateProbes = @('dns')
+            CandidateTrafficScript = $issue135NoOpCallback
+            RecoveryVerificationScript = $issue135NoOpCallback
+        }
+
+        foreach ($missingCallback in @('CandidateTrafficScript', 'RecoveryVerificationScript')) {
+            $missingArguments = @{}
+            foreach ($argumentName in $issue135Arguments.Keys) {
+                $missingArguments[$argumentName] = $issue135Arguments[$argumentName]
+            }
+            $missingArguments.Remove($missingCallback)
+            $bindingFailure = $null
+            try {
+                $null = Invoke-CvrIdlePreflightTargetAcceptance @missingArguments
+            } catch {
+                $bindingFailure = $_.Exception.GetBaseException()
+            }
+            Assert-PreflightTest (
+                $bindingFailure -is [System.Management.Automation.ParameterBindingException] -and
+                [string]$bindingFailure.Message -match [regex]::Escape($missingCallback)
+            ) ('Verified staged Apply did not identify its missing data-only callback boundary: ' + $missingCallback)
+        }
+
+        $issue135OutputsAfter = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
+        Assert-CaptureOperatorNoOutput -Before $issue135Outputs -After $issue135OutputsAfter -Reason 'issue-135-callback-boundary'
+        Assert-PreflightTestSnapshot -Before $issue135Snapshot -Paths $issue135TrackedPaths
+        Assert-PreflightTest ($issue135Callbacks.Calls -eq 0) 'Callback binding failure invoked candidate or recovery code.'
+        Write-Host 'STCVRC_CASE issue=135 case=valid-capture-plan-preflight-callback-boundary result=RED noMutation=true outputs=unchanged callbacks=0'
+        throw 'CVR_ISSUE_135_RED'
+    }
 
     # Issue 136: a persisted positive core intent refuses public Capture before creating handoff output.
     $issue136PositiveBaseline = [byte[]]$script:issue136DesiredStateBaseline

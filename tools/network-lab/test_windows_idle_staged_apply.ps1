@@ -8,7 +8,6 @@ $ErrorActionPreference = 'Stop'
 $stageBinding = $null
 $phase = 'stage-root'
 $redObserved = $false
-$unexpectedAcceptance = $false
 $fixtureFailureType = $null
 
 try {
@@ -44,7 +43,7 @@ try {
         if ($entries.Count -ne 1 -or [string]$entries[0].sha256 -notmatch '^[0-9a-fA-F]{64}$') {
             throw 'required-stage-file'
         }
-        $path = Join-Path $stagePath ($relativePath.Replace('/', ''))
+        $path = Join-Path $stagePath ($relativePath.Replace('/', '\'))
         $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
         if ($item.PSIsContainer -or
             (([int]$item.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0)) {
@@ -54,8 +53,7 @@ try {
         if ($actualSha256 -ine ([string]$entries[0].sha256).ToLowerInvariant()) { throw 'required-stage-hash' }
     }
 
-    $networkLabRoot = Join-Path $stagePath 'tools
-etwork-lab'
+    $networkLabRoot = Join-Path $stagePath 'tools\network-lab'
     $phase = 'load-verified-stage'
     . (Join-Path $networkLabRoot 'windows_native_waits.ps1')
     foreach ($name in @(
@@ -74,36 +72,23 @@ etwork-lab'
     $phase = 'stage-binding'
     $stageBinding = Get-CvrIdlePackageStageBinding -StageRoot $stagePath -ExpectedStageRoot $stagePath -ExpectedPackageManifestSha256 $ExpectedPackageManifestSha256
 
-    $phase = 'callback-boundary'
-    $testHash = 'a' * 64
-    $applyArguments = @{
-        CaptureReceiptPath = Join-Path $stagePath 'localissue135-capture.json'
-        PlanPath = Join-Path $stagePath 'localissue135-plan.json'
-        PreflightReceiptPath = Join-Path $stagePath 'localissue135-preflight.json'
-        ExpectedPlanSha256 = $testHash
-        ExpectedStageRoot = $stagePath
-        ExpectedPackageManifestSha256 = $ExpectedPackageManifestSha256
-        ExpectedTargetIdentity = 'stcvrc-issue135-data-only-red'
-        ExpectedPins = [ordered]@{}
-        ExpectedCandidateGuiSha256 = $testHash
-        ExpectedCandidateServiceExeSha256 = $testHash
-        RequiredCandidateProbes = @('dns')
-    }
+    $phase = 'capture-plan-preflight-callback-boundary'
+    $preflightTestPath = Join-Path $PSScriptRoot 'test_windows_idle_preflight.ps1'
+    $verifiedTargetOperatorPath = Join-Path $networkLabRoot 'windows_idle_preflight_target_operator.ps1'
     try {
-        $null = Invoke-CvrIdlePreflightTargetAcceptance @applyArguments
-        $unexpectedAcceptance = $true
+        $null = & $preflightTestPath -Issue135ApplyRed -Issue135VerifiedTargetOperatorPath $verifiedTargetOperatorPath
     } catch {
         $failure = $_.Exception.GetBaseException()
-        $hasCallbackBoundary = $failure.GetType().FullName -ceq 'System.Management.Automation.ParameterBindingException' -and
-            [string]$failure.Message -match 'CandidateTrafficScript|RecoveryVerificationScript'
-        if ($hasCallbackBoundary) {
+        if ($failure.GetType().FullName -ceq 'System.Management.Automation.RuntimeException' -and
+            [string]$failure.Message -ceq 'CVR_ISSUE_135_RED') {
             $redObserved = $true
         } else {
             throw
         }
     }
 } catch {
-    $fixtureFailureType = $_.Exception.GetBaseException().GetType().Name
+    $failure = $_.Exception.GetBaseException()
+    $fixtureFailureType = $failure.GetType().Name
 } finally {
     if ($stageBinding -and $stageBinding.OpenFiles) {
         foreach ($handle in $stageBinding.OpenFiles) {
@@ -117,10 +102,6 @@ etwork-lab'
 if ($fixtureFailureType) {
     [Console]::Error.WriteLine(('CVR_ISSUE_135_FIXTURE_INVALID: phase={0} type={1}' -f $phase, $fixtureFailureType))
     exit 2
-}
-if ($unexpectedAcceptance) {
-    [Console]::Error.WriteLine('CVR_ISSUE_135_RED_NOT_REPRODUCED: staged acceptance accepted data-only input before the planned implementation.')
-    exit 3
 }
 if ($redObserved) {
     [Console]::Error.WriteLine('CVR_ISSUE_135_RED: verified staged acceptance still requires caller-provided callback code.')
