@@ -14,7 +14,7 @@ function Write-CvrIdleCapturePhase([string]$Name) {
     if (-not $script:cvrIdleCapturePhasePath -or -not $script:cvrIdleCapturePhaseWatch) { return }
     if ($Name -cnotmatch '^(operator-start|binding-start|binding-complete|observe-start|capture-guard|rollback-paths|rollback-legacy-state|rollback-gui-preimage|rollback-service-preimage|rollback-target-capture|rollback-state-validation|capture-start|plan-start|preflight-start|post-preflight-observation|complete|(capture|plan|preflight)-(request-serialize|process-start|stdin-write|stdin-closed|stdin-empty|child-wait|child-exited|output-drain|complete))$') { return }
     $record = '{0}|{1}' -f $Name,[int]$script:cvrIdleCapturePhaseWatch.ElapsedMilliseconds
-    try { [IO.File]::WriteAllText($script:cvrIdleCapturePhasePath,$record,[Text.Encoding]::ASCII) } catch {}
+    try { [IO.File]::AppendAllText($script:cvrIdleCapturePhasePath,$record + [Environment]::NewLine,[Text.Encoding]::ASCII) } catch {}
 }
 
 function Get-CvrIdleOperatorAccountSid([string]$Account) {

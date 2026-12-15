@@ -2313,6 +2313,41 @@ exit ([int]$operatorExitCode)
         return $path
     }
 
+    function Get-CaptureOperatorPhaseRecords([string]$Path) {
+        $pattern = '^(?<phase>operator-start|binding-start|binding-complete|observe-start|capture-guard|rollback-paths|rollback-legacy-state|rollback-gui-preimage|rollback-service-preimage|rollback-target-capture|rollback-state-validation|capture-start|plan-start|preflight-start|post-preflight-observation|complete|plan-writer-(?:capture-validation|rollback-validation|stage-binding|receipt-validation|plan-write)-(?:start|complete)|(?:capture|plan|preflight)-(?:request-serialize|process-start|stdin-write|stdin-closed|stdin-empty|child-wait|child-exited|output-drain|complete))\|(?<milliseconds>[0-9]{1,8})$'
+        $records = [Collections.Generic.List[object]]::new()
+        foreach ($line in [IO.File]::ReadAllLines($Path,[Text.Encoding]::ASCII)) {
+            $match = [regex]::Match($line,$pattern)
+            if (-not $match.Success) { continue }
+            $milliseconds = [int]$match.Groups['milliseconds'].Value
+            if ($milliseconds -gt 300000) { continue }
+            $records.Add([PSCustomObject]@{
+                Phase = [string]$match.Groups['phase'].Value
+                Milliseconds = $milliseconds
+            })
+        }
+        return $records.ToArray()
+    }
+
+    $phaseParserProbePath = Join-Path $localRoot ('capture-phase-parser-' + [Guid]::NewGuid().ToString('N') + '.txt')
+    $phaseParserProbeBytes = [Text.Encoding]::ASCII.GetBytes(
+        'binding-start|17' + [Environment]::NewLine + 'plan-child-wait|45027' + [Environment]::NewLine
+    )
+    Write-PreflightTestFile -Path $phaseParserProbePath -Bytes $phaseParserProbeBytes -Protected
+    try {
+        $phaseParserProbe = @(Get-CaptureOperatorPhaseRecords -Path $phaseParserProbePath)
+        Assert-PreflightTest (
+            $phaseParserProbe.Count -eq 2 -and
+            [string]$phaseParserProbe[0].Phase -ceq 'binding-start' -and
+            [int]$phaseParserProbe[0].Milliseconds -eq 17 -and
+            [string]$phaseParserProbe[1].Phase -ceq 'plan-child-wait' -and
+            [int]$phaseParserProbe[1].Milliseconds -eq 45027
+        ) 'Simple or nested Capture phase timing was parsed incorrectly.'
+        Write-Host 'STCVRC_CASE issue=150 case=phase-parser-simple-nested result=PASS simple_ms=17 nested_ms=45027'
+    } finally {
+        Remove-Item -LiteralPath $phaseParserProbePath -Force -ErrorAction Stop
+    }
+
     function Invoke-CaptureOperatorScenario([string]$Name, [object]$Scenario) {
         $scenarioPath = Save-CaptureOperatorScenario -Name $Name -Scenario $Scenario
         $caseName = if ($Name -ceq 'valid') {
@@ -2323,20 +2358,43 @@ exit ([int]$operatorExitCode)
             'capture-operator-negative'
         }
         $phasePath = Join-Path $localRoot ('capture-phase-' + [Guid]::NewGuid().ToString('N') + '.txt')
-        Write-PreflightTestFile -Path $phasePath -Bytes ([Text.Encoding]::ASCII.GetBytes('operator-start|0')) -Protected
+        Write-PreflightTestFile -Path $phasePath -Bytes ([Text.Encoding]::ASCII.GetBytes(('operator-start|0' + [Environment]::NewLine))) -Protected
         $phaseWatch = [Diagnostics.Stopwatch]::StartNew()
         try {
-            return Invoke-CaptureOperatorTestCommand -BootstrapPath $bootstrapPath -OperatorPath $operatorPath -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -RequestPath $seedPath -ScenarioPath $scenarioPath -CaseName $caseName -TimeoutSeconds 30 -ProgressPath $phasePath
+            $invocation = Invoke-CaptureOperatorTestCommand -BootstrapPath $bootstrapPath -OperatorPath $operatorPath -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -RequestPath $seedPath -ScenarioPath $scenarioPath -CaseName $caseName -TimeoutSeconds 30 -ProgressPath $phasePath
+            $phaseRecords = @(Get-CaptureOperatorPhaseRecords -Path $phasePath)
+            if ($Name -ceq 'valid') {
+                $seenPhases = @{}
+                foreach ($record in $phaseRecords) { $seenPhases[[string]$record.Phase] = $true }
+                $simplePhases = @('binding-start','observe-start','capture-guard','plan-start','preflight-start','complete')
+                $nestedPhases = @(
+                    'capture-child-wait','plan-child-wait','preflight-child-wait',
+                    'plan-writer-capture-validation-start','plan-writer-capture-validation-complete',
+                    'plan-writer-rollback-validation-start','plan-writer-rollback-validation-complete',
+                    'plan-writer-stage-binding-start','plan-writer-stage-binding-complete',
+                    'plan-writer-receipt-validation-start','plan-writer-receipt-validation-complete',
+                    'plan-writer-plan-write-start','plan-writer-plan-write-complete'
+                )
+                $simpleValid = $true
+                foreach ($requiredPhase in $simplePhases) { if (-not $seenPhases.ContainsKey($requiredPhase)) { $simpleValid = $false } }
+                $nestedValid = $true
+                foreach ($requiredPhase in $nestedPhases) { if (-not $seenPhases.ContainsKey($requiredPhase)) { $nestedValid = $false } }
+                Assert-PreflightTest ($phaseRecords.Count -gt 0 -and $simpleValid -and $nestedValid) 'Capture operator phase timing trace is incomplete.'
+                Write-Host ('STCVRC_CAPTURE_OPERATOR_PHASE_TRACE case={0} simple={1} nested={2} records={3} result=PASS' -f
+                    $caseName,$simpleValid,$nestedValid,$phaseRecords.Count)
+            }
+            return $invocation
         } catch {
             $phaseWatch.Stop()
             $phase = 'unknown'
             $phaseMilliseconds = 'unknown'
             if (-not $script:preflightChildTreeStopUnconfirmed) {
                 try {
-                    $record = [IO.File]::ReadAllText($phasePath,[Text.Encoding]::ASCII)
-                    if ($record -match '^(operator-start|binding-start|binding-complete|observe-start|capture-guard|rollback-paths|rollback-legacy-state|rollback-gui-preimage|rollback-service-preimage|rollback-target-capture|rollback-state-validation|capture-start|plan-start|preflight-start|post-preflight-observation|complete|(capture|plan|preflight)-(request-serialize|process-start|stdin-write|stdin-closed|stdin-empty|child-wait|child-exited|output-drain|complete))\|([0-9]{1,8})$') {
-                        $phase = [string]$Matches[1]
-                        $phaseMilliseconds = [int]$Matches[2]
+                    $phaseRecords = @(Get-CaptureOperatorPhaseRecords -Path $phasePath)
+                    if ($phaseRecords.Count -gt 0) {
+                        $lastPhase = $phaseRecords[$phaseRecords.Count - 1]
+                        $phase = [string]$lastPhase.Phase
+                        $phaseMilliseconds = [int]$lastPhase.Milliseconds
                     }
                 } catch {}
             }
@@ -2362,6 +2420,70 @@ exit ([int]$operatorExitCode)
     $operatorOutputsBefore = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
     $operatorCaptureDirectoriesBefore = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'capture-idle-*' -ErrorAction Stop | ForEach-Object { $_.FullName })
     $operatorPlanDirectoriesBefore = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'prepared-idle-*' -ErrorAction Stop | ForEach-Object { $_.FullName })
+    function Invoke-PreflightFixtureCleanup {
+        [CmdletBinding()]
+        param(
+            [Parameter(Mandatory = $true)]
+            [ValidateSet('injected-stop-check','issue136-desired-state','alternate-pin','stale-seed','pin-drift')]
+            [string]$Case,
+            [Parameter(Mandatory = $true)][scriptblock]$CleanupScript
+        )
+        if ($script:preflightChildTreeStopUnconfirmed) {
+            Write-Host ('STCVRC_PREFLIGHT_CHILD_CLEANUP case={0} mutation=skipped reason=tree-stop-unconfirmed' -f $Case)
+            return $false
+        }
+        & $CleanupScript
+        return $true
+    }
+
+    Assert-PreflightTest (-not $script:preflightChildTreeStopUnconfirmed) 'Stop-unconfirmed fixture guard was already set before its synthetic case.'
+    $cleanupProbeRoot = Join-Path $localRoot ('unconfirmed-stop-' + [Guid]::NewGuid().ToString('N'))
+    try {
+        New-PreflightTestDirectory $cleanupProbeRoot
+        $null = Set-CvrIdleCaptureAcl -Path $cleanupProbeRoot -Directory
+        $cleanupProbeState = Join-Path $cleanupProbeRoot 'desired-state.json'
+        $cleanupProbeSeed = Join-Path $cleanupProbeRoot 'seed.json'
+        $cleanupProbeCore = Join-Path $cleanupProbeRoot 'core.exe'
+        $cleanupProbeAlternate = Join-Path $cleanupProbeRoot 'alternate.exe'
+        $cleanupProbeInitial = @(
+            [byte[]]@(11,12,13),[byte[]]@(21,22,23),[byte[]]@(31,32,33),[byte[]]@(41,42,43)
+        )
+        $cleanupProbePaths = @($cleanupProbeState,$cleanupProbeSeed,$cleanupProbeCore,$cleanupProbeAlternate)
+        for ($index = 0; $index -lt $cleanupProbePaths.Count; $index++) {
+            Write-PreflightTestFile -Path $cleanupProbePaths[$index] -Bytes $cleanupProbeInitial[$index] -Protected
+        }
+        $cleanupProbeBefore = @{}
+        for ($index = 0; $index -lt $cleanupProbePaths.Count; $index++) {
+            $cleanupProbeBefore[$cleanupProbePaths[$index]] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($cleanupProbePaths[$index]))
+        }
+        $script:preflightChildTreeStopUnconfirmed = $true
+        try {
+            $cleanupProbeExecuted = Invoke-PreflightFixtureCleanup -Case 'injected-stop-check' -CleanupScript {
+                [IO.File]::WriteAllBytes($cleanupProbeState,[byte[]]@(1,1))
+                [IO.File]::WriteAllBytes($cleanupProbeSeed,[byte[]]@(2,2))
+                [IO.File]::WriteAllBytes($cleanupProbeCore,[byte[]]@(3,3))
+                Remove-Item -LiteralPath $cleanupProbeAlternate -Force -ErrorAction Stop
+            }
+        } finally {
+            $script:preflightChildTreeStopUnconfirmed = $false
+        }
+        $cleanupProbePreserved = $true
+        for ($index = 0; $index -lt $cleanupProbePaths.Count; $index++) {
+            $path = $cleanupProbePaths[$index]
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or
+                [Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -cne $cleanupProbeBefore[$path]) {
+                $cleanupProbePreserved = $false
+            }
+        }
+        Assert-PreflightTest (-not $cleanupProbeExecuted -and $cleanupProbePreserved) 'Unconfirmed child stop allowed fixture writes or deletion.'
+        Write-Host 'STCVRC_CASE issue=150 case=unconfirmed-stop-fixture-preserved result=PASS writes=0 bytesPreserved=true deleteSkipped=true'
+    } finally {
+        $script:preflightChildTreeStopUnconfirmed = $false
+        if (Test-Path -LiteralPath $cleanupProbeRoot -PathType Container) {
+            Remove-Item -LiteralPath $cleanupProbeRoot -Recurse -Force -ErrorAction Stop
+        }
+    }
+
     $validOperator = Invoke-CaptureOperatorScenario -Name 'valid' -Scenario (New-CaptureOperatorScenario -ServiceExePath $operatorServiceExePath)
     $validOperatorResult = $validOperator.Document
     Assert-PreflightTest (
@@ -2745,7 +2867,9 @@ exit ([int]$operatorExitCode)
         )
         if (-not $issue136PositiveBlocked) { $issue136Failures.Add('no-core-positive-intent') }
     } finally {
-        [IO.File]::WriteAllBytes($script:issue136DesiredStatePath,$issue136PositiveBaseline)
+        $null = Invoke-PreflightFixtureCleanup -Case 'issue136-desired-state' -CleanupScript {
+            [IO.File]::WriteAllBytes($script:issue136DesiredStatePath,$issue136PositiveBaseline)
+        }
     }
 
     $wrongRootBefore = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
@@ -2784,10 +2908,14 @@ exit ([int]$operatorExitCode)
             Assert-CaptureOperatorResponse -Invocation $alternate -ExpectedStatus 'INCOMPLETE' -ExpectedReason 'stage-pin' -StageRoot $stageRoot -RequestPath $seedPath -TargetIdentity $targetIdentity -ServiceImagePath $operatorServiceExePath -OwnerSid $seedRequest.Observer.ExpectedOwnerSid
             Assert-PreflightTest (-not $alternate.StdOut.Contains($alternatePath) -and -not $alternate.StdErr.Contains($alternatePath)) 'Capture operator disclosed an alternate seed path.'
         } finally {
-            [IO.File]::WriteAllBytes($seedPath, $seedBytes)
-            if (Test-Path -LiteralPath $alternatePath -PathType Leaf) { Remove-Item -LiteralPath $alternatePath -Force -ErrorAction Stop }
+            $null = Invoke-PreflightFixtureCleanup -Case 'alternate-pin' -CleanupScript {
+                [IO.File]::WriteAllBytes($seedPath, $seedBytes)
+                if (Test-Path -LiteralPath $alternatePath -PathType Leaf) { Remove-Item -LiteralPath $alternatePath -Force -ErrorAction Stop }
+            }
         }
-        Assert-PreflightTest (-not (Test-Path -LiteralPath $alternatePath)) 'Alternate seed fixture cleanup failed.'
+        if (-not $script:preflightChildTreeStopUnconfirmed) {
+            Assert-PreflightTest (-not (Test-Path -LiteralPath $alternatePath)) 'Alternate seed fixture cleanup failed.'
+        }
     }
 
     $staleSeed = ConvertFrom-Json -InputObject ([Text.UTF8Encoding]::new($false, $true).GetString($seedBytes)) -ErrorAction Stop
@@ -2796,7 +2924,9 @@ exit ([int]$operatorExitCode)
     try {
         Assert-CaptureOperatorNegative -Name 'stale-seed' -Scenario (New-CaptureOperatorScenario) -Status 'INCOMPLETE' -Reason 'stale-seed'
     } finally {
-        [IO.File]::WriteAllBytes($seedPath, $seedBytes)
+        $null = Invoke-PreflightFixtureCleanup -Case 'stale-seed' -CleanupScript {
+            [IO.File]::WriteAllBytes($seedPath, $seedBytes)
+        }
     }
 
     $programFilesOriginalBytes = [IO.File]::ReadAllBytes($programFilesPath)
@@ -2804,9 +2934,13 @@ exit ([int]$operatorExitCode)
         [IO.File]::WriteAllBytes($programFilesPath, [byte[]]@(9, 9, 9, 9))
         Assert-CaptureOperatorNegative -Name 'pin-drift' -Scenario (New-CaptureOperatorScenario) -Status 'INCOMPLETE' -Reason 'unknown-pin-drift'
     } finally {
-        [IO.File]::WriteAllBytes($programFilesPath, $programFilesOriginalBytes)
+        $null = Invoke-PreflightFixtureCleanup -Case 'pin-drift' -CleanupScript {
+            [IO.File]::WriteAllBytes($programFilesPath, $programFilesOriginalBytes)
+        }
     }
-    Assert-PreflightTestSnapshot $operatorInputSnapshot $operatorTrackedPaths
+    if (-not $script:preflightChildTreeStopUnconfirmed) {
+        Assert-PreflightTestSnapshot $operatorInputSnapshot $operatorTrackedPaths
+    }
 
     $wrongWriterManifest = ('0' * 64)
     if ($manifestSha256 -ceq $wrongWriterManifest) { $wrongWriterManifest = ('f' * 64) }

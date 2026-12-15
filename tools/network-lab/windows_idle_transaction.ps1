@@ -866,6 +866,29 @@ function Save-CvrIdlePreflightCapture {
     }
 }
 
+function Write-CvrIdlePreflightPlanPhase {
+    [CmdletBinding()]
+    param(
+        [string]$Path,
+        [Parameter(Mandatory = $true)]
+        [ValidateSet(
+            'plan-writer-capture-validation-start','plan-writer-capture-validation-complete',
+            'plan-writer-rollback-validation-start','plan-writer-rollback-validation-complete',
+            'plan-writer-stage-binding-start','plan-writer-stage-binding-complete',
+            'plan-writer-receipt-validation-start','plan-writer-receipt-validation-complete',
+            'plan-writer-plan-write-start','plan-writer-plan-write-complete'
+        )]
+        [string]$Name,
+        [Parameter(Mandatory = $true)][Diagnostics.Stopwatch]$Watch
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    try {
+        $record = '{0}|{1}{2}' -f $Name,[int]$Watch.ElapsedMilliseconds,[Environment]::NewLine
+        [IO.File]::AppendAllText($Path,$record,[Text.Encoding]::ASCII)
+    } catch {}
+}
+
 function Save-CvrIdlePreflightPlan {
     [CmdletBinding()]
     param(
@@ -879,11 +902,36 @@ function Save-CvrIdlePreflightPlan {
         [Parameter(Mandatory = $true)][string]$ExpectedPackageManifestSha256
     )
 
-    $null = Assert-CvrIdleTargetCapture -Capture $Capture -ExpectedTargetIdentity $ExpectedTargetIdentity -ExpectedPins $ExpectedPins
-    if ($null -ne $Capture.rollbackState) {
-        $null = Assert-CvrIdleRollbackState -Capture $Capture -ExpectedPins $ExpectedPins -ExpectedLocalRoot ([IO.Path]::GetFullPath((Join-Path $PackageRoot 'local')))
+    $phasePath = $null
+    $phaseWatch = [Diagnostics.Stopwatch]::StartNew()
+    if (-not [string]::IsNullOrWhiteSpace([string]$env:STCVRC_TEST_CAPTURE_PHASE_PATH)) {
+        try {
+            $diagnosticLocal = [IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetFullPath($PackageRoot)) 'local'))
+            $candidatePhasePath = [IO.Path]::GetFullPath([string]$env:STCVRC_TEST_CAPTURE_PHASE_PATH)
+            $phaseItem = Get-Item -LiteralPath $candidatePhasePath -Force -ErrorAction Stop
+            if ([IO.Path]::GetDirectoryName($candidatePhasePath) -ieq $diagnosticLocal -and
+                [IO.Path]::GetFileName($candidatePhasePath) -match '^capture-phase-[0-9a-f]{32}\.txt$' -and
+                -not $phaseItem.PSIsContainer -and
+                (([int]$phaseItem.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -eq 0) -and
+                $phaseItem.Length -le 4096) {
+                $null = Assert-CvrIdleCaptureAcl -Path $diagnosticLocal -Directory
+                $null = Assert-CvrIdleCaptureAcl -Path $candidatePhasePath
+                $phasePath = $candidatePhasePath
+            }
+        } catch {}
     }
+
+    Write-CvrIdlePreflightPlanPhase -Path $phasePath -Name 'plan-writer-capture-validation-start' -Watch $phaseWatch
+    $null = Assert-CvrIdleTargetCapture -Capture $Capture -ExpectedTargetIdentity $ExpectedTargetIdentity -ExpectedPins $ExpectedPins
+    Write-CvrIdlePreflightPlanPhase -Path $phasePath -Name 'plan-writer-capture-validation-complete' -Watch $phaseWatch
+    if ($null -ne $Capture.rollbackState) {
+        Write-CvrIdlePreflightPlanPhase -Path $phasePath -Name 'plan-writer-rollback-validation-start' -Watch $phaseWatch
+        $null = Assert-CvrIdleRollbackState -Capture $Capture -ExpectedPins $ExpectedPins -ExpectedLocalRoot ([IO.Path]::GetFullPath((Join-Path $PackageRoot 'local')))
+        Write-CvrIdlePreflightPlanPhase -Path $phasePath -Name 'plan-writer-rollback-validation-complete' -Watch $phaseWatch
+    }
+    Write-CvrIdlePreflightPlanPhase -Path $phasePath -Name 'plan-writer-stage-binding-start' -Watch $phaseWatch
     $packageStageBinding = Get-CvrIdlePackageStageBinding -StageRoot $PackageRoot -ExpectedStageRoot $ExpectedStageRoot -ExpectedPackageManifestSha256 $ExpectedPackageManifestSha256
+    Write-CvrIdlePreflightPlanPhase -Path $phasePath -Name 'plan-writer-stage-binding-complete' -Watch $phaseWatch
     try {
 
     $pinNames = @(
@@ -973,6 +1021,7 @@ function Save-CvrIdlePreflightPlan {
         throw 'Idle Preflight package root is not protected.'
     }
 
+    Write-CvrIdlePreflightPlanPhase -Path $phasePath -Name 'plan-writer-receipt-validation-start' -Watch $phaseWatch
     $receiptStream = $null
     try {
         $capturePath = [IO.Path]::GetFullPath($CaptureDirectory)
@@ -1012,7 +1061,9 @@ function Save-CvrIdlePreflightPlan {
         }
         throw 'Idle Preflight capture receipt does not match the supplied capture.'
     }
+    Write-CvrIdlePreflightPlanPhase -Path $phasePath -Name 'plan-writer-receipt-validation-complete' -Watch $phaseWatch
 
+    Write-CvrIdlePreflightPlanPhase -Path $phasePath -Name 'plan-writer-plan-write-start' -Watch $phaseWatch
     try {
         $plan = $expectedReceipt
         $plan['pinnedFiles'] = $storedPinnedFiles
@@ -1056,6 +1107,7 @@ function Save-CvrIdlePreflightPlan {
                 throw 'receipt-drift'
             }
             $planSha256 = (Get-CvrFileSha256 -LiteralPath $planPath)
+            Write-CvrIdlePreflightPlanPhase -Path $phasePath -Name 'plan-writer-plan-write-complete' -Watch $phaseWatch
             return [PSCustomObject]@{
                 PreparedDirectory = $preparedDirectory
                 PlanPath = $planPath
