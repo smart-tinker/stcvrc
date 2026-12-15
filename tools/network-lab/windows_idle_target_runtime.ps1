@@ -1372,13 +1372,14 @@ function Get-CvrIdleHostExerciseProcessIdentity {
     $identityWatch = [Diagnostics.Stopwatch]::StartNew()
     do {
         $jobSnapshot = Get-CvrNativeJobProcessIdSnapshot -NativeProcess $NativeProcess
-        $jobIdentityValid = $jobSnapshot.Complete -and $jobSnapshot.Stable -and -not $jobSnapshot.RootExited -and
+        $remainingMs = 1500 - $identityWatch.ElapsedMilliseconds
+        $jobIdentityValid = $remainingMs -gt 0 -and $jobSnapshot.Complete -and $jobSnapshot.Stable -and -not $jobSnapshot.RootExited -and
             [uint64]$jobSnapshot.RootProcessId -ne 0 -and @($jobSnapshot.ProcessIds).Count -eq 1 -and
             [uint64]$jobSnapshot.ProcessIds[0] -eq [uint64]$jobSnapshot.RootProcessId
         if ($jobIdentityValid) { break }
-        if ($jobSnapshot.RootExited -or $identityWatch.ElapsedMilliseconds -ge 1500 -or
-            ($jobSnapshot.FailureReason -notin @('race','incomplete') -and -not ($jobSnapshot.Complete -and $jobSnapshot.Stable))) { break }
-        Start-Sleep -Milliseconds 50
+        if ($remainingMs -le 0 -or $jobSnapshot.RootExited -or $jobSnapshot.Complete -or $jobSnapshot.Stable -or
+            $jobSnapshot.FailureReason -notin @('race','incomplete')) { break }
+        Start-Sleep -Milliseconds ([Math]::Min(50,[int]$remainingMs))
     } while ($true)
     $identityWatch.Stop()
     if (-not $jobIdentityValid) {

@@ -114,6 +114,27 @@ try {
     $script:allowedInstallDirs = @(
         (Join-Path $env:ProgramFiles 'Clash Verge'), (Join-Path $env:LOCALAPPDATA 'Clash Verge')
     ) | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd([char]92) }
+    $phase = 'job-identity-guard'
+    $snapshotGuard = [PSCustomObject]@{
+        original=(Get-Item -LiteralPath 'Function:\Get-CvrNativeJobProcessIdSnapshot' -ErrorAction Stop).ScriptBlock
+        calls=0
+    }
+    $extraMember = {
+        param($NativeProcess)
+        $snapshotGuard.calls++
+        return [PSCustomObject]@{ Complete=$true; Stable=$true; RootExited=$false; RootProcessId=[uint32]1; ProcessIds=[uint32[]]@(1,2); FailureReason='none' }
+    }.GetNewClosure()
+    $extraRefused = $false
+    Set-Item -LiteralPath 'Function:\Get-CvrNativeJobProcessIdSnapshot' -Value $extraMember -Force -ErrorAction Stop
+    try {
+        $null = Get-CvrIdleHostExerciseProcessIdentity -NativeProcess ([PSCustomObject]@{}) -Path 'unused' -Sha256 ('0' * 64) -LaunchStartedUtc ([DateTime]::UtcNow) -ExpectedOwnerSid 'S-1-0-0'
+    } catch {
+        $extraRefused = $_.Exception.GetBaseException().Message -ceq 'Host exercise process job identity is ambiguous.'
+    } finally {
+        Set-Item -LiteralPath 'Function:\Get-CvrNativeJobProcessIdSnapshot' -Value $snapshotGuard.original -Force -ErrorAction Stop
+    }
+    if (-not $extraRefused -or $snapshotGuard.calls -ne 1) { throw 'extra-job-member-accepted-or-retried' }
+    Write-Host 'STCVRC_CASE issue=135 case=stable-extra-job-member-refused result=PASS samples=1 action=not-run'
     $phase = 'installed-baseline'
     $install = Get-InstalledCvrDirectory -ExpectedVersion '2.5.8'
     $programData = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
