@@ -278,12 +278,35 @@ function ConvertTo-CvrIdleCaptureSeedJson {
 }
 
 
+function Write-CvrIdlePreflightGuardPhase {
+    param([object]$Trace, [string]$Phase)
+    if ($null -eq $Trace) { return }
+    if ([string]::IsNullOrWhiteSpace([string]$env:STCVRC_TEST_CAPTURE_PHASE_PATH) -or
+        $Phase -cnotmatch '^guard-(baseline|pin-(gui258|serviceExe258|programFilesCore|serviceCore|candidateCore|updateInstaller|updateHelper|recoveryInstaller|recoveryHelper)|core-(programFilesCore|serviceCore)-(backup|live))-(start|complete)$') {
+        throw 'Invalid Preflight guard trace phase.'
+    }
+    $root = [IO.Path]::GetFullPath([string]$Trace.StageRoot)
+    $local = [IO.Path]::GetFullPath((Join-Path $root 'local'))
+    $path = [IO.Path]::GetFullPath([string]$Trace.Path)
+    $directory = [IO.Path]::GetDirectoryName($path)
+    if ([IO.Path]::GetFileName($path) -cne 'worker-phase.txt' -or
+        [IO.Path]::GetDirectoryName($directory) -ine $local -or
+        [IO.Path]::GetFileName($directory) -cnotmatch '^preflight-idle-[0-9a-f]{32}$' -or
+        $Trace.Watch -isnot [Diagnostics.Stopwatch]) { throw 'Invalid Preflight guard trace.' }
+    $null = Assert-CvrIdleCaptureAcl -Path $path
+    $elapsed = [long]$Trace.Watch.ElapsedMilliseconds
+    if ($elapsed -le 300000) {
+        [IO.File]::AppendAllText($path, ('{0}|{1}' -f $Phase,$elapsed) + [Environment]::NewLine, [Text.Encoding]::ASCII)
+    }
+}
+
 function Assert-CvrIdleTargetCapture {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][object]$Capture,
         [Parameter(Mandatory = $true)][string]$ExpectedTargetIdentity,
-        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$ExpectedPins
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$ExpectedPins,
+        [object]$PreflightTrace
     )
 
     $identity = $Capture.PSObject.Properties['targetIdentity']
@@ -318,7 +341,9 @@ function Assert-CvrIdleTargetCapture {
     if (-not (Get-Command Assert-CvrIdleBaseline -ErrorAction SilentlyContinue)) {
         throw 'Idle target baseline guard is unavailable.'
     }
+    Write-CvrIdlePreflightGuardPhase -Trace $PreflightTrace -Phase 'guard-baseline-start'
     $null = Assert-CvrIdleBaseline @observation
+    Write-CvrIdlePreflightGuardPhase -Trace $PreflightTrace -Phase 'guard-baseline-complete'
 
     $requiredPinNames = @(
         'gui258', 'serviceExe258', 'programFilesCore', 'serviceCore',
@@ -343,6 +368,7 @@ function Assert-CvrIdleTargetCapture {
             $path -isnot [string] -or [string]::IsNullOrWhiteSpace($path)) {
             throw 'Idle target pin set is incomplete.'
         }
+        Write-CvrIdlePreflightGuardPhase -Trace $PreflightTrace -Phase ('guard-pin-' + $pinName + '-start')
         try {
             if (-not (Test-Path -LiteralPath $path -PathType Leaf -ErrorAction Stop)) {
                 throw 'missing'
@@ -354,6 +380,7 @@ function Assert-CvrIdleTargetCapture {
         if ($actual -notmatch '^[0-9a-fA-F]{64}$' -or $actual -ine $expected) {
             throw 'Idle target pinned input verification failed.'
         }
+        Write-CvrIdlePreflightGuardPhase -Trace $PreflightTrace -Phase ('guard-pin-' + $pinName + '-complete')
     }
 
     $corePairProperty = $Capture.PSObject.Properties['corePair']
@@ -410,13 +437,17 @@ function Assert-CvrIdleTargetCapture {
             if (-not (Test-Path -LiteralPath $livePath -PathType Leaf -ErrorAction Stop)) {
                 throw 'missing live core'
             }
+            Write-CvrIdlePreflightGuardPhase -Trace $PreflightTrace -Phase ('guard-core-' + $entryInfo.pin + '-backup-start')
             $null = Get-CvrCorePreimageBackupBytes -Entry $entry -Role $entryInfo.role
+            Write-CvrIdlePreflightGuardPhase -Trace $PreflightTrace -Phase ('guard-core-' + $entryInfo.pin + '-backup-complete')
+            Write-CvrIdlePreflightGuardPhase -Trace $PreflightTrace -Phase ('guard-core-' + $entryInfo.pin + '-live-start')
             $liveHash = (Get-CvrFileSha256 -LiteralPath $livePath)
             $liveSddl = (Get-Acl -LiteralPath $livePath -ErrorAction Stop).Sddl
             if ($liveHash -ine [string]$shaProperty.Value -or
                 $liveSddl -cne [string]$sddlProperty.Value) {
                 throw 'live core drift'
             }
+            Write-CvrIdlePreflightGuardPhase -Trace $PreflightTrace -Phase ('guard-core-' + $entryInfo.pin + '-live-complete')
         } catch {
             $failure = [string]$_.Exception.Message
             if ($failure -match '^(Program Files|service) core preimage backup validation failed at ') {

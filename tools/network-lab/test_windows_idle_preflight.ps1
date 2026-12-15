@@ -2314,7 +2314,7 @@ exit ([int]$operatorExitCode)
     }
 
     function Get-CaptureOperatorPhaseRecords([string]$Path) {
-        $pattern = '^(?<phase>worker-pending|(?:package-stage|plan|capture-receipt|normalize-capture|idle-baseline|synthetic-delay)-(?:start|complete)|operator-start|binding-start|binding-complete|observe-start|capture-guard|rollback-paths|rollback-legacy-state|rollback-gui-preimage|rollback-service-preimage|rollback-target-capture|rollback-state-validation|capture-start|plan-start|preflight-start|post-preflight-observation|complete|plan-writer-(?:capture-validation|rollback-validation|stage-binding|receipt-validation|plan-write)-(?:start|complete)|(?:capture|plan|preflight)-(?:request-serialize|process-start|stdin-write|stdin-closed|stdin-empty|child-wait|child-exited|output-drain|complete))\|(?<milliseconds>[0-9]{1,8})$'
+        $pattern = '^(?<phase>guard-(?:baseline|pin-(?:gui258|serviceExe258|programFilesCore|serviceCore|candidateCore|updateInstaller|updateHelper|recoveryInstaller|recoveryHelper)|core-(?:programFilesCore|serviceCore)-(?:backup|live))-(?:start|complete)|worker-pending|(?:package-stage|plan|capture-receipt|normalize-capture|idle-baseline|synthetic-delay)-(?:start|complete)|operator-start|binding-start|binding-complete|observe-start|capture-guard|rollback-paths|rollback-legacy-state|rollback-gui-preimage|rollback-service-preimage|rollback-target-capture|rollback-state-validation|capture-start|plan-start|preflight-start|post-preflight-observation|complete|plan-writer-(?:capture-validation|rollback-validation|stage-binding|receipt-validation|plan-write)-(?:start|complete)|(?:capture|plan|preflight)-(?:request-serialize|process-start|stdin-write|stdin-closed|stdin-empty|child-wait|child-exited|output-drain|complete))\|(?<milliseconds>[0-9]{1,8})$'
         $records = [Collections.Generic.List[object]]::new()
         foreach ($line in [IO.File]::ReadAllLines($Path,[Text.Encoding]::ASCII)) {
             $match = [regex]::Match($line,$pattern)
@@ -2331,17 +2331,20 @@ exit ([int]$operatorExitCode)
 
     $phaseParserProbePath = Join-Path $localRoot ('capture-phase-parser-' + [Guid]::NewGuid().ToString('N') + '.txt')
     $phaseParserProbeBytes = [Text.Encoding]::ASCII.GetBytes(
-        'binding-start|17' + [Environment]::NewLine + 'plan-child-wait|45027' + [Environment]::NewLine
+        'binding-start|17' + [Environment]::NewLine + 'plan-child-wait|45027' + [Environment]::NewLine +
+        'guard-pin-updateInstaller-start|1234' + [Environment]::NewLine
     )
     Write-PreflightTestFile -Path $phaseParserProbePath -Bytes $phaseParserProbeBytes -Protected
     try {
         $phaseParserProbe = @(Get-CaptureOperatorPhaseRecords -Path $phaseParserProbePath)
         Assert-PreflightTest (
-            $phaseParserProbe.Count -eq 2 -and
+            $phaseParserProbe.Count -eq 3 -and
             [string]$phaseParserProbe[0].Phase -ceq 'binding-start' -and
             [int]$phaseParserProbe[0].Milliseconds -eq 17 -and
             [string]$phaseParserProbe[1].Phase -ceq 'plan-child-wait' -and
-            [int]$phaseParserProbe[1].Milliseconds -eq 45027
+            [int]$phaseParserProbe[1].Milliseconds -eq 45027 -and
+            [string]$phaseParserProbe[2].Phase -ceq 'guard-pin-updateInstaller-start' -and
+            [int]$phaseParserProbe[2].Milliseconds -eq 1234
         ) 'Simple or nested Capture phase timing was parsed incorrectly.'
         Write-Host 'STCVRC_CASE issue=150 case=phase-parser-simple-nested result=PASS simple_ms=17 nested_ms=45027'
     } finally {
@@ -2362,7 +2365,7 @@ exit ([int]$operatorExitCode)
         $null = Assert-CvrIdleCaptureAcl -Path $trace
         if ((Get-Item -LiteralPath $trace -Force -ErrorAction Stop).Length -gt 4096) { throw 'Preflight trace exceeded its limit.' }
         $records = @(Get-CaptureOperatorPhaseRecords -Path $trace | Where-Object {
-            $_.Phase -cmatch '^(worker-pending|(package-stage|plan|capture-receipt|normalize-capture|idle-baseline|synthetic-delay)-(start|complete))$'
+            $_.Phase -cmatch '^(guard-|worker-pending|(package-stage|plan|capture-receipt|normalize-capture|idle-baseline|synthetic-delay)-(start|complete))$'
         })
         if ($records.Count -eq 0) { return }
         $last = $records[$records.Count - 1]

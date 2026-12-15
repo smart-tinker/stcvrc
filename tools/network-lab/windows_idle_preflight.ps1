@@ -69,6 +69,7 @@ function Invoke-CvrIdlePreflightWorker {
         . (Join-Path $PSScriptRoot 'windows_idle_transaction.ps1')
 
         $root = [IO.Path]::GetFullPath($ExpectedStageRoot)
+        $guardTrace = $null
         if ($PhaseTracePath) {
             if ([string]::IsNullOrWhiteSpace([string]$env:STCVRC_TEST_CAPTURE_PHASE_PATH)) { throw 'trace disabled' }
             $trace = [IO.Path]::GetFullPath($PhaseTracePath)
@@ -81,6 +82,7 @@ function Invoke-CvrIdlePreflightWorker {
             $null = Assert-CvrIdleCaptureAcl -Path $traceDirectory -Directory
             $null = Assert-CvrIdleCaptureAcl -Path $trace
             $script:preflightWorkerTrace = $trace
+            $guardTrace = [PSCustomObject]@{ Path = $trace; StageRoot = $root; Watch = $script:preflightWorkerWatch }
         }
         $stage = 'package-stage'
         Write-CvrPreflightWorkerPhase 'package-stage-start'
@@ -175,7 +177,7 @@ function Invoke-CvrIdlePreflightWorker {
         Write-CvrPreflightWorkerPhase 'normalize-capture-complete'
         $stage = 'idle-baseline'
         Write-CvrPreflightWorkerPhase 'idle-baseline-start'
-        $valid = Assert-CvrIdleTargetCapture -Capture $capture -ExpectedTargetIdentity ([string]$plan.targetIdentity) -ExpectedPins $pins
+        $valid = Assert-CvrIdleTargetCapture -Capture $capture -ExpectedTargetIdentity ([string]$plan.targetIdentity) -ExpectedPins $pins -PreflightTrace $guardTrace
         if ($valid -isnot [bool] -or -not $valid) { throw 'idle baseline' }
         Write-CvrPreflightWorkerPhase 'idle-baseline-complete'
         if ($SyntheticTestDelaySeconds -gt 0) {
