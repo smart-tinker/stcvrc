@@ -114,6 +114,42 @@ try {
     $script:allowedInstallDirs = @(
         (Join-Path $env:ProgramFiles 'Clash Verge'), (Join-Path $env:LOCALAPPDATA 'Clash Verge')
     ) | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd([char]92) }
+    $phase = 'identity-diagnostic-guard'
+    $diagnosticPath = Join-Path $env:SystemRoot 'System32\fixture.exe'
+    $diagnosticExpected = [PSCustomObject]@{
+        processId=[int]1; imagePath=$diagnosticPath; imageName='fixture.exe'
+        sha256=('0' * 64); aclSha256=('0' * 64)
+    }
+    $diagnosticLines = [Collections.Generic.List[string]]::new()
+    $diagnosticRefused = $false
+    try {
+        & {
+            function Get-CimInstance { throw [UnauthorizedAccessException]::new('sensitive-fixture-value') }
+            Assert-CvrRuntimeProbeProcess -Expected $diagnosticExpected -CanonicalPath $diagnosticPath -ExpectedOwnerSid 'S-1-0-0' -IdentityTrace
+        } 6>&1 | ForEach-Object { $diagnosticLines.Add([string]$_) }
+    } catch {
+        $diagnosticRefused = $_.Exception.Message -ceq 'CVR_RUNTIME_PROBE:process-identity'
+    }
+    if (-not $diagnosticRefused -or $diagnosticLines.Count -ne 1 -or
+        $diagnosticLines[0] -notmatch '^STCVRC_HOST_IDENTITY_DIAGNOSTIC stage=query category=access status=unknown hresult=(?:unknown|80070005)$' -or
+        $diagnosticLines[0].Contains('sensitive-fixture-value')) { throw 'identity-diagnostic-query-contract' }
+    Write-Host 'STCVRC_CASE issue=135 case=identity-query-diagnostic result=PASS refused=True redacted=True'
+    $ownerDiagnosticLines = [Collections.Generic.List[string]]::new()
+    $ownerDiagnosticRefused = $false
+    try {
+        & {
+            function Invoke-CimMethod { throw [UnauthorizedAccessException]::new('sensitive-fixture-value') }
+            Get-CvrRuntimeProbeOwnerSid -ProcessRecord ([PSCustomObject]@{}) -IdentityTrace
+        } 6>&1 | ForEach-Object { $ownerDiagnosticLines.Add([string]$_) }
+    } catch {
+        $ownerDiagnosticRefused = $_.Exception.Message -ceq 'CVR_RUNTIME_PROBE:process-identity'
+    }
+    if (-not $ownerDiagnosticRefused -or $ownerDiagnosticLines.Count -ne 1 -or
+        $ownerDiagnosticLines[0] -notmatch '^STCVRC_HOST_IDENTITY_DIAGNOSTIC stage=owner-cim category=access status=unknown hresult=(?:unknown|80070005)$' -or
+        $ownerDiagnosticLines[0].Contains('sensitive-fixture-value')) { throw 'identity-diagnostic-owner-contract' }
+    Write-Host 'STCVRC_CASE issue=135 case=identity-owner-diagnostic result=PASS refused=True redacted=True'
+
+
     $phase = 'job-identity-guard'
     $snapshotGuard = [PSCustomObject]@{
         original=(Get-Item -LiteralPath 'Function:\Get-CvrNativeJobProcessIdSnapshot' -ErrorAction Stop).ScriptBlock

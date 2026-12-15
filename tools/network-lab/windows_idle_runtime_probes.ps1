@@ -215,7 +215,7 @@ function Get-CvrRuntimeProbeAclSha {
 }
 
 function Get-CvrRuntimeProbeOwnerSid {
-    param([Parameter(Mandatory = $true)][object]$ProcessRecord)
+    param([Parameter(Mandatory = $true)][object]$ProcessRecord, [switch]$IdentityTrace)
     try {
         $owner = Invoke-CimMethod -InputObject $ProcessRecord -MethodName GetOwnerSid -ErrorAction Stop
         if (-not $owner -or [int]$owner.ReturnValue -ne 0 -or [string]$owner.Sid -notmatch '^S-\d(-\d+)+$') {
@@ -224,6 +224,7 @@ function Get-CvrRuntimeProbeOwnerSid {
         return [string]$owner.Sid
     } catch {
         if ($_.Exception.Message -match '^CVR_RUNTIME_PROBE:') { throw }
+        if ($IdentityTrace) { Write-CvrRuntimeIdentityDiagnostic -Stage 'owner-cim' -ErrorRecord $_ }
         Stop-CvrRuntimeProbe 'process-identity'
     }
 }
@@ -247,45 +248,92 @@ function Assert-CvrRuntimeProbeNoReparsePath {
     }
 }
 
+function Write-CvrRuntimeIdentityDiagnostic {
+    param(
+        [Parameter(Mandatory)][ValidateSet('host-snapshot','host-owner','host-acl','host-probe','input','query','image','reparse','owner','owner-cim','sha','acl','result')][string]$Stage,
+        [Parameter(Mandatory)][System.Management.Automation.ErrorRecord]$ErrorRecord
+    )
+    try {
+        $category = 'other'
+        $status = 'unknown'
+        $hresult = 'unknown'
+        $exception = $ErrorRecord.Exception
+        for ($i = 0; $exception -and $i -lt 5; $i++) {
+            if ($exception.GetType().FullName -ceq 'Microsoft.Management.Infrastructure.CimException') {
+                $category = 'cim'
+                if ($exception.PSObject.Properties['StatusCode']) {
+                    $candidate = [string]$exception.StatusCode
+                    if ($candidate -cin @('AccessDenied','NotFound','InvalidParameter','NotSupported','Failed','TimedOut','ServerLimitsExceeded')) { $status = $candidate }
+                }
+            } elseif ($category -eq 'other' -and $exception -is [UnauthorizedAccessException]) {
+                $category = 'access'
+            } elseif ($category -eq 'other' -and $exception.Message -ceq 'CVR_RUNTIME_PROBE:process-identity') {
+                $category = 'probe'
+            }
+            $hex = $exception.HResult.ToString('X8')
+            if ($hex -cin @('80041003','80041002','8004100E','80041010','80041017','80070005','80131500')) { $hresult = $hex }
+            $exception = $exception.InnerException
+        }
+        Write-Host ('STCVRC_HOST_IDENTITY_DIAGNOSTIC stage={0} category={1} status={2} hresult={3}' -f $Stage,$category,$status,$hresult)
+    } catch { Write-Host ('STCVRC_HOST_IDENTITY_DIAGNOSTIC stage={0} category=other status=unknown hresult=unknown' -f $Stage) }
+}
+
 function Assert-CvrRuntimeProbeProcess {
     param(
         [Parameter(Mandatory = $true)][object]$Expected,
         [Parameter(Mandatory = $true)][string]$CanonicalPath,
-        [Parameter(Mandatory = $true)][string]$ExpectedOwnerSid
+        [Parameter(Mandatory = $true)][string]$ExpectedOwnerSid,
+        [switch]$IdentityTrace
     )
-    if (($Expected.processId -isnot [int] -and $Expected.processId -isnot [long]) -or
-        [long]$Expected.processId -le 0 -or
-        [string]$Expected.imagePath -cne $CanonicalPath -or
-        [string]$Expected.imageName -cne [IO.Path]::GetFileName($CanonicalPath) -or
-        [string]$Expected.imageName -cnotmatch '^[A-Za-z0-9_. -]{1,120}\.exe$' -or
-        [string]$Expected.sha256 -cnotmatch '^[0-9a-f]{64}$' -or
-        [string]$Expected.aclSha256 -cnotmatch '^[0-9a-f]{64}$') {
-        Stop-CvrRuntimeProbe 'process-identity'
-    }
+    $identityStage = 'input'
+    $queryError = $null
     try {
-        $rows = @(Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $([int]$Expected.processId)" -Property @('Name','ExecutablePath','ProcessId','ParentProcessId') -ErrorAction Stop)
+        if (($Expected.processId -isnot [int] -and $Expected.processId -isnot [long]) -or
+            [long]$Expected.processId -le 0 -or
+            [string]$Expected.imagePath -cne $CanonicalPath -or
+            [string]$Expected.imageName -cne [IO.Path]::GetFileName($CanonicalPath) -or
+            [string]$Expected.imageName -cnotmatch '^[A-Za-z0-9_. -]{1,120}\.exe$' -or
+            [string]$Expected.sha256 -cnotmatch '^[0-9a-f]{64}$' -or
+            [string]$Expected.aclSha256 -cnotmatch '^[0-9a-f]{64}$') {
+            Stop-CvrRuntimeProbe 'process-identity'
+        }
+        $identityStage = 'query'
+        try {
+            $rows = @(Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $([int]$Expected.processId)" -Property @('Name','ExecutablePath','ProcessId','ParentProcessId') -ErrorAction Stop)
+        } catch {
+            $queryError = $_
+            Stop-CvrRuntimeProbe 'process-identity'
+        }
+        $identityStage = 'image'
+        if ($rows.Count -ne 1 -or [string]$rows[0].Name -cne [string]$Expected.imageName -or
+            -not $rows[0].ExecutablePath -or
+            [IO.Path]::GetFullPath([string]$rows[0].ExecutablePath) -ine $CanonicalPath) {
+            Stop-CvrRuntimeProbe 'process-identity'
+        }
+        $identityStage = 'reparse'
+        Assert-CvrRuntimeProbeNoReparsePath -Path $CanonicalPath
+        $identityStage = 'owner'
+        $ownerSid = Get-CvrRuntimeProbeOwnerSid -ProcessRecord $rows[0] -IdentityTrace:$IdentityTrace
+        if ($ownerSid -cne $ExpectedOwnerSid) { Stop-CvrRuntimeProbe 'process-identity' }
+        $identityStage = 'sha'
+        if ((Get-CvrRuntimeProbeFileSha -Path $CanonicalPath) -cne [string]$Expected.sha256) { Stop-CvrRuntimeProbe 'process-identity' }
+        $identityStage = 'acl'
+        if ((Get-CvrRuntimeProbeAclSha -Path $CanonicalPath) -cne [string]$Expected.aclSha256) { Stop-CvrRuntimeProbe 'process-identity' }
+        $identityStage = 'result'
+        return [PSCustomObject]@{
+            ProcessId = [int]$rows[0].ProcessId
+            ParentProcessId = [int]$rows[0].ParentProcessId
+            ImagePath = $CanonicalPath
+            Sha256 = [string]$Expected.sha256
+            OwnerSid = $ownerSid
+            AclSha256 = Get-CvrRuntimeProbeAclSha -Path $CanonicalPath
+        }
     } catch {
-        Stop-CvrRuntimeProbe 'process-identity'
-    }
-    if ($rows.Count -ne 1 -or [string]$rows[0].Name -cne [string]$Expected.imageName -or
-        -not $rows[0].ExecutablePath -or
-        [IO.Path]::GetFullPath([string]$rows[0].ExecutablePath) -ine $CanonicalPath) {
-        Stop-CvrRuntimeProbe 'process-identity'
-    }
-    Assert-CvrRuntimeProbeNoReparsePath -Path $CanonicalPath
-    $ownerSid = Get-CvrRuntimeProbeOwnerSid -ProcessRecord $rows[0]
-    if ($ownerSid -cne $ExpectedOwnerSid -or
-        (Get-CvrRuntimeProbeFileSha -Path $CanonicalPath) -cne [string]$Expected.sha256 -or
-        (Get-CvrRuntimeProbeAclSha -Path $CanonicalPath) -cne [string]$Expected.aclSha256) {
-        Stop-CvrRuntimeProbe 'process-identity'
-    }
-    return [PSCustomObject]@{
-        ProcessId = [int]$rows[0].ProcessId
-        ParentProcessId = [int]$rows[0].ParentProcessId
-        ImagePath = $CanonicalPath
-        Sha256 = [string]$Expected.sha256
-        OwnerSid = $ownerSid
-        AclSha256 = Get-CvrRuntimeProbeAclSha -Path $CanonicalPath
+        if ($IdentityTrace) {
+            $diagnosticError = if ($queryError) { $queryError } else { $_ }
+            Write-CvrRuntimeIdentityDiagnostic -Stage $identityStage -ErrorRecord $diagnosticError
+        }
+        throw
     }
 }
 

@@ -1387,34 +1387,43 @@ function Get-CvrIdleHostExerciseProcessIdentity {
         Write-Host ('STCVRC_HOST_JOB_IDENTITY_FAILURE reason={0} complete={1} stable={2} rootExited={3} members={4} elapsed_ms={5}' -f $reason,[bool]$jobSnapshot.Complete,[bool]$jobSnapshot.Stable,[bool]$jobSnapshot.RootExited,@($jobSnapshot.ProcessIds).Count,$identityWatch.ElapsedMilliseconds)
         throw 'Host exercise process job identity is ambiguous.'
     }
-    $processId = [int]$jobSnapshot.RootProcessId
-    $rows = @(Get-CvrRuntimeProcessSnapshot | Where-Object { [int]$_.ProcessId -eq $processId })
-    if ($rows.Count -ne 1 -or
-        [IO.Path]::GetFullPath([string]$rows[0].ExecutablePath) -ine [IO.Path]::GetFullPath($Path) -or
-        [string]$rows[0].Name -ine [IO.Path]::GetFileName($Path) -or
-        $null -eq $rows[0].CreationUtc -or
-        $rows[0].CreationUtc -lt $LaunchStartedUtc.AddSeconds(-3) -or
-        $rows[0].CreationUtc -gt [DateTime]::UtcNow.AddSeconds(1)) {
-        throw 'Host exercise process start identity is invalid.'
-    }
-    $ownerSid = Get-CvrRuntimeProcessOwnerSid -Process $rows[0]
-    if ($ownerSid -cne $ExpectedOwnerSid) { throw 'Host exercise process owner differs from the current operator.' }
-    $aclSha = Get-CvrRuntimeProbeAclSha -Path $Path
-    $expected = [PSCustomObject]@{
-        processId = $processId
-        imagePath = [IO.Path]::GetFullPath($Path)
-        imageName = [IO.Path]::GetFileName($Path)
-        sha256 = $Sha256.ToLowerInvariant()
-        aclSha256 = $aclSha
-    }
-    $verified = Assert-CvrRuntimeProbeProcess -Expected $expected -CanonicalPath ([string]$expected.imagePath) -ExpectedOwnerSid $ExpectedOwnerSid
-    return [PSCustomObject]@{
-        processId = [int]$verified.ProcessId
-        startTimeUtc = [DateTime]$rows[0].CreationUtc
-        imagePath = [string]$expected.imagePath
-        sha256 = [string]$verified.Sha256
-        ownerSid = [string]$ExpectedOwnerSid
-        aclSha256 = [string]$verified.AclSha256
+    $identityStage = 'host-snapshot'
+    try {
+        $processId = [int]$jobSnapshot.RootProcessId
+        $rows = @(Get-CvrRuntimeProcessSnapshot | Where-Object { [int]$_.ProcessId -eq $processId })
+        if ($rows.Count -ne 1 -or
+            [IO.Path]::GetFullPath([string]$rows[0].ExecutablePath) -ine [IO.Path]::GetFullPath($Path) -or
+            [string]$rows[0].Name -ine [IO.Path]::GetFileName($Path) -or
+            $null -eq $rows[0].CreationUtc -or
+            $rows[0].CreationUtc -lt $LaunchStartedUtc.AddSeconds(-3) -or
+            $rows[0].CreationUtc -gt [DateTime]::UtcNow.AddSeconds(1)) {
+            throw 'Host exercise process start identity is invalid.'
+        }
+        $identityStage = 'host-owner'
+        $ownerSid = Get-CvrRuntimeProcessOwnerSid -Process $rows[0]
+        if ($ownerSid -cne $ExpectedOwnerSid) { throw 'Host exercise process owner differs from the current operator.' }
+        $identityStage = 'host-acl'
+        $aclSha = Get-CvrRuntimeProbeAclSha -Path $Path
+        $expected = [PSCustomObject]@{
+            processId = $processId
+            imagePath = [IO.Path]::GetFullPath($Path)
+            imageName = [IO.Path]::GetFileName($Path)
+            sha256 = $Sha256.ToLowerInvariant()
+            aclSha256 = $aclSha
+        }
+        $identityStage = 'host-probe'
+        $verified = Assert-CvrRuntimeProbeProcess -Expected $expected -CanonicalPath ([string]$expected.imagePath) -ExpectedOwnerSid $ExpectedOwnerSid -IdentityTrace
+        return [PSCustomObject]@{
+            processId = [int]$verified.ProcessId
+            startTimeUtc = [DateTime]$rows[0].CreationUtc
+            imagePath = [string]$expected.imagePath
+            sha256 = [string]$verified.Sha256
+            ownerSid = [string]$ExpectedOwnerSid
+            aclSha256 = [string]$verified.AclSha256
+        }
+    } catch {
+        Write-CvrRuntimeIdentityDiagnostic -Stage $identityStage -ErrorRecord $_
+        throw
     }
 }
 
