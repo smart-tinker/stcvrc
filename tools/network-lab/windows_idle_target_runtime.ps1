@@ -1535,6 +1535,113 @@ function Test-CvrIdleHostExerciseListener {
     }
 }
 
+function Get-CvrIdleHostServerSource {
+@'
+param(
+    [Parameter(Mandatory=$true)][int]$Port,
+    [Parameter(Mandatory=$true)][string]$Challenge,
+    [Parameter(Mandatory=$true)][string]$HostName,
+    [Parameter(Mandatory=$true)][string]$BodyBase64,
+    [Parameter(Mandatory=$true)][string]$ReadyPath,
+    [Parameter(Mandatory=$true)][string]$StatusPath
+)
+$ErrorActionPreference = 'Stop'
+$listener = $null
+$client = $null
+$reader = $null
+$exitCode = 0
+function Set-CvrHostServerStatus([string]$Value) {
+    try { [IO.File]::WriteAllText($StatusPath,$Value,[Text.Encoding]::ASCII) } catch {}
+}
+$serverStage = 'listen'
+Set-CvrHostServerStatus 'entered'
+try {
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,$Port)
+    $listener.Server.ExclusiveAddressUse = $true
+    $listener.Start()
+    $serverStage = 'ready'
+    [IO.File]::WriteAllText($ReadyPath,("READY:" + $Challenge),[Text.Encoding]::ASCII)
+    Set-CvrHostServerStatus 'ready'
+    $serverStage = 'accept'
+    $client = $listener.AcceptTcpClient()
+    $serverStage = 'request'
+    $client.ReceiveTimeout = 5000
+    $client.SendTimeout = 5000
+    if (-not [Net.IPAddress]::IsLoopback($client.Client.RemoteEndPoint.Address)) { throw 'remote' }
+    $stream = $client.GetStream()
+    $reader = [IO.StreamReader]::new($stream,[Text.Encoding]::ASCII,$false,1024,$true)
+    $requestLine = $reader.ReadLine()
+    $request = [regex]::Match([string]$requestLine,'^GET ([^ ]{1,2048}) HTTP/1\.[01]$')
+    $headers = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $headerBytes = 0
+    $headerCount = 0
+    while ($true) {
+        $line = $reader.ReadLine()
+        if ($null -eq $line) { throw 'headers' }
+        $headerBytes += $line.Length + 2
+        if ($headerBytes -gt 16384 -or $headerCount -gt 64) { throw 'headers' }
+        if ($line.Length -eq 0) { break }
+        $header = [regex]::Match($line,'^([^:]{1,128}):[ \t]*(.{0,4096})$')
+        if (-not $header.Success -or $headers.ContainsKey($header.Groups[1].Value)) { throw 'headers' }
+        $headers.Add($header.Groups[1].Value,$header.Groups[2].Value)
+        $headerCount++
+    }
+    $requestPath = ''
+    $requestHost = [string]$headers['Host']
+    if ($request.Success) {
+        $target = [string]$request.Groups[1].Value
+        if ($target.StartsWith('/',[StringComparison]::Ordinal)) {
+            $requestPath = $target
+        } else {
+            $targetUri = [Uri]::new($target,[UriKind]::Absolute)
+            $requestPath = $targetUri.PathAndQuery
+            if ([string]$targetUri.Host -ine $HostName -or [int]$targetUri.Port -ne $Port) { throw 'target' }
+        }
+    }
+    $valid = $request.Success -and
+        $requestPath -ceq ('/' + $Challenge) -and
+        $requestHost -ieq ('{0}:{1}' -f $HostName,$Port) -and
+        $headers.ContainsKey('X-CVR-Probe-Challenge') -and
+        [string]$headers['X-CVR-Probe-Challenge'] -ceq $Challenge
+    if (-not $valid) { throw 'challenge' }
+    $bytes = [Convert]::FromBase64String($BodyBase64)
+    $crlf = [string][char]13 + [string][char]10
+    $headerText = 'HTTP/1.1 200 OK' + $crlf +
+        ('Content-Length: {0}' -f $bytes.Length) + $crlf +
+        'Content-Type: application/octet-stream' + $crlf +
+        'Connection: close' + $crlf + $crlf
+    $head = [Text.Encoding]::ASCII.GetBytes($headerText)
+    $serverStage = 'response'
+    $stream.Write($head,0,$head.Length)
+    $stream.Write($bytes,0,$bytes.Length)
+    $stream.Flush()
+    Set-CvrHostServerStatus 'complete'
+} catch {
+    Set-CvrHostServerStatus ('failed-' + $serverStage)
+    $exitCode = 2
+} finally {
+    if ($reader) { try { $reader.Dispose() } catch { $exitCode = 2 } }
+    if ($client) { try { $client.Close() } catch { $exitCode = 2 } }
+    if ($listener) {
+        try { $listener.Stop() } catch { $exitCode = 2 }
+    }
+}
+exit $exitCode
+'@
+}
+
+function Read-CvrIdleHostServerStatus([string]$Path) {
+    try {
+        Assert-CvrRuntimeProbeNoReparsePath -Path $Path
+        $null = Assert-CvrIdleCaptureAcl -Path $Path
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if ($item.Length -gt 32) { return 'unknown' }
+        $status = [IO.File]::ReadAllText($Path,[Text.Encoding]::ASCII)
+        if ($status -cin @('not-entered','entered','ready','complete','failed-listen','failed-ready','failed-accept','failed-request','failed-response')) { return $status }
+    } catch {}
+    return 'unknown'
+}
+
 function Invoke-CvrIdleHostCoreExercise {
     [CmdletBinding()]
     param(
@@ -1552,6 +1659,9 @@ function Invoke-CvrIdleHostCoreExercise {
     $binding = Get-CvrIdlePackageStageBinding -StageRoot $stageRoot -ExpectedStageRoot $stageRoot -ExpectedPackageManifestSha256 $manifestSha
     $coreNative = $null
     $serverNative = $null
+    $serverStatusPath = $null
+    $serverExitCode = 'unknown'
+    $serverRootExited = 'unknown'
     $serverDeadlineWatch = $null
     $coreDeadlineWatch = $null
     $startedUtc = [DateTime]::UtcNow
@@ -1652,86 +1762,10 @@ rules:
         $configPath = Join-Path $workDirectory 'config.yaml'
         $serverScriptPath = Join-Path $workDirectory 'loopback-http.ps1'
         $readyPath = Join-Path $workDirectory 'listener.ready'
+        $serverStatusPath = Join-Path $workDirectory 'server.status'
+        New-CvrIdleHostProtectedFile -Path $serverStatusPath -Bytes ([Text.Encoding]::ASCII.GetBytes('not-entered'))
         New-CvrIdleHostProtectedFile -Path $configPath -Bytes ([Text.UTF8Encoding]::new($false,$true).GetBytes($config))
-        $serverSource = @'
-param(
-    [Parameter(Mandatory=$true)][int]$Port,
-    [Parameter(Mandatory=$true)][string]$Challenge,
-    [Parameter(Mandatory=$true)][string]$HostName,
-    [Parameter(Mandatory=$true)][string]$BodyBase64,
-    [Parameter(Mandatory=$true)][string]$ReadyPath
-)
-$ErrorActionPreference = 'Stop'
-$listener = $null
-$client = $null
-$reader = $null
-$exitCode = 0
-try {
-    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,$Port)
-    $listener.Server.ExclusiveAddressUse = $true
-    $listener.Start()
-    [IO.File]::WriteAllText($ReadyPath,("READY:" + $Challenge),[Text.Encoding]::ASCII)
-    $client = $listener.AcceptTcpClient()
-    $client.ReceiveTimeout = 5000
-    $client.SendTimeout = 5000
-    if (-not [Net.IPAddress]::IsLoopback($client.Client.RemoteEndPoint.Address)) { throw 'remote' }
-    $stream = $client.GetStream()
-    $reader = [IO.StreamReader]::new($stream,[Text.Encoding]::ASCII,$false,1024,$true)
-    $requestLine = $reader.ReadLine()
-    $request = [regex]::Match([string]$requestLine,'^GET ([^ ]{1,2048}) HTTP/1\.[01]$')
-    $headers = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $headerBytes = 0
-    $headerCount = 0
-    while ($true) {
-        $line = $reader.ReadLine()
-        if ($null -eq $line) { throw 'headers' }
-        $headerBytes += $line.Length + 2
-        if ($headerBytes -gt 16384 -or $headerCount -gt 64) { throw 'headers' }
-        if ($line.Length -eq 0) { break }
-        $header = [regex]::Match($line,'^([^:]{1,128}):[ \t]*(.{0,4096})$')
-        if (-not $header.Success -or $headers.ContainsKey($header.Groups[1].Value)) { throw 'headers' }
-        $headers.Add($header.Groups[1].Value,$header.Groups[2].Value)
-        $headerCount++
-    }
-    $requestPath = ''
-    $requestHost = [string]$headers['Host']
-    if ($request.Success) {
-        $target = [string]$request.Groups[1].Value
-        if ($target.StartsWith('/',[StringComparison]::Ordinal)) {
-            $requestPath = $target
-        } else {
-            $targetUri = [Uri]::new($target,[UriKind]::Absolute)
-            $requestPath = $targetUri.PathAndQuery
-            if ([string]$targetUri.Host -ine $HostName -or [int]$targetUri.Port -ne $Port) { throw 'target' }
-        }
-    }
-    $valid = $request.Success -and
-        $requestPath -ceq ('/' + $Challenge) -and
-        $requestHost -ieq ('{0}:{1}' -f $HostName,$Port) -and
-        $headers.ContainsKey('X-CVR-Probe-Challenge') -and
-        [string]$headers['X-CVR-Probe-Challenge'] -ceq $Challenge
-    if (-not $valid) { throw 'challenge' }
-    $bytes = [Convert]::FromBase64String($BodyBase64)
-    $crlf = [string][char]13 + [string][char]10
-    $headerText = 'HTTP/1.1 200 OK' + $crlf +
-        ('Content-Length: {0}' -f $bytes.Length) + $crlf +
-        'Content-Type: application/octet-stream' + $crlf +
-        'Connection: close' + $crlf + $crlf
-    $head = [Text.Encoding]::ASCII.GetBytes($headerText)
-    $stream.Write($head,0,$head.Length)
-    $stream.Write($bytes,0,$bytes.Length)
-    $stream.Flush()
-} catch {
-    $exitCode = 2
-} finally {
-    if ($reader) { try { $reader.Dispose() } catch { $exitCode = 2 } }
-    if ($client) { try { $client.Close() } catch { $exitCode = 2 } }
-    if ($listener) {
-        try { $listener.Stop() } catch { $exitCode = 2 }
-    }
-}
-exit $exitCode
-'@
+        $serverSource = Get-CvrIdleHostServerSource
         New-CvrIdleHostProtectedFile -Path $serverScriptPath -Bytes ([Text.UTF8Encoding]::new($false,$true).GetBytes($serverSource))
 
         $powershellPath = [IO.Path]::GetFullPath((Join-Path $PSHOME 'powershell.exe'))
@@ -1742,7 +1776,7 @@ exit $exitCode
         try {
             $serverNative = Start-CvrNativeJobProcess -Role 'fixture-server' -DetachedConsole -FilePath $powershellPath -ExpectedSha256 $powershellSha -ArgumentList @(
                 '-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File',$serverScriptPath,
-                '-Port',[string]$serverPort,'-Challenge',$challenge,'-HostName',$hostName,'-BodyBase64',[Convert]::ToBase64String($bodyBytes),'-ReadyPath',$readyPath
+                '-Port',[string]$serverPort,'-Challenge',$challenge,'-HostName',$hostName,'-BodyBase64',[Convert]::ToBase64String($bodyBytes),'-ReadyPath',$readyPath,'-StatusPath',$serverStatusPath
             ) -WorkingDirectory $workDirectory -DeadlineWatch $serverDeadlineWatch -DeadlineMilliseconds 30000 -CleanupTimeoutMilliseconds 10000
             $serverStopped = $false
         } catch {
@@ -1824,6 +1858,13 @@ exit $exitCode
         }
     } catch {
         $hostFailureRecord = $_
+        if ($hostExerciseStep -ceq 'server-identity' -and $serverNative) {
+            try {
+                $serverSnapshot = Get-CvrNativeJobProcessSnapshot -NativeProcess $serverNative
+                $serverRootExited = [string][bool]$serverSnapshot.RootExited
+                if ($serverSnapshot.RootExited -and $serverSnapshot.HasExitCode) { $serverExitCode = [string][int]$serverSnapshot.ExitCode }
+            } catch {}
+        }
         $failure = $hostFailureRecord.Exception.GetBaseException()
         $failureRole = 'unknown'
         $failureLine = 0
@@ -1859,6 +1900,10 @@ exit $exitCode
                 $serverStopped = $false
                 if ($null -eq $stopFailure) { $stopFailure = $_.Exception.GetBaseException() }
             }
+        }
+        if ($failure -and $hostExerciseStep -ceq 'server-identity' -and $serverStopped -and $serverStatusPath) {
+            $serverStatus = Read-CvrIdleHostServerStatus -Path $serverStatusPath
+            Write-Host ('STCVRC_HOST_SERVER_EXIT rootExited={0} exitCode={1} stage={2}' -f $serverRootExited,$serverExitCode,$serverStatus)
         }
         if ($coreStopped -and $serverStopped -and $null -eq $stopFailure) {
             try {

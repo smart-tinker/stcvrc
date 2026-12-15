@@ -328,6 +328,65 @@ try {
     $serviceRoot = Join-Path $programData 'clash-verge-service'
     $local = Join-Path $stagePath 'local'
     $null = Assert-CvrIdleCaptureAcl -Path $local -Directory
+    $phase = 'server-startup-failure'
+    Initialize-CvrRuntimeProcessContainment
+    $serverTestDir = Join-Path $local ('server-startup-test-' + [Guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $serverTestDir -ErrorAction Stop
+    $null = Set-CvrIdleCaptureAcl -Path $serverTestDir -Directory
+    $null = Assert-CvrIdleCaptureAcl -Path $serverTestDir -Directory
+    $testScript = Join-Path $serverTestDir 'server.ps1'
+    $testStatus = Join-Path $serverTestDir 'server.status'
+    $testReady = Join-Path $serverTestDir 'listener.ready'
+    New-CvrIdleHostProtectedFile -Path $testScript -Bytes ([Text.UTF8Encoding]::new($false,$true).GetBytes((Get-CvrIdleHostServerSource)))
+    New-CvrIdleHostProtectedFile -Path $testStatus -Bytes ([Text.Encoding]::ASCII.GetBytes('not-entered'))
+    $testListener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+    $testJob = $null
+    $testStopped = $true
+    $testExit = 'unknown'
+    $testStage = 'unknown'
+    $testReadyPresent = $false
+    try {
+        $testListener.Server.ExclusiveAddressUse = $true
+        $testListener.Start()
+        $testPort = [int]$testListener.LocalEndpoint.Port
+        $testPowerShell = [IO.Path]::GetFullPath((Join-Path $PSHOME 'powershell.exe'))
+        $testSha = (Get-FileHash -LiteralPath $testPowerShell -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+        $testWatch = [Diagnostics.Stopwatch]::StartNew()
+        try {
+            $testJob = Start-CvrNativeJobProcess -Role 'fixture-server' -DetachedConsole -FilePath $testPowerShell -ExpectedSha256 $testSha -ArgumentList @(
+                '-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File',$testScript,
+                '-Port',[string]$testPort,'-Challenge',([Guid]::NewGuid().ToString('N')),'-HostName','fixture.invalid',
+                '-BodyBase64','WA==','-ReadyPath',$testReady,'-StatusPath',$testStatus
+            ) -WorkingDirectory $serverTestDir -DeadlineWatch $testWatch -DeadlineMilliseconds 15000 -CleanupTimeoutMilliseconds 10000
+            $testStopped = $false
+        } catch {
+            $testStopped = $_.Exception -is [Stcvrc.CvrNativeProcessException] -and [bool]$_.Exception.TreeStopped
+            throw
+        }
+        while ($testWatch.ElapsedMilliseconds -lt 10000) {
+            $testSnapshot = Get-CvrNativeJobProcessSnapshot -NativeProcess $testJob
+            if ($testSnapshot.RootExited) {
+                if ($testSnapshot.HasExitCode) { $testExit = [string][int]$testSnapshot.ExitCode }
+                break
+            }
+            Start-Sleep -Milliseconds 50
+        }
+    } finally {
+        if ($testJob) {
+            try { $testStop = Stop-CvrNativeProcessTree -NativeProcess $testJob; $testStopped = [bool]$testStop.confirmed }
+            catch { $testStopped = $false }
+        }
+        $testListener.Stop()
+        if ($testStopped) {
+            $testStage = Read-CvrIdleHostServerStatus -Path $testStatus
+            $testReadyPresent = Test-Path -LiteralPath $testReady -PathType Leaf
+            Remove-Item -LiteralPath $serverTestDir -Recurse -Force -ErrorAction Stop
+        } else { Set-CvrRuntimeStopUnconfirmed }
+    }
+    Write-Host ('STCVRC_CASE issue=135 case=server-startup-failure exitCode={0} stage={1} ready={2} treeStopped={3}' -f $testExit,$testStage,$testReadyPresent,$testStopped)
+    if (-not $testStopped -or $testExit -cne '2' -or $testStage -cne 'failed-listen' -or $testReadyPresent) {
+        throw 'server-startup-failure-contract'
+    }
     $paths = [ordered]@{
         gui258 = Join-Path $install 'clash-verge.exe'
         serviceExe258 = Join-Path $serviceRoot 'bin\clash-verge-service.exe'
