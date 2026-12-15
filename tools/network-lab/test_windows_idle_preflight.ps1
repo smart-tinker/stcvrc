@@ -2365,11 +2365,24 @@ exit ([int]$operatorExitCode)
         $null = Assert-CvrIdleCaptureAcl -Path $trace
         if ((Get-Item -LiteralPath $trace -Force -ErrorAction Stop).Length -gt 4096) { throw 'Preflight trace exceeded its limit.' }
         $records = @(Get-CaptureOperatorPhaseRecords -Path $trace | Where-Object {
-            $_.Phase -cmatch '^(guard-|worker-pending|(package-stage|plan|capture-receipt|normalize-capture|idle-baseline|synthetic-delay)-(start|complete))$'
+            $_.Phase -cmatch '^(guard-(baseline|pin-(gui258|serviceExe258|programFilesCore|serviceCore|candidateCore|updateInstaller|updateHelper|recoveryInstaller|recoveryHelper)|core-(programFilesCore|serviceCore)-(backup|live))-(start|complete)|worker-pending|(package-stage|plan|capture-receipt|normalize-capture|idle-baseline|synthetic-delay)-(start|complete))$'
         })
         if ($records.Count -eq 0) { return }
         $last = $records[$records.Count - 1]
         Write-Host ('STCVRC_PREFLIGHT_WORKER_PHASE phase={0} elapsed_ms={1}' -f $last.Phase,$last.Milliseconds)
+        return $last
+    }
+
+    $reporterBefore = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'preflight-idle-*' -ErrorAction Stop | ForEach-Object { $_.FullName })
+    $reporterDirectory = Join-Path $localRoot ('preflight-idle-' + [Guid]::NewGuid().ToString('N'))
+    try {
+        New-PreflightTestDirectory $reporterDirectory
+        $null = Set-CvrIdleCaptureAcl -Path $reporterDirectory -Directory
+        Write-PreflightTestFile -Path (Join-Path $reporterDirectory 'worker-phase.txt') -Bytes ([Text.Encoding]::ASCII.GetBytes('guard-pin-updateInstaller-start|1234' + [Environment]::NewLine)) -Protected
+        $reporterResult = Write-PreflightWorkerTrace -PreviousDirectories $reporterBefore
+        Assert-PreflightTest ($reporterResult -and $reporterResult.Phase -ceq 'guard-pin-updateInstaller-start' -and $reporterResult.Milliseconds -eq 1234) 'Preflight worker reporter discarded a guard phase.'
+    } finally {
+        if (Test-Path -LiteralPath $reporterDirectory) { Remove-Item -LiteralPath $reporterDirectory -Recurse -Force -ErrorAction Stop }
     }
 
     function Invoke-CaptureOperatorScenario([string]$Name, [object]$Scenario) {
@@ -2390,7 +2403,7 @@ exit ([int]$operatorExitCode)
         }
         try {
             $invocation = Invoke-CaptureOperatorTestCommand -BootstrapPath $bootstrapPath -OperatorPath $operatorPath -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -RequestPath $seedPath -ScenarioPath $scenarioPath -CaseName $caseName -TimeoutSeconds 30 -ProgressPath $phasePath
-            if ($caseName -ceq 'capture-operator-valid-issue135') { Write-PreflightWorkerTrace -PreviousDirectories $preflightTraceDirectoriesBefore }
+            if ($caseName -ceq 'capture-operator-valid-issue135') { $null = Write-PreflightWorkerTrace -PreviousDirectories $preflightTraceDirectoriesBefore }
             $phaseRecords = @(Get-CaptureOperatorPhaseRecords -Path $phasePath)
             if ($Name -ceq 'valid') {
                 $seenPhases = @{}
@@ -2419,7 +2432,7 @@ exit ([int]$operatorExitCode)
             $phaseMilliseconds = 'unknown'
             if (-not $script:preflightChildTreeStopUnconfirmed) {
                 try {
-                    if ($caseName -ceq 'capture-operator-valid-issue135') { Write-PreflightWorkerTrace -PreviousDirectories $preflightTraceDirectoriesBefore }
+                    if ($caseName -ceq 'capture-operator-valid-issue135') { $null = Write-PreflightWorkerTrace -PreviousDirectories $preflightTraceDirectoriesBefore }
                     $phaseRecords = @(Get-CaptureOperatorPhaseRecords -Path $phasePath)
                     if ($phaseRecords.Count -gt 0) {
                         $lastPhase = $phaseRecords[$phaseRecords.Count - 1]

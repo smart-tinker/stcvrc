@@ -1175,19 +1175,21 @@ jobs:
           Add-Content -LiteralPath $env:GITHUB_ENV -Value "STCVRC_STAGE_MANIFEST_SHA256=$manifestSha"
           Write-Host 'Verified and materialized the pinned RC11 package under runner-only protected ACLs.'
 
-      - name: Exercise verified staged host-only Apply and recovery before native acceptance
+      - name: Install, native acceptance, then recover to 2.5.8
+        id: native_acceptance
+        if: ${{ always() && !cancelled() && steps.build.outputs.core-sha256 != '' && steps.loopback.outcome == 'success' && steps.payloads.outcome == 'success' && steps.stage.outcome == 'success' }}
+        run: |
+          & "$env:PR_SOURCE\\tools\\network-lab\\windows_install_update.ps1"
+
+      - name: Exercise verified staged host-only Apply and recovery
         id: issue135_apply_check
+        if: ${{ always() && !cancelled() && steps.native_acceptance.outcome == 'success' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $test = Join-Path $env:PR_SOURCE 'tools\network-lab\test_windows_idle_staged_apply.ps1'
           $powershell51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
           & $powershell51 -NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $test -StageRoot $env:STCVRC_STAGE_ROOT -ExpectedPackageManifestSha256 $env:STCVRC_STAGE_MANIFEST_SHA256
           if ($LASTEXITCODE -ne 0) { throw 'Verified staged host-only Apply and recovery check failed.' }
-
-      - name: Install, native acceptance, then recover to 2.5.8
-        if: ${{ always() && !cancelled() && steps.build.outputs.core-sha256 != '' && steps.loopback.outcome == 'success' && steps.payloads.outcome == 'success' && steps.stage.outcome == 'success' && steps.issue135_apply_check.outcome == 'success' }}
-        run: |
-          & "$env:PR_SOURCE\\tools\\network-lab\\windows_install_update.ps1"
 
   assemble-draft-rc:
     if: >-

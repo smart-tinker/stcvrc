@@ -1526,7 +1526,6 @@ function Invoke-CvrIdleHostCoreExercise {
     $workDirectory = $null
     $receipt = $null
     $stopFailure = $null
-    $stopUnconfirmed = $false
     $coreStopped = $true
     $serverStopped = $true
     $listenersReleased = $false
@@ -1771,7 +1770,10 @@ exit $exitCode
         }
     } catch {
         $failure = $_.Exception.GetBaseException()
-        $stopUnconfirmed = Test-CvrNativeJobStopUnconfirmed -ErrorValue $failure
+        if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $failure) {
+            $stopFailure = $failure
+            Set-CvrRuntimeStopUnconfirmed
+        }
     } finally {
         if ($coreNative) {
             try {
@@ -1793,8 +1795,7 @@ exit $exitCode
                 if ($null -eq $stopFailure) { $stopFailure = $_.Exception.GetBaseException() }
             }
         }
-        if ($stopFailure -and (Test-CvrNativeJobStopUnconfirmed -ErrorValue $stopFailure)) { $stopUnconfirmed = $true }
-        if (-not $stopUnconfirmed -and $coreStopped -and $serverStopped) {
+        if ($coreStopped -and $serverStopped -and $null -eq $stopFailure) {
             try {
                 foreach ($port in $tcpPorts) {
                     if (@(Get-NetTCPConnection -State Listen -LocalPort ([int]$port) -ErrorAction Stop).Count) { throw 'listener-active' }
@@ -1805,7 +1806,7 @@ exit $exitCode
                 $listenersReleased = $true
             } catch { $listenersReleased = $false }
         }
-        if (-not $stopUnconfirmed -and $workDirectory -and $coreStopped -and $serverStopped -and $listenersReleased) {
+        if ($workDirectory -and $coreStopped -and $serverStopped -and $null -eq $stopFailure -and $listenersReleased) {
             try {
                 $workItem = Get-Item -LiteralPath $workDirectory -Force -ErrorAction Stop
                 if (-not $workItem.PSIsContainer -or
@@ -1827,10 +1828,9 @@ exit $exitCode
         if ($serverDeadlineWatch) { $serverDeadlineWatch.Stop() }
     }
     $completedUtc = [DateTime]::UtcNow
-    if ($stopUnconfirmed -or -not $coreStopped -or -not $serverStopped) {
+    if ($null -ne $stopFailure -or -not $coreStopped -or -not $serverStopped) {
         Set-CvrRuntimeStopUnconfirmed
         if ($stopFailure -is [Stcvrc.CvrNativeProcessException] -and -not [bool]$stopFailure.TreeStopped) { throw $stopFailure }
-        if ($failure -is [Stcvrc.CvrNativeProcessException] -and -not [bool]$failure.TreeStopped) { throw $failure }
         $stopRole = if (-not $coreStopped) { 'fixture-helper' } else { 'fixture-server' }
         $stopWatch = if (-not $coreStopped) { $coreDeadlineWatch } else { $serverDeadlineWatch }
         $elapsedMs = if ($stopWatch) { [long]$stopWatch.ElapsedMilliseconds } else { 0L }

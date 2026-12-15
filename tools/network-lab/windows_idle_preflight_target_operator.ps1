@@ -19,7 +19,7 @@ function Assert-CvrIdlePackagedRestoreState {
     }
     $null = Assert-CvrIdleBaseline @Restored
     Assert-CvrCorePairPreimage -Preimage $Context.Capture.corePair -Phase 'shared idle transaction verification'
-    Assert-CvrLegacyState -Expected $Context.Capture.legacyState -Phase 'shared idle transaction verification'
+    Assert-CvrLegacyState -Expected $Context.Capture.rollbackState.legacyState -Phase 'shared idle transaction verification'
     $null = Assert-CvrIdleRollbackState -Capture $Context.Capture -ExpectedPins $Context.ExpectedPins -ExpectedLocalRoot $localRoot
     return [bool]$true
 }
@@ -509,7 +509,7 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
                 $restoreProgressState.RestoreStep = 'restore-preimage-legacy-state'
                 Write-Host 'Idle preimage marker-set=restore-preimage-legacy-state'
                 try {
-                    $null = Restore-CvrLegacyState -State $capture.legacyState
+                    $null = Restore-CvrLegacyState -State $capture.rollbackState.legacyState
                     Write-Host 'Idle preimage result=restore-preimage-legacy-state status=success'
                 } catch {
                     $preimageError = $_.Exception.GetBaseException()
@@ -528,7 +528,7 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
                         $null = Assert-CvrCorePairPreimage -Preimage $capture.corePair -Phase 'before native 2.5.8 rollback acceptance'
                         Write-Host 'Idle preimage stage=restore-preimage-legacy-verify'
                 $restoreProgressState.RestoreStep = 'restore-preimage-legacy-verify'
-                        $null = Assert-CvrLegacyState -Expected $capture.legacyState -Phase 'before native 2.5.8 rollback acceptance'
+                        $null = Assert-CvrLegacyState -Expected $capture.rollbackState.legacyState -Phase 'before native 2.5.8 rollback acceptance'
                         Write-Host 'Idle preimage stage=restore-preimage-file-verify'
                 $restoreProgressState.RestoreStep = 'restore-preimage-file-verify'
                         $null = Assert-CvrIdleRollbackState -Capture $capture -ExpectedPins $context.ExpectedPins -ExpectedLocalRoot $localRoot
@@ -609,7 +609,7 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
                     $restoreErrors.Add('core-pair-final:' + $preimageError.GetType().Name)
                 }
                 $restoreProgressState.RestoreStep = 'restore-final-legacy-preimage'
-                try { $null = Restore-CvrLegacyState -State $capture.legacyState } catch {
+                try { $null = Restore-CvrLegacyState -State $capture.rollbackState.legacyState } catch {
                     $legacyFinalError = $_.Exception.GetBaseException()
                     $restoreErrors.Add('legacy-final:' + $legacyFinalError.GetType().Name)
                     $legacyFinalDetails = Get-CvrIdleLegacyRestoreDiagnosticDetails -Message ([string]$legacyFinalError.Message)
@@ -623,7 +623,7 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
                     $verifiedDirectory = Get-InstalledCvrDirectory -ExpectedVersion '2.5.8'
                     if ([IO.Path]::GetFullPath($verifiedDirectory) -ine $installDirectory) { throw 'install-directory' }
                     $null = Assert-CvrCorePairPreimage -Preimage $capture.corePair -Phase 'before restored idle service'
-                    $null = Assert-CvrLegacyState -Expected $capture.legacyState -Phase 'before restored idle service'
+                    $null = Assert-CvrLegacyState -Expected $capture.rollbackState.legacyState -Phase 'before restored idle service'
                     $null = Assert-CvrIdleRollbackState -Capture $capture -ExpectedPins $context.ExpectedPins -ExpectedLocalRoot $localRoot
                 } catch {
                     $serviceRestoreReady = $false
@@ -648,7 +648,7 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
                 $restoreProgressState.RestoreStep = 'restore-final-core-pair-verify'
                 try { $null = Assert-CvrCorePairPreimage -Preimage $capture.corePair -Phase 'final idle rollback' } catch { $restoreErrors.Add('core-pair-verify:' + $_.Exception.GetBaseException().GetType().Name) }
                 $restoreProgressState.RestoreStep = 'restore-final-legacy-verify'
-                try { $null = Assert-CvrLegacyState -Expected $capture.legacyState -Phase 'final idle rollback' } catch {
+                try { $null = Assert-CvrLegacyState -Expected $capture.rollbackState.legacyState -Phase 'final idle rollback' } catch {
                     $legacyVerifyError = $_.Exception.GetBaseException()
                     $restoreErrors.Add('legacy-verify:' + $legacyVerifyError.GetType().Name)
                     $legacyVerifyDetails = Get-CvrIdleLegacyRestoreDiagnosticDetails -Message ([string]$legacyVerifyError.Message)
