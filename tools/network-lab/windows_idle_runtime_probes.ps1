@@ -256,14 +256,17 @@ function Write-CvrRuntimeIdentityDiagnostic {
     try {
         $category = 'other'
         $status = 'unknown'
+        $nativeCode = 'unknown'
         $hresult = 'unknown'
         $exception = $ErrorRecord.Exception
         for ($i = 0; $exception -and $i -lt 5; $i++) {
             if ($exception.GetType().FullName -ceq 'Microsoft.Management.Infrastructure.CimException') {
                 $category = 'cim'
-                if ($exception.PSObject.Properties['StatusCode']) {
-                    $candidate = [string]$exception.StatusCode
-                    if ($candidate -cin @('AccessDenied','NotFound','InvalidParameter','NotSupported','Failed','TimedOut','ServerLimitsExceeded')) { $status = $candidate }
+                if ($exception.PSObject.Properties['NativeErrorCode']) {
+                    $codes = @{ '1'='Failed'; '2'='AccessDenied'; '3'='InvalidNamespace'; '4'='InvalidParameter'; '5'='InvalidClass'; '6'='NotFound'; '7'='NotSupported'; '17'='MethodNotFound'; '27'='ServerLimitsExceeded'; '28'='ServerShuttingDown' }
+                    # NativeErrorCode may be an enum; compare its numeric value, never its text.
+                    try { $candidate = ([int]$exception.NativeErrorCode).ToString([Globalization.CultureInfo]::InvariantCulture) } catch { $candidate = 'unknown' }
+                    if ($codes.ContainsKey($candidate)) { $nativeCode = $candidate; $status = $codes[$candidate] }
                 }
             } elseif ($category -eq 'other' -and $exception -is [UnauthorizedAccessException]) {
                 $category = 'access'
@@ -274,8 +277,8 @@ function Write-CvrRuntimeIdentityDiagnostic {
             if ($hex -cin @('80041003','80041002','8004100E','80041010','80041017','80070005','80131500')) { $hresult = $hex }
             $exception = $exception.InnerException
         }
-        Write-Host ('STCVRC_HOST_IDENTITY_DIAGNOSTIC stage={0} category={1} status={2} hresult={3}' -f $Stage,$category,$status,$hresult)
-    } catch { Write-Host ('STCVRC_HOST_IDENTITY_DIAGNOSTIC stage={0} category=other status=unknown hresult=unknown' -f $Stage) }
+        Write-Host ('STCVRC_HOST_IDENTITY_DIAGNOSTIC stage={0} category={1} status={2} nativeCode={3} hresult={4}' -f $Stage,$category,$status,$nativeCode,$hresult)
+    } catch { Write-Host ('STCVRC_HOST_IDENTITY_DIAGNOSTIC stage={0} category=other status=unknown nativeCode=unknown hresult=unknown' -f $Stage) }
 }
 
 function Assert-CvrRuntimeProbeProcess {

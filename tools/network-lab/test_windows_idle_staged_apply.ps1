@@ -131,7 +131,7 @@ try {
         $diagnosticRefused = $_.Exception.Message -ceq 'CVR_RUNTIME_PROBE:process-identity'
     }
     if (-not $diagnosticRefused -or $diagnosticLines.Count -ne 1 -or
-        $diagnosticLines[0] -notmatch '^STCVRC_HOST_IDENTITY_DIAGNOSTIC stage=query category=access status=unknown hresult=(?:unknown|80070005)$' -or
+        $diagnosticLines[0] -notmatch '^STCVRC_HOST_IDENTITY_DIAGNOSTIC stage=query category=access status=unknown nativeCode=unknown hresult=(?:unknown|80070005)$' -or
         $diagnosticLines[0].Contains('sensitive-fixture-value')) { throw 'identity-diagnostic-query-contract' }
     Write-Host 'STCVRC_CASE issue=135 case=identity-query-diagnostic result=PASS refused=True redacted=True'
     $ownerDiagnosticLines = [Collections.Generic.List[string]]::new()
@@ -145,10 +145,24 @@ try {
         $ownerDiagnosticRefused = $_.Exception.Message -ceq 'CVR_RUNTIME_PROBE:process-identity'
     }
     if (-not $ownerDiagnosticRefused -or $ownerDiagnosticLines.Count -ne 1 -or
-        $ownerDiagnosticLines[0] -notmatch '^STCVRC_HOST_IDENTITY_DIAGNOSTIC stage=owner-cim category=access status=unknown hresult=(?:unknown|80070005)$' -or
+        $ownerDiagnosticLines[0] -notmatch '^STCVRC_HOST_IDENTITY_DIAGNOSTIC stage=owner-cim category=access status=unknown nativeCode=unknown hresult=(?:unknown|80070005)$' -or
         $ownerDiagnosticLines[0].Contains('sensitive-fixture-value')) { throw 'identity-diagnostic-owner-contract' }
     Write-Host 'STCVRC_CASE issue=135 case=identity-owner-diagnostic result=PASS refused=True redacted=True'
 
+
+    $cimDiagnosticError = $null
+    try { $null = Get-CimInstance -Namespace 'root/cimv2' -ClassName 'STCVRC_Issue135_MissingClass' -ErrorAction Stop }
+    catch { $cimDiagnosticError = $_ }
+    if (-not $cimDiagnosticError -or $cimDiagnosticError.Exception.GetType().FullName -cne 'Microsoft.Management.Infrastructure.CimException') {
+        throw 'identity-cim-fixture-exception'
+    }
+    $cimNativeCode = [int]$cimDiagnosticError.Exception.NativeErrorCode
+    $cimStatus = switch ($cimNativeCode) { 5 { 'InvalidClass' } 6 { 'NotFound' } default { 'unknown' } }
+    $cimDiagnostic = @(& { Write-CvrRuntimeIdentityDiagnostic -Stage 'query' -ErrorRecord $cimDiagnosticError } 6>&1)
+    if ($cimStatus -ceq 'unknown' -or $cimDiagnostic.Count -ne 1 -or
+        [string]$cimDiagnostic[0] -notmatch ("^STCVRC_HOST_IDENTITY_DIAGNOSTIC stage=query category=cim status={0} nativeCode={1} hresult=(?:unknown|[0-9A-F]{{8}})$" -f $cimStatus,$cimNativeCode) -or
+        ([string]$cimDiagnostic[0]).Contains('STCVRC_Issue135_MissingClass')) { throw 'identity-cim-fixture-redaction' }
+    Write-Host 'STCVRC_CASE issue=135 case=identity-cim-native-code result=PASS redacted=True'
 
     $phase = 'job-identity-guard'
     $snapshotGuard = [PSCustomObject]@{

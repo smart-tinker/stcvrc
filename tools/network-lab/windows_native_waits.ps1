@@ -914,6 +914,17 @@ function Test-CvrNativeJobStopUnconfirmed {
     return ($exception -is [Stcvrc.CvrNativeProcessException] -and -not [bool]$exception.TreeStopped)
 }
 
+function Test-CvrNativeTerminationRequest {
+    param([Parameter(Mandatory)][object]$Result)
+    $outcome = [string]$Result.Outcome
+    if ($outcome -cin @('request-sent','already-exited','not-found')) { return $true }
+    if ($outcome -cnotin @('identity-mismatch','unavailable')) { $outcome = 'other' }
+    $errorCode = [string]$Result.ErrorCode
+    if ($errorCode -cnotin @('0','5','6','32','87','123','299','1168','1314')) { $errorCode = 'other' }
+    Write-Host "STCVRC_NATIVE_TERMINATION outcome=$outcome errorCode=$errorCode"
+    return $false
+}
+
 function Get-CvrNativeRemainingMilliseconds {
     param(
         [Diagnostics.Stopwatch]$DeadlineWatch,
