@@ -300,6 +300,136 @@ function Invoke-PreflightTestCommand(
     }
 }
 
+function Invoke-PreflightParentTimeoutJob(
+    [string]$ScriptPath,
+    [string]$PlanPath,
+    [string]$PlanSha256,
+    [string]$StageRoot,
+    [string]$ManifestSha256,
+    [AllowEmptyCollection()][Collections.Generic.List[string]]$DiagnosticSink
+) {
+    $localRoot = [IO.Path]::GetFullPath((Join-Path $StageRoot 'local'))
+    $directoriesBefore = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'preflight-idle-*' -ErrorAction Stop | ForEach-Object { $_.FullName })
+    $powershell51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $arguments = @(
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned',
+        '-File', $ScriptPath,
+        '-PlanPath', $PlanPath,
+        '-ExpectedPlanSha256', $PlanSha256,
+        '-ExpectedStageRoot', $StageRoot,
+        '-ExpectedPackageManifestSha256', $ManifestSha256,
+        '-TimeoutSeconds', '30',
+        '-SyntheticTestDelaySeconds', '10'
+    )
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $nativeProcess = $null
+    $waitException = $null
+    $cleanup = $null
+    $cleanupException = $null
+    $cleanupConfirmed = $false
+    $preflightOutputState = 'unknown'
+    $resultPresent = $null
+    $directoryRemoved = $null
+    try {
+        try {
+            $powershellSha256 = (Get-FileHash -LiteralPath $powershell51 -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+            $nativeProcess = Start-CvrNativeJobProcess -Role 'fixture-helper' -FilePath $powershell51 -ArgumentList $arguments -WorkingDirectory ([IO.Path]::GetTempPath()) -ExpectedSha256 $powershellSha256 -DeadlineWatch $watch -DeadlineMilliseconds 15000 -CleanupTimeoutMilliseconds 5000
+            try {
+                $null = Complete-CvrNativeJobProcess -NativeProcess $nativeProcess -OperationTimeoutMilliseconds 2000
+            } catch {
+                $waitException = $_.Exception
+            }
+        } catch {
+            if ($null -eq $waitException) { $waitException = $_.Exception }
+        }
+    } finally {
+        if ($nativeProcess) {
+            try {
+                $cleanup = Stop-CvrNativeProcessTree -NativeProcess $nativeProcess
+                $cleanupConfirmed = [bool]$cleanup.confirmed
+                if (-not $cleanupConfirmed) { $script:preflightChildTreeStopUnconfirmed = $true }
+            } catch {
+                $cleanupException = $_.Exception
+                $script:preflightChildTreeStopUnconfirmed = $true
+            }
+        } elseif ($waitException -is [Stcvrc.CvrNativeProcessException] -and -not [bool]$waitException.TreeStopped) {
+            $script:preflightChildTreeStopUnconfirmed = $true
+        }
+        $watch.Stop()
+
+        $timedOut = ($waitException -is [Stcvrc.CvrNativeProcessException] -and [bool]$waitException.TimedOut)
+        $waitReason = 'unknown'
+        if ($waitException -is [Stcvrc.CvrNativeProcessException] -and
+            $waitException.Reason -in @('operation-timeout','tree-stop-unconfirmed','job-query','process-exit','identity-mismatch','deadline-expired','launch-failed')) {
+            $waitReason = [string]$waitException.Reason
+        }
+        $cleanupResult = if ($cleanup) { $cleanup.result } else { $null }
+        $rootExited = if ($cleanupResult) { [bool]$cleanupResult.RootExited } else { $false }
+        $activeProcesses = if ($cleanupResult) { [string]$cleanupResult.ActiveProcesses } else { 'unknown' }
+
+        if ($timedOut -and $cleanupConfirmed) {
+            try {
+                $directoriesAfter = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'preflight-idle-*' -ErrorAction Stop | ForEach-Object { $_.FullName })
+                $newDirectories = @($directoriesAfter | Where-Object { $directoriesBefore -notcontains $_ })
+                if ($newDirectories.Count -eq 1) {
+                    $directory = [IO.Path]::GetFullPath([string]$newDirectories[0])
+                    $rootPrefix = $localRoot.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+                    if ($directory.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase) -and
+                        [IO.Path]::GetFileName($directory) -match '^preflight-idle-[0-9a-f]{32}$') {
+                        $null = Assert-CvrIdleCaptureAcl -Path $directory -Directory
+                        $resultPath = Join-Path $directory 'result.json'
+                        $resultPresent = Test-Path -LiteralPath $resultPath -PathType Leaf
+                        $empty = @(Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop).Count -eq 0
+                        if ($resultPresent) {
+                            $preflightOutputState = 'result-present'
+                        } elseif (-not $empty) {
+                            $preflightOutputState = 'unexpected-content'
+                        } else {
+                            Remove-Item -LiteralPath $directory -Force -ErrorAction Stop
+                            $directoryRemoved = -not (Test-Path -LiteralPath $directory)
+                            $preflightOutputState = if ($directoryRemoved) { 'empty-removed' } else { 'empty-remove-failed' }
+                        }
+                    } else {
+                        $preflightOutputState = 'directory-identity-mismatch'
+                    }
+                } elseif ($newDirectories.Count -eq 0) {
+                    $preflightOutputState = 'missing'
+                    $resultPresent = $false
+                    $directoryRemoved = $false
+                } else {
+                    $preflightOutputState = 'multiple'
+                }
+            } catch {
+                $preflightOutputState = 'inspection-failed'
+                $resultPresent = $null
+                $directoryRemoved = $false
+            }
+        } else {
+            $preflightOutputState = if ($cleanupConfirmed) { 'timeout-not-confirmed' } else { 'tree-stop-unconfirmed' }
+        }
+
+        $timeoutLine = 'STCVRC_PREFLIGHT_CHILD_TIMEOUT case=preflight-parent-deadline phase=child-wait elapsed_ms={0} reason={1} timedOut={2}' -f $watch.ElapsedMilliseconds,$waitReason,$timedOut.ToString().ToLowerInvariant()
+        $cleanupLine = 'STCVRC_PREFLIGHT_CHILD_CLEANUP case=preflight-parent-deadline tree_stopped={0} root_exited={1} active_processes={2} preflight_dir={3} result_present={4} directory_removed={5}' -f
+            $cleanupConfirmed.ToString().ToLowerInvariant(),$rootExited.ToString().ToLowerInvariant(),$activeProcesses,$preflightOutputState,
+            $(if ($null -eq $resultPresent) { 'unknown' } else { $resultPresent.ToString().ToLowerInvariant() }),
+            $(if ($null -eq $directoryRemoved) { 'unknown' } else { $directoryRemoved.ToString().ToLowerInvariant() })
+        if ($DiagnosticSink) {
+            $DiagnosticSink.Add($timeoutLine)
+            $DiagnosticSink.Add($cleanupLine)
+        }
+        Write-Host $timeoutLine
+        Write-Host $cleanupLine
+        if ($cleanupException) { $waitException = $cleanupException }
+    }
+    return [PSCustomObject]@{
+        WaitException = $waitException
+        CleanupConfirmed = [bool]$cleanupConfirmed
+        PreflightOutputState = $preflightOutputState
+        ResultPresent = $resultPresent
+        DirectoryRemoved = $directoryRemoved
+    }
+}
+
 function Invoke-CaptureOperatorTestCommand(
     [string]$BootstrapPath,
     [string]$OperatorPath,
@@ -666,6 +796,7 @@ $originalProgramFiles = $env:ProgramFiles
 $legacyFixture = $null
 $runtimeProbeProcesses = [Collections.Generic.List[System.Diagnostics.Process]]::new()
 $runtimeProbeStopPaths = @()
+$script:preflightChildTreeStopUnconfirmed = $false
 try {
     New-PreflightTestDirectory $fixtureRoot
     $env:APPDATA = Join-Path $fixtureRoot 'appdata'
@@ -2610,27 +2741,30 @@ exit ([int]$operatorExitCode)
     Assert-PreflightTestSnapshot $snapshot $trackedPaths
 
     $parentTimeoutDirectoriesBefore = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'preflight-idle-*' -ErrorAction Stop).Count
-    $parentTimeoutOutput = @()
-    $parentTimeoutFailure = $null
-    try {
-        $parentTimeoutOutput = @(
-            Invoke-PreflightTestCommand -ScriptPath $scriptPath -PlanPath $plan.PlanPath -PlanSha256 $plan.PlanSha256 -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -TimeoutSeconds 30 -SyntheticDelaySeconds 10 -HostDeadlineSeconds 2 -CaseName 'preflight-parent-deadline' 6>&1
-        )
-    } catch {
-        $parentTimeoutFailure = [string]$_.Exception.Message
-    }
-    $parentTimeoutLines = @($parentTimeoutOutput | ForEach-Object {
-        if ($_ -is [System.Management.Automation.InformationRecord]) { [string]$_.MessageData } else { [string]$_ }
-    })
-    $parentTimeoutDiagnostic = [string]::Join(' ', $parentTimeoutLines)
+    $parentTimeoutDiagnostics = [Collections.Generic.List[string]]::new()
+    $parentTimeout = Invoke-PreflightParentTimeoutJob -ScriptPath $scriptPath -PlanPath $plan.PlanPath -PlanSha256 $plan.PlanSha256 -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -DiagnosticSink $parentTimeoutDiagnostics
+    $parentTimeoutDiagnostic = [string]::Join(' ', $parentTimeoutDiagnostics.ToArray())
     $parentTimeoutDirectoriesAfter = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'preflight-idle-*' -ErrorAction Stop).Count
-    Assert-PreflightTest (
-        $parentTimeoutFailure -ceq 'Preflight command exceeded the bounded test deadline.' -and
-        $parentTimeoutDiagnostic -match '(?s)STCVRC_PREFLIGHT_CHILD_TIMEOUT case=preflight-parent-deadline phase=child-wait elapsed_ms=[0-9]+.*STCVRC_PREFLIGHT_CHILD_CLEANUP case=preflight-parent-deadline stopped=true stdin_task=n/a stdout_task=true stderr_task=true' -and
+    $parentTimeoutWaitPass = (
+        $parentTimeout.WaitException -is [Stcvrc.CvrNativeProcessException] -and
+        $parentTimeout.WaitException.Reason -ceq 'operation-timeout' -and
+        [bool]$parentTimeout.WaitException.TimedOut
+    )
+    Write-Host ('STCVRC_PREFLIGHT_TIMEOUT_CHECK case=preflight-parent-deadline check=bounded-wait result={0}' -f $(if ($parentTimeoutWaitPass) { 'PASS' } else { 'FAIL' }))
+    Assert-PreflightTest $parentTimeoutWaitPass 'Parent deadline did not produce the expected bounded process-tree timeout.'
+    $parentTimeoutCleanupPass = $parentTimeoutDiagnostic -match 'STCVRC_PREFLIGHT_CHILD_CLEANUP case=preflight-parent-deadline tree_stopped=true root_exited=true active_processes=0'
+    Write-Host ('STCVRC_PREFLIGHT_TIMEOUT_CHECK case=preflight-parent-deadline check=tree-closure result={0}' -f $(if ($parentTimeoutCleanupPass) { 'PASS' } else { 'FAIL' }))
+    Assert-PreflightTest $parentTimeoutCleanupPass 'Parent timeout did not prove Job Object tree closure.'
+    $parentTimeoutOutputPass = (
+        $parentTimeout.PreflightOutputState -ceq 'empty-removed' -and
+        ($parentTimeout.ResultPresent -is [bool] -and -not [bool]$parentTimeout.ResultPresent) -and
+        [bool]$parentTimeout.DirectoryRemoved -and
         $parentTimeoutDirectoriesAfter -eq $parentTimeoutDirectoriesBefore
-    ) 'Bounded parent timeout did not identify its phase and prove child/output cleanup.'
+    )
+    Write-Host ('STCVRC_PREFLIGHT_TIMEOUT_CHECK case=preflight-parent-deadline check=no-output-cleanup result={0}' -f $(if ($parentTimeoutOutputPass) { 'PASS' } else { 'FAIL' }))
+    Assert-PreflightTest $parentTimeoutOutputPass 'Parent timeout left a receipt or synthetic output directory.'
     Assert-PreflightTestSnapshot $snapshot $trackedPaths
-    Write-Host 'STCVRC_PREFLIGHT_TIMEOUT_FIXTURE result=PASS case=preflight-parent-deadline stopped=true outputs=unchanged'
+    Write-Host 'STCVRC_PREFLIGHT_TIMEOUT_FIXTURE result=PASS case=preflight-parent-deadline treeStopped=true outputs=unchanged'
 
     # Issue 124: exercise the public staged transaction with real Capture, Plan, and Preflight receipts.
     $operatorPreflightReceiptPath = Join-Path (Join-Path $localRoot ('preflight-idle-' + [string]$validOperatorResult.receiptId)) 'result.json'
@@ -3773,17 +3907,18 @@ exit ([int]$operatorExitCode)
         }
     } finally {
         try {
-            if ($legacyFixture) { Remove-CvrSyntheticLegacyPreimage -Fixture $legacyFixture }
-        } finally {
-            try {
+            if ($script:preflightChildTreeStopUnconfirmed) {
+                Write-Host 'STCVRC_PREFLIGHT_CHILD_CLEANUP fixture_state=preserved reason=tree-stop-unconfirmed'
+            } else {
+                if ($legacyFixture) { Remove-CvrSyntheticLegacyPreimage -Fixture $legacyFixture }
                 if (Test-Path -LiteralPath $fixtureRoot -PathType Container) {
                     Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction Stop
                 }
-            } finally {
-                $env:APPDATA = $originalAppData
-                $env:ProgramData = $originalProgramData
-                $env:ProgramFiles = $originalProgramFiles
             }
+        } finally {
+            $env:APPDATA = $originalAppData
+            $env:ProgramData = $originalProgramData
+            $env:ProgramFiles = $originalProgramFiles
         }
     }
 }
