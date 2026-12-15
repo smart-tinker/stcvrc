@@ -1369,11 +1369,21 @@ function Get-CvrIdleHostExerciseProcessIdentity {
         [Parameter(Mandatory)][DateTime]$LaunchStartedUtc,
         [Parameter(Mandatory)][string]$ExpectedOwnerSid
     )
-    $jobSnapshot = Get-CvrNativeJobProcessIdSnapshot -NativeProcess $NativeProcess
-    if (-not $jobSnapshot.Complete -or -not $jobSnapshot.Stable -or $jobSnapshot.RootExited -or
-        [uint64]$jobSnapshot.RootProcessId -eq 0 -or
-        @($jobSnapshot.ProcessIds).Count -ne 1 -or
-        [uint64]$jobSnapshot.ProcessIds[0] -ne [uint64]$jobSnapshot.RootProcessId) {
+    $identityWatch = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $jobSnapshot = Get-CvrNativeJobProcessIdSnapshot -NativeProcess $NativeProcess
+        $jobIdentityValid = $jobSnapshot.Complete -and $jobSnapshot.Stable -and -not $jobSnapshot.RootExited -and
+            [uint64]$jobSnapshot.RootProcessId -ne 0 -and @($jobSnapshot.ProcessIds).Count -eq 1 -and
+            [uint64]$jobSnapshot.ProcessIds[0] -eq [uint64]$jobSnapshot.RootProcessId
+        if ($jobIdentityValid) { break }
+        if ($jobSnapshot.RootExited -or $identityWatch.ElapsedMilliseconds -ge 1500 -or
+            ($jobSnapshot.FailureReason -notin @('race','incomplete') -and -not ($jobSnapshot.Complete -and $jobSnapshot.Stable))) { break }
+        Start-Sleep -Milliseconds 50
+    } while ($true)
+    $identityWatch.Stop()
+    if (-not $jobIdentityValid) {
+        $reason = if ([string]$jobSnapshot.FailureReason -cin @('none','job-query','root-exited','race','incomplete','root-missing','invalid','unknown')) { [string]$jobSnapshot.FailureReason } else { 'unknown' }
+        Write-Host ('STCVRC_HOST_JOB_IDENTITY_FAILURE reason={0} complete={1} stable={2} rootExited={3} members={4} elapsed_ms={5}' -f $reason,[bool]$jobSnapshot.Complete,[bool]$jobSnapshot.Stable,[bool]$jobSnapshot.RootExited,@($jobSnapshot.ProcessIds).Count,$identityWatch.ElapsedMilliseconds)
         throw 'Host exercise process job identity is ambiguous.'
     }
     $processId = [int]$jobSnapshot.RootProcessId

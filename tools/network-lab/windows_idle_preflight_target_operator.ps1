@@ -474,6 +474,7 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
             param($context,$actionResult)
             $restoreChallenge = $recoveryChallenge
             $restoreRuntimeLists = $runtimeLists
+            $restoreTrafficSummary = $recoveryTrafficSummary
             $progressState.RestoreStep = 'restore-initialize-runtime'
             $null = Initialize-CvrIdleTargetRuntime -Context $context -ExpectedCandidateGuiSha256 $candidateGuiSha -ExpectedCandidateServiceExeSha256 $candidateServiceExeSha -NativeFailures $runtimeLists.NativeFailures -NativeIntervals $runtimeLists.NativeIntervals -PhaseBoundaries $runtimeLists.PhaseBoundaries
             $capture = $context.Capture
@@ -580,7 +581,7 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
                         $recoveryStartedUtc = [DateTime]::UtcNow
                         $recoveryVerification = Invoke-CvrIdleHostCoreExercise -Context $context -Phase recovery -Challenge $restoreChallenge -NativeIntervals $restoreRuntimeLists.NativeIntervals -PhaseBoundaries $restoreRuntimeLists.PhaseBoundaries
                         $recoveryCompletedUtc = [DateTime]::UtcNow
-                        $recoveryTrafficSummary.value = Assert-CvrIdleCoreExerciseReceipt -Verification $recoveryVerification -Context $context -Phase recovery -Challenge $restoreChallenge -StartedUtc $recoveryStartedUtc -CompletedUtc $recoveryCompletedUtc
+                        $restoreTrafficSummary.value = Assert-CvrIdleCoreExerciseReceipt -Verification $recoveryVerification -Context $context -Phase recovery -Challenge $restoreChallenge -StartedUtc $recoveryStartedUtc -CompletedUtc $recoveryCompletedUtc
                     } catch {
                         $recoveryErrorRecord = $_
                         $recoveryException = $recoveryErrorRecord.Exception.GetBaseException()
