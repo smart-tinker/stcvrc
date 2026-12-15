@@ -320,7 +320,8 @@ function Assert-CvrRuntimeProbeProcess {
         }
         $identityStage = 'query'
         try {
-            $rows = @(Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $([int]$Expected.processId)" -Property @('Name','ExecutablePath','ProcessId','ParentProcessId') -ErrorAction Stop)
+            $rows = @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop |
+                Where-Object { [long]$_.ProcessId -eq [long]$Expected.processId })
         } catch {
             $queryError = $_
             Stop-CvrRuntimeProbe 'process-identity'

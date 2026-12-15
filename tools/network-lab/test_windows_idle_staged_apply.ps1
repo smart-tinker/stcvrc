@@ -184,7 +184,11 @@ try {
     $imageRefused = $false
     try {
         & {
-            function Get-CimInstance { [PSCustomObject]@{ Name='other.exe'; ExecutablePath=$imagePath } }
+            function Get-CimInstance {
+                if ($args -contains '-Filter' -or $args -contains '-Property') { throw 'unexpected-process-projection' }
+                [PSCustomObject]@{ ProcessId=[int]2; Name='fixture.exe'; ExecutablePath=$imagePath }
+                [PSCustomObject]@{ ProcessId=[int]1; Name='other.exe'; ExecutablePath=$imagePath }
+            }
             Assert-CvrRuntimeProbeProcess -Expected $diagnosticExpected -CanonicalPath $imagePath -ExpectedOwnerSid 'S-1-0-0' -IdentityTrace
         } 6>&1 | ForEach-Object { $imageDiagnostic.Add([string]$_) }
     } catch { $imageRefused = $_.Exception.Message -ceq 'CVR_RUNTIME_PROBE:process-identity' }
@@ -193,6 +197,51 @@ try {
         $imageDiagnostic[1] -notmatch '^STCVRC_HOST_IDENTITY_DIAGNOSTIC stage=image category=probe status=unknown nativeCode=unknown hresult=(?:unknown|[0-9A-F]{8})$' -or
         ($imageDiagnostic -join ' ').Contains($imagePath)) { throw 'identity-image-diagnostic-redaction' }
     Write-Host 'STCVRC_CASE issue=135 case=identity-image-diagnostic result=PASS cases=6 redacted=True'
+
+    $phase = 'full-process-snapshot-identity'
+    $self = [Diagnostics.Process]::GetCurrentProcess()
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $selfPath = [IO.Path]::GetFullPath($self.MainModule.FileName)
+    $hadSelfHandle = $script:cvrRuntimeProbeTargetHandles.ContainsKey($selfPath)
+    try {
+        $selfExpected = [PSCustomObject]@{
+            processId=[int]$self.Id; imagePath=$selfPath; imageName=[IO.Path]::GetFileName($selfPath)
+            sha256=(Get-FileHash -LiteralPath $selfPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+            aclSha256=(Get-CvrRuntimeProbeAclSha -Path $selfPath)
+        }
+        $selfEvidence = Assert-CvrRuntimeProbeProcess -Expected $selfExpected -CanonicalPath $selfPath -ExpectedOwnerSid $identity.User.Value
+        if ($selfEvidence.ProcessId -ne $self.Id -or $selfEvidence.ImagePath -cne $selfPath -or
+            $selfEvidence.Sha256 -cne $selfExpected.sha256 -or $selfEvidence.AclSha256 -cne $selfExpected.aclSha256 -or
+            $selfEvidence.OwnerSid -cne $identity.User.Value) { throw 'full-process-snapshot-identity' }
+    } finally {
+        if (-not $hadSelfHandle -and $script:cvrRuntimeProbeTargetHandles.ContainsKey($selfPath)) {
+            $script:cvrRuntimeProbeTargetHandles[$selfPath].Dispose()
+            $script:cvrRuntimeProbeTargetHandles.Remove($selfPath)
+        }
+        $identity.Dispose()
+        $self.Dispose()
+    }
+    foreach ($copies in @(0,2)) {
+        $selectionLines = [Collections.Generic.List[string]]::new()
+        $selectionRefused = $false
+        try {
+            & {
+                function Get-CimInstance {
+                    if ($args -contains '-Filter' -or $args -contains '-Property') { throw 'unexpected-process-projection' }
+                    [PSCustomObject]@{ ProcessId=[int]2; Name='fixture.exe'; ExecutablePath=$diagnosticPath }
+                    for ($i=0; $i -lt $copies; $i++) {
+                        [PSCustomObject]@{ ProcessId=[int]1; Name='fixture.exe'; ExecutablePath=$diagnosticPath }
+                    }
+                }
+                Assert-CvrRuntimeProbeProcess -Expected $diagnosticExpected -CanonicalPath $diagnosticPath -ExpectedOwnerSid 'S-1-0-0' -IdentityTrace
+            } 6>&1 | ForEach-Object { $selectionLines.Add([string]$_) }
+        } catch { $selectionRefused = $_.Exception.Message -ceq 'CVR_RUNTIME_PROBE:process-identity' }
+        if (-not $selectionRefused -or $selectionLines.Count -ne 2 -or
+            $selectionLines[0] -cne 'STCVRC_HOST_IMAGE_EVIDENCE countMatches=False nameMatches=False pathPresent=False pathChecked=False pathMatches=False') {
+            throw 'full-process-snapshot-count-refusal'
+        }
+    }
+    Write-Host 'STCVRC_CASE issue=135 case=full-process-snapshot result=PASS self=True missingRefused=True duplicateRefused=True'
 
     $phase = 'job-identity-guard'
     $snapshotGuard = [PSCustomObject]@{
