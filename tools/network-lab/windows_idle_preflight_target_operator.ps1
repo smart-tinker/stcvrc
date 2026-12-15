@@ -472,6 +472,8 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
         }.GetNewClosure()
         RestoreScript = {
             param($context,$actionResult)
+            $restoreChallenge = $recoveryChallenge
+            $restoreRuntimeLists = $runtimeLists
             $progressState.RestoreStep = 'restore-initialize-runtime'
             $null = Initialize-CvrIdleTargetRuntime -Context $context -ExpectedCandidateGuiSha256 $candidateGuiSha -ExpectedCandidateServiceExeSha256 $candidateServiceExeSha -NativeFailures $runtimeLists.NativeFailures -NativeIntervals $runtimeLists.NativeIntervals -PhaseBoundaries $runtimeLists.PhaseBoundaries
             $capture = $context.Capture
@@ -576,9 +578,9 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
                             recoveryServiceCorePreimagePath = [string]$capture.corePair.service.backup
                         }
                         $recoveryStartedUtc = [DateTime]::UtcNow
-                        $recoveryVerification = Invoke-CvrIdleHostCoreExercise -Context $context -Phase recovery -Challenge $recoveryChallenge -NativeIntervals $runtimeLists.NativeIntervals -PhaseBoundaries $runtimeLists.PhaseBoundaries
+                        $recoveryVerification = Invoke-CvrIdleHostCoreExercise -Context $context -Phase recovery -Challenge $restoreChallenge -NativeIntervals $restoreRuntimeLists.NativeIntervals -PhaseBoundaries $restoreRuntimeLists.PhaseBoundaries
                         $recoveryCompletedUtc = [DateTime]::UtcNow
-                        $recoveryTrafficSummary.value = Assert-CvrIdleCoreExerciseReceipt -Verification $recoveryVerification -Context $context -Phase recovery -Challenge $recoveryChallenge -StartedUtc $recoveryStartedUtc -CompletedUtc $recoveryCompletedUtc
+                        $recoveryTrafficSummary.value = Assert-CvrIdleCoreExerciseReceipt -Verification $recoveryVerification -Context $context -Phase recovery -Challenge $restoreChallenge -StartedUtc $recoveryStartedUtc -CompletedUtc $recoveryCompletedUtc
                     } catch {
                         $recoveryErrorRecord = $_
                         $recoveryException = $recoveryErrorRecord.Exception.GetBaseException()
@@ -591,10 +593,12 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
                             if ($candidateCommand -match '^[A-Za-z][A-Za-z0-9-]{0,63}$') { $commandName = $candidateCommand }
                         }
                         $parameterName = 'unknown'
-                        $parameterProperty = $recoveryException.PSObject.Properties['ParameterName']
-                        if ($parameterProperty -and $parameterProperty.Value -is [string]) {
-                            $candidateParameter = [string]$parameterProperty.Value
-                            if ($candidateParameter -match '^[A-Za-z][A-Za-z0-9]{0,63}$') { $parameterName = $candidateParameter }
+                        for ($bindingError = $recoveryErrorRecord.Exception; $null -ne $bindingError; $bindingError = $bindingError.InnerException) {
+                            $parameterProperty = $bindingError.PSObject.Properties['ParameterName']
+                            if ($parameterProperty -and $parameterProperty.Value -is [string]) {
+                                $candidateParameter = [string]$parameterProperty.Value
+                                if ($candidateParameter -cin @('Context','Phase','Challenge','NativeIntervals','PhaseBoundaries')) { $parameterName = $candidateParameter; break }
+                            }
                         }
                         $callsiteFunction = 'unknown'
                         $callsiteFile = 'unknown'

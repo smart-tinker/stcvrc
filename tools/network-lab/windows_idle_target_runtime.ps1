@@ -1541,6 +1541,7 @@ function Invoke-CvrIdleHostCoreExercise {
     $receipt = $null
     $stopFailure = $null
     $failure = $null
+    $hostExerciseStep = 'stage-binding'
     $coreStopped = $true
     $serverStopped = $true
     $listenersReleased = $false
@@ -1554,6 +1555,7 @@ function Invoke-CvrIdleHostCoreExercise {
             $manifestSha -notmatch '^[0-9a-f]{64}$') {
             throw 'Host exercise stage manifest pin changed.'
         }
+        $hostExerciseStep = 'core-precheck'
         $manifestPath = Join-Path $stageRoot 'source-manifest.json'
         $manifest = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($manifestPath, [Text.UTF8Encoding]::new($false,$true))) -ErrorAction Stop
         $coreManifestEntries = @($manifest.files | Where-Object { [string]$_.path -ceq 'payload/verge-mihomo.exe' })
@@ -1593,6 +1595,7 @@ function Invoke-CvrIdleHostCoreExercise {
         $null = Set-CvrIdleCaptureAcl -Path $workDirectory -Directory
         $null = Assert-CvrIdleCaptureAcl -Path $workDirectory -Directory
 
+        $hostExerciseStep = 'fixture-setup'
         $usedPorts = [Collections.Generic.HashSet[int]]::new()
         $mixedPort = Get-CvrIdleHostExercisePort -UsedPorts $usedPorts -Transport tcp
         $dnsPort = Get-CvrIdleHostExercisePort -UsedPorts $usedPorts -Transport udp
@@ -1726,7 +1729,9 @@ exit $exitCode
             $serverStopped = $_.Exception -is [Stcvrc.CvrNativeProcessException] -and [bool]$_.Exception.TreeStopped
             throw
         }
+        $hostExerciseStep = 'server-identity'
         $serverProcess = Get-CvrIdleHostExerciseProcessIdentity -NativeProcess $serverNative -Path $powershellPath -Sha256 $powershellSha -LaunchStartedUtc $serverStartedUtc -ExpectedOwnerSid ([string]$owner.Sid)
+        $hostExerciseStep = 'server-ready'
         $serverDeadline = [DateTime]::UtcNow.AddSeconds(10)
         while ([DateTime]::UtcNow -lt $serverDeadline) {
             if (Test-Path -LiteralPath $readyPath -PathType Leaf) { break }
@@ -1736,12 +1741,15 @@ exit $exitCode
             [IO.File]::ReadAllText($readyPath,[Text.Encoding]::ASCII) -cne ('READY:' + $challenge)) {
             throw 'Host exercise HTTP listener did not reach ready state.'
         }
+        $hostExerciseStep = 'server-listener'
         $serverListener = Assert-CvrRuntimeProbeListener -Transport 'tcp' -Address '127.0.0.1' -Port $serverPort -ExpectedProcessId ([int]$serverProcess.processId)
         if ([int]$serverListener.OwnerProcessId -ne [int]$serverProcess.processId) { throw 'Host exercise listener is not owned by its bounded server process.' }
 
+        $hostExerciseStep = 'core-precheck'
         $existingCores = @(Get-CvrRuntimeProcessSnapshot | Where-Object { [string]$_.Name -match '^(?i:verge-mihomo|verge-mihomo-alpha)\.exe$' })
         if ($existingCores.Count -ne 0) { throw 'Host exercise refused an existing CVR core process.' }
         $coreShaBefore = (Get-FileHash -LiteralPath $corePath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+        $hostExerciseStep = 'core-start'
         $coreStartedUtc = [DateTime]::UtcNow
         $coreDeadlineWatch = [Diagnostics.Stopwatch]::StartNew()
         try {
@@ -1751,6 +1759,7 @@ exit $exitCode
             $coreStopped = $_.Exception -is [Stcvrc.CvrNativeProcessException] -and [bool]$_.Exception.TreeStopped
             throw
         }
+        $hostExerciseStep = 'core-identity'
         $coreProcess = Get-CvrIdleHostExerciseProcessIdentity -NativeProcess $coreNative -Path $corePath -Sha256 $coreSha -LaunchStartedUtc $coreStartedUtc -ExpectedOwnerSid ([string]$owner.Sid)
 
         $dnsProbe = [PSCustomObject]@{
@@ -1763,10 +1772,14 @@ exit $exitCode
             expectedStatus = 200; expectedBodySha256 = $bodySha; timeoutMs = 10000
         }
         $probeStartedUtc = [DateTime]::UtcNow
+        $hostExerciseStep = 'dns-probe'
         $dnsEvidence = Invoke-CvrRuntimeProbeDns -Probe $dnsProbe -CoreProcessId ([int]$coreProcess.processId)
+        $hostExerciseStep = 'http-probe'
         $httpEvidence = Invoke-CvrRuntimeProbeHttp -Probe $httpProbe -CoreProcessId ([int]$coreProcess.processId) -Challenge $challenge
+        $hostExerciseStep = 'server-complete'
         $serverCompletion = Complete-CvrNativeJobProcess -NativeProcess $serverNative -OperationTimeoutMilliseconds 5000
         $probeCompletedUtc = [DateTime]::UtcNow
+        $hostExerciseStep = 'core-recheck'
         $coreAfter = Get-CvrIdleHostExerciseProcessIdentity -NativeProcess $coreNative -Path $corePath -Sha256 $coreSha -LaunchStartedUtc $coreStartedUtc -ExpectedOwnerSid ([string]$owner.Sid)
         if ($coreAfter.processId -ne $coreProcess.processId -or
             $coreAfter.startTimeUtc -ne $coreProcess.startTimeUtc -or
@@ -1774,6 +1787,7 @@ exit $exitCode
             (Get-Acl -LiteralPath $corePath -ErrorAction Stop).Sddl -cne $originalCoreSddl) {
             throw 'Host exercise core identity changed during loopback traffic.'
         }
+        $hostExerciseStep = 'receipt'
         $receipt = [PSCustomObject]@{
             schemaVersion = 1
             status = 'PASS'
@@ -1789,7 +1803,18 @@ exit $exitCode
             )
         }
     } catch {
-        $failure = $_.Exception.GetBaseException()
+        $hostFailureRecord = $_
+        $failure = $hostFailureRecord.Exception.GetBaseException()
+        $failureRole = 'unknown'
+        $failureLine = 0
+        $failureFile = [IO.Path]::GetFileName([string]$hostFailureRecord.InvocationInfo.ScriptName)
+        if ($failureFile -cin @('windows_idle_target_runtime.ps1','windows_idle_runtime_probes.ps1','windows_native_waits.ps1')) {
+            $failureRole = $failureFile
+            $failureLine = [int]$hostFailureRecord.InvocationInfo.ScriptLineNumber
+        }
+        $failureType = $failure.GetType().Name
+        if ($failureType -notmatch '^[A-Za-z][A-Za-z0-9]{0,79}$') { $failureType = 'unknown' }
+        Write-Host ('STCVRC_HOST_EXERCISE_FAILURE phase={0} step={1} type={2} role={3} line={4}' -f $Phase,$hostExerciseStep,$failureType,$failureRole,$failureLine)
         if (Test-CvrNativeJobStopUnconfirmed -ErrorValue $failure) {
             $stopFailure = $failure
             Set-CvrRuntimeStopUnconfirmed
