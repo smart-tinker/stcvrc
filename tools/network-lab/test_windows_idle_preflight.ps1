@@ -150,6 +150,7 @@ function Invoke-PreflightTestCommand(
     [int]$TimeoutSeconds,
     [int]$SyntheticDelaySeconds = 0,
     [ValidateRange(1,45)][int]$HostDeadlineSeconds = 45,
+    [switch]$ExpectedHostTimeout,
     [ValidateSet(
         'capture-operator-valid',
         'capture-operator-valid-issue135',
@@ -180,6 +181,19 @@ function Invoke-PreflightTestCommand(
     if (($WriterMode -and $null -eq $Request) -or (-not $WriterMode -and $null -ne $Request)) {
         throw 'Writer mode and JSON request must be supplied together.'
     }
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $callDirectory = $null
+    $nativeProcess = $null
+    $waitException = $null
+    $cleanup = $null
+    $cleanupConfirmed = $true
+    $cleanupException = $null
+    $readinessMilliseconds = 0
+    $operationMilliseconds = 0
+    $runnerPhase = 'unknown'
+    $progressPath = $null
+    $childResult = $null
+    $runnerFailure = $null
     $requestBytes = $null
     if ($null -ne $Request) {
         $requestJson = ConvertTo-Json -InputObject $Request -Depth 16 -Compress -ErrorAction Stop
@@ -187,161 +201,220 @@ function Invoke-PreflightTestCommand(
         if ($requestBytes.Length -gt 1048576) { throw 'Synthetic writer request exceeded the input limit.' }
     }
 
-    $powershell51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $parts = @(
-        '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned',
-        '-File', (Quote-PreflightTestArgument $ScriptPath)
-    )
+    $targetPath = [IO.Path]::GetFullPath($ScriptPath)
+    if (-not (Test-Path -LiteralPath $targetPath -PathType Leaf)) { throw 'Synthetic command target is missing.' }
+    $targetItem = Get-Item -LiteralPath $targetPath -Force -ErrorAction Stop
+    if (($targetItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Synthetic command target is a reparse point.' }
+    $targetSha256 = (Get-FileHash -LiteralPath $targetPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+
+    $targetArguments = @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File',$targetPath)
     if ($null -ne $ScriptArguments) {
-        foreach ($argument in $ScriptArguments) {
-            $parts += Quote-PreflightTestArgument ([string]$argument)
-        }
+        foreach ($argument in $ScriptArguments) { $targetArguments += [string]$argument }
     } elseif ($WriterMode) {
-        $parts += @('-Mode', (Quote-PreflightTestArgument $WriterMode))
+        $targetArguments += @('-Mode',$WriterMode)
     } else {
-        $parts += @(
-            '-PlanPath', (Quote-PreflightTestArgument $PlanPath),
-            '-ExpectedPlanSha256', (Quote-PreflightTestArgument $PlanSha256),
-            '-ExpectedStageRoot', (Quote-PreflightTestArgument $StageRoot),
-            '-ExpectedPackageManifestSha256', (Quote-PreflightTestArgument $ManifestSha256),
-            '-TimeoutSeconds', [string]$TimeoutSeconds
+        $targetArguments += @(
+            '-PlanPath',$PlanPath,
+            '-ExpectedPlanSha256',$PlanSha256,
+            '-ExpectedStageRoot',$StageRoot,
+            '-ExpectedPackageManifestSha256',$ManifestSha256,
+            '-TimeoutSeconds',[string]$TimeoutSeconds
         )
-        if ($SyntheticDelaySeconds -gt 0) {
-            $parts += @('-SyntheticTestDelaySeconds', [string]$SyntheticDelaySeconds)
-        }
+        if ($SyntheticDelaySeconds -gt 0) { $targetArguments += @('-SyntheticTestDelaySeconds',[string]$SyntheticDelaySeconds) }
     }
 
+    $dispatcherSource = @'
+param([Parameter(Mandatory)][string]$EnvelopePath)
+$ErrorActionPreference = 'Stop'
+$utf8 = [Text.UTF8Encoding]::new($false,$true)
+$callDirectory = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($EnvelopePath))
+$resultPath = Join-Path $callDirectory 'result.json'
+$stdoutPath = Join-Path $callDirectory 'stdout.txt'
+$stderrPath = Join-Path $callDirectory 'stderr.txt'
+$progressPath = Join-Path $callDirectory 'phase.txt'
+$phase = 'runner-start'
+$process = $null
+$childStarted = $false
+$stdout = ''
+$stderr = ''
+$result = $null
+function Set-PreflightRunnerPhase([string]$Value) {
+    if ($Value -notin @('runner-start','envelope-read','target-identity','process-start','stdin-write','child-wait','output-drain','result-write')) {
+        throw 'Runner phase is invalid.'
+    }
+    $script:phase = $Value
+    [IO.File]::WriteAllText($progressPath,$Value,[Text.Encoding]::ASCII)
+}
+try {
+    Set-PreflightRunnerPhase 'envelope-read'
+    if (-not (Test-Path -LiteralPath $EnvelopePath -PathType Leaf) -or
+        (Get-Item -LiteralPath $EnvelopePath -Force -ErrorAction Stop).Length -gt 2097152) { throw 'Runner request is absent or too large.' }
+    $envelope = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($EnvelopePath,$utf8)) -ErrorAction Stop
+    if ($envelope.schemaVersion -ne 1 -or
+        [string]$envelope.callDirectory -cne $callDirectory -or
+        [string]$envelope.targetPath -notmatch '^[A-Za-z]:\\' -or
+        [string]$envelope.targetSha256 -notmatch '^[0-9a-f]{64}$' -or
+        [string]$envelope.powerShellPath -notmatch '^[A-Za-z]:\\' -or
+        [string]$envelope.powerShellSha256 -notmatch '^[0-9a-f]{64}$') { throw 'Runner request schema is invalid.' }
+    Set-PreflightRunnerPhase 'target-identity'
+    $target = Get-Item -LiteralPath ([string]$envelope.targetPath) -Force -ErrorAction Stop
+    $powershell = Get-Item -LiteralPath ([string]$envelope.powerShellPath) -Force -ErrorAction Stop
+    if (($target.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+        ($powershell.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+        (Get-FileHash -LiteralPath $target.FullName -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -cne [string]$envelope.targetSha256 -or
+        (Get-FileHash -LiteralPath $powershell.FullName -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -cne [string]$envelope.powerShellSha256) {
+        throw 'Runner target identity changed.'
+    }
+    $argumentList = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($value in @($envelope.targetArguments)) {
+        $argument = [string]$value
+        if ($argument.Contains('"')) { throw 'Runner argument is malformed.' }
+        $argumentList.Add('"' + $argument + '"')
+    }
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-    $startInfo.FileName = $powershell51
-    $startInfo.Arguments = $parts -join ' '
+    $startInfo.FileName = $powershell.FullName
+    $startInfo.Arguments = [string]::Join(' ',$argumentList.ToArray())
     $startInfo.WorkingDirectory = [IO.Path]::GetTempPath()
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
-    $startInfo.RedirectStandardInput = ($null -ne $requestBytes)
+    $startInfo.RedirectStandardInput = ($null -ne $envelope.requestBase64)
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
-    $startInfo.StandardOutputEncoding = [Text.UTF8Encoding]::new($false, $true)
-    $startInfo.StandardErrorEncoding = [Text.UTF8Encoding]::new($false, $true)
+    $startInfo.StandardOutputEncoding = $utf8
+    $startInfo.StandardErrorEncoding = $utf8
     $process = New-Object System.Diagnostics.Process
     $process.StartInfo = $startInfo
-    $started = $false
-    $stdinTask = $null
-    $stdoutTask = $null
-    $stderrTask = $null
-    $stopwatch = [Diagnostics.Stopwatch]::StartNew()
-    $phase = 'process-start'
-    $deadlineTimedOut = $false
-    try {
-        if (-not $process.Start()) { throw 'Preflight command did not start.' }
-        $started = $true
-        $deadline = [DateTime]::UtcNow.AddSeconds($HostDeadlineSeconds)
-        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-        $stderrTask = $process.StandardError.ReadToEndAsync()
-        if ($null -ne $requestBytes) {
-            $phase = 'stdin-write'
-            $stdinTask = $process.StandardInput.BaseStream.WriteAsync($requestBytes, 0, $requestBytes.Length)
-            $remaining = [int][Math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
-            if (-not $stdinTask.Wait($remaining)) {
-                $deadlineTimedOut = $true
-                throw 'Preflight request write exceeded the bounded test deadline.'
-            }
-            $stdinTask.GetAwaiter().GetResult()
-            $process.StandardInput.Close()
-        }
-        $phase = 'child-wait'
-        $remaining = [int][Math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
-        if (-not $process.WaitForExit($remaining)) {
-            $deadlineTimedOut = $true
-            throw 'Preflight command exceeded the bounded test deadline.'
-        }
-        $phase = 'output-drain'
-        $remaining = [int][Math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
-        if (-not $stdoutTask.Wait($remaining) -or -not $stderrTask.Wait($remaining)) {
-            $deadlineTimedOut = $true
-            throw 'Preflight output exceeded the bounded test deadline.'
-        }
-        $stdout = $stdoutTask.GetAwaiter().GetResult()
-        $stderr = $stderrTask.GetAwaiter().GetResult()
-        if ($stdout.Length -gt 4096 -or $stderr.Length -gt 4096) {
-            throw 'Preflight diagnostics exceeded the test output limit.'
-        }
-        $phase = 'output-parse'
-        $document = $null
-        if ($stdout -match '^\s*\{') {
-            try { $document = ConvertFrom-Json -InputObject $stdout -ErrorAction Stop } catch {}
-        }
-        return [PSCustomObject]@{ ExitCode = [int]$process.ExitCode; StdOut = $stdout; StdErr = $stderr; Document = $document }
-    } finally {
-        $stopped = $false
-        $stdinCompleted = 'n/a'
-        $stdoutCompleted = 'n/a'
-        $stderrCompleted = 'n/a'
-        if ($started) {
-            if (-not $process.HasExited) {
-                try { $process.Kill(); $null = $process.WaitForExit(5000) } catch {}
-            }
-            foreach ($task in @($stdinTask, $stdoutTask, $stderrTask)) {
-                if ($task -and -not $task.IsCompleted) {
-                    try { $null = $task.Wait(5000) } catch {}
-                }
-            }
-            $stopped = [bool]$process.HasExited
-            if ($stdinTask) { $stdinCompleted = ([bool]$stdinTask.IsCompleted).ToString().ToLowerInvariant() }
-            if ($stdoutTask) { $stdoutCompleted = ([bool]$stdoutTask.IsCompleted).ToString().ToLowerInvariant() }
-            if ($stderrTask) { $stderrCompleted = ([bool]$stderrTask.IsCompleted).ToString().ToLowerInvariant() }
-            if ($deadlineTimedOut) {
-                Write-Host ('STCVRC_PREFLIGHT_CHILD_TIMEOUT case={0} phase={1} elapsed_ms={2}' -f $CaseName,$phase,$stopwatch.ElapsedMilliseconds)
-                Write-Host ('STCVRC_PREFLIGHT_CHILD_CLEANUP case={0} stopped={1} stdin_task={2} stdout_task={3} stderr_task={4}' -f $CaseName,$stopped.ToString().ToLowerInvariant(),$stdinCompleted,$stdoutCompleted,$stderrCompleted)
-            }
-        }
-        $stopUnconfirmed = $started -and -not $stopped
-        $process.Dispose()
-        if ($stopUnconfirmed) { throw 'Preflight command stop could not be proven.' }
+    Set-PreflightRunnerPhase 'process-start'
+    if (-not $process.Start()) { throw 'Target process did not start.' }
+    $childStarted = $true
+    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+    $stderrTask = $process.StandardError.ReadToEndAsync()
+    if ($null -ne $envelope.requestBase64) {
+        Set-PreflightRunnerPhase 'stdin-write'
+        $requestBytes = [Convert]::FromBase64String([string]$envelope.requestBase64)
+        if ($requestBytes.Length -gt 1048576) { throw 'Runner input exceeded its limit.' }
+        $process.StandardInput.BaseStream.Write($requestBytes,0,$requestBytes.Length)
+        $process.StandardInput.Flush()
+        $process.StandardInput.Close()
     }
+    Set-PreflightRunnerPhase 'child-wait'
+    # The shared outer job bounds this wait and proves closure for the entire child tree.
+    $process.WaitForExit()
+    Set-PreflightRunnerPhase 'output-drain'
+    $stdout = $stdoutTask.GetAwaiter().GetResult()
+    $stderr = $stderrTask.GetAwaiter().GetResult()
+    if ($stdout.Length -gt 4096 -or $stderr.Length -gt 4096) { throw 'Target output exceeded its limit.' }
+    [IO.File]::WriteAllText($stdoutPath,$stdout,$utf8)
+    [IO.File]::WriteAllText($stderrPath,$stderr,$utf8)
+    $result = [ordered]@{
+        schemaVersion = 1
+        completed = $true
+        phase = 'output-drain'
+        failureType = 'none'
+        failureLine = 0
+        exitCode = [int]$process.ExitCode
+        stdoutLength = [int]$stdout.Length
+        stderrLength = [int]$stderr.Length
+    }
+} catch {
+    $failureType = $_.Exception.GetType().Name
+    if ($failureType -notmatch '^[A-Za-z][A-Za-z0-9.]{0,63}$') { $failureType = 'unknown' }
+    $failureLine = 0
+    if ($_.InvocationInfo.ScriptLineNumber -is [int] -and $_.InvocationInfo.ScriptLineNumber -gt 0) { $failureLine = [int]$_.InvocationInfo.ScriptLineNumber }
+    $safePhase = if ($phase -in @('runner-start','envelope-read','target-identity','process-start','stdin-write','child-wait','output-drain','result-write')) { [string]$phase } else { 'runner-start' }
+    $result = [ordered]@{
+        schemaVersion = 1
+        completed = $false
+        phase = $safePhase
+        failureType = $failureType
+        failureLine = $failureLine
+        exitCode = $null
+        stdoutLength = 0
+        stderrLength = 0
+    }
+} finally {
+    if ($process) { $process.Dispose() }
 }
+Set-PreflightRunnerPhase 'result-write'
+[IO.File]::WriteAllText($resultPath,(ConvertTo-Json -InputObject $result -Depth 5 -Compress -ErrorAction Stop),$utf8)
+exit 0
+'@
 
-function Invoke-PreflightParentTimeoutJob(
-    [string]$ScriptPath,
-    [string]$PlanPath,
-    [string]$PlanSha256,
-    [string]$StageRoot,
-    [string]$ManifestSha256,
-    [AllowEmptyCollection()][Collections.Generic.List[string]]$DiagnosticSink
-) {
-    $localRoot = [IO.Path]::GetFullPath((Join-Path $StageRoot 'local'))
-    $directoriesBefore = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'preflight-idle-*' -ErrorAction Stop | ForEach-Object { $_.FullName })
-    $powershell51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $arguments = @(
-        '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned',
-        '-File', $ScriptPath,
-        '-PlanPath', $PlanPath,
-        '-ExpectedPlanSha256', $PlanSha256,
-        '-ExpectedStageRoot', $StageRoot,
-        '-ExpectedPackageManifestSha256', $ManifestSha256,
-        '-TimeoutSeconds', '30',
-        '-SyntheticTestDelaySeconds', '10'
-    )
-    $watch = [Diagnostics.Stopwatch]::StartNew()
-    $nativeProcess = $null
-    $waitException = $null
-    $cleanup = $null
-    $cleanupException = $null
-    $cleanupConfirmed = $false
-    $preflightOutputState = 'unknown'
-    $resultPresent = $null
-    $directoryRemoved = $null
     try {
-        try {
-            $powershellSha256 = (Get-FileHash -LiteralPath $powershell51 -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
-            $nativeProcess = Start-CvrNativeJobProcess -Role 'fixture-helper' -FilePath $powershell51 -ArgumentList $arguments -WorkingDirectory ([IO.Path]::GetTempPath()) -ExpectedSha256 $powershellSha256 -DeadlineWatch $watch -DeadlineMilliseconds 15000 -CleanupTimeoutMilliseconds 5000
-            try {
-                $null = Complete-CvrNativeJobProcess -NativeProcess $nativeProcess -OperationTimeoutMilliseconds 2000
-            } catch {
-                $waitException = $_.Exception
-            }
-        } catch {
-            if ($null -eq $waitException) { $waitException = $_.Exception }
+        if (-not (Test-Path -LiteralPath $script:fixtureRoot -PathType Container)) { throw 'Synthetic runner root is unavailable.' }
+        $fixtureRootFull = [IO.Path]::GetFullPath($script:fixtureRoot)
+        $callDirectory = Join-Path $fixtureRootFull ('preflight-command-' + [Guid]::NewGuid().ToString('N'))
+        New-PreflightTestDirectory $callDirectory
+        $dispatcherPath = Join-Path $callDirectory 'dispatcher.ps1'
+        $envelopePath = Join-Path $callDirectory 'request.json'
+        $stdoutPath = Join-Path $callDirectory 'stdout.txt'
+        $stderrPath = Join-Path $callDirectory 'stderr.txt'
+        $resultPath = Join-Path $callDirectory 'result.json'
+        $progressPath = Join-Path $callDirectory 'phase.txt'
+        Write-PreflightTestFile -Path $dispatcherPath -Bytes ([Text.UTF8Encoding]::new($false,$true).GetBytes($dispatcherSource)) -Protected
+        Write-PreflightTestFile -Path $envelopePath -Bytes ([byte[]]@()) -Protected
+        Write-PreflightTestFile -Path $stdoutPath -Bytes ([byte[]]@()) -Protected
+        Write-PreflightTestFile -Path $stderrPath -Bytes ([byte[]]@()) -Protected
+        Write-PreflightTestFile -Path $resultPath -Bytes ([byte[]]@()) -Protected
+        Write-PreflightTestFile -Path $progressPath -Bytes ([Text.Encoding]::ASCII.GetBytes('runner-start')) -Protected
+
+        $powershell51 = [IO.Path]::GetFullPath((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'))
+        $powershellSha256 = (Get-FileHash -LiteralPath $powershell51 -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+        $requestBase64 = $null
+        if ($null -ne $requestBytes) { $requestBase64 = [Convert]::ToBase64String($requestBytes) }
+        $envelope = [ordered]@{
+            schemaVersion = 1
+            callDirectory = $callDirectory
+            targetPath = $targetPath
+            targetSha256 = $targetSha256
+            targetArguments = @($targetArguments)
+            requestBase64 = $requestBase64
+            powerShellPath = $powershell51
+            powerShellSha256 = $powershellSha256
         }
+        $envelopeBytes = [Text.UTF8Encoding]::new($false,$true).GetBytes((ConvertTo-Json -InputObject $envelope -Depth 8 -Compress -ErrorAction Stop))
+        if ($envelopeBytes.Length -gt 2097152) { throw 'Synthetic runner request exceeded the envelope limit.' }
+        [IO.File]::WriteAllBytes($envelopePath,$envelopeBytes)
+        $null = Assert-CvrIdleCaptureAcl -Path $callDirectory -Directory
+        foreach ($path in @($dispatcherPath,$envelopePath,$stdoutPath,$stderrPath,$resultPath,$progressPath)) {
+            $null = Assert-CvrIdleCaptureAcl -Path $path
+        }
+
+        $runnerArguments = @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File',$dispatcherPath,'-EnvelopePath',$envelopePath)
+        $deadlineMilliseconds = if ($ExpectedHostTimeout) { 45000 } else { $HostDeadlineSeconds * 1000 }
+        $nativeProcess = Start-CvrNativeJobProcess -Role 'fixture-helper' -FilePath $powershell51 -ArgumentList $runnerArguments -WorkingDirectory ([IO.Path]::GetTempPath()) -ExpectedSha256 $powershellSha256 -DeadlineWatch $watch -DeadlineMilliseconds $deadlineMilliseconds -CleanupTimeoutMilliseconds 5000
+        if ($ExpectedHostTimeout) {
+            # Start the 2s synthetic timeout only after child-wait readiness; startup stays under the 45s outer bound.
+            $readinessWatch = [Diagnostics.Stopwatch]::StartNew()
+            $readyDeadline = [Math]::Min(8000,($deadlineMilliseconds - [int]$watch.ElapsedMilliseconds - 2000))
+            while ($readyDeadline -gt [int]$watch.ElapsedMilliseconds -and $runnerPhase -cne 'child-wait') {
+                try {
+                    if (Test-Path -LiteralPath $progressPath -PathType Leaf) {
+                        $observedPhase = [IO.File]::ReadAllText($progressPath,[Text.Encoding]::ASCII).Trim()
+                        if ($observedPhase -in @('runner-start','envelope-read','target-identity','process-start','stdin-write','child-wait','output-drain','result-write')) {
+                            $runnerPhase = [string]$observedPhase
+                        }
+                    }
+                } catch {}
+                if ($runnerPhase -cne 'child-wait') { Start-Sleep -Milliseconds 25 }
+            }
+            $readinessWatch.Stop()
+            $readinessMilliseconds = [int]$readinessWatch.ElapsedMilliseconds
+            $readinessReady = $runnerPhase -ceq 'child-wait'
+            Write-Host ('STCVRC_PREFLIGHT_READINESS case={0} phase={1} ready={2} elapsed_ms={3}' -f $CaseName,$runnerPhase,$readinessReady.ToString().ToLowerInvariant(),$readinessMilliseconds)
+        }
+        $operationTimeout = $HostDeadlineSeconds * 1000
+        $operationWatch = [Diagnostics.Stopwatch]::StartNew()
+        try {
+            $null = Complete-CvrNativeJobProcess -NativeProcess $nativeProcess -OperationTimeoutMilliseconds $operationTimeout
+        } catch {
+            $waitException = $_.Exception
+        } finally {
+            $operationWatch.Stop()
+            $operationMilliseconds = [int]$operationWatch.ElapsedMilliseconds
+        }
+    } catch {
+        if ($null -eq $waitException) { $waitException = $_.Exception }
     } finally {
         if ($nativeProcess) {
             try {
@@ -353,81 +426,121 @@ function Invoke-PreflightParentTimeoutJob(
                 $script:preflightChildTreeStopUnconfirmed = $true
             }
         } elseif ($waitException -is [Stcvrc.CvrNativeProcessException] -and -not [bool]$waitException.TreeStopped) {
+            $cleanupConfirmed = $false
             $script:preflightChildTreeStopUnconfirmed = $true
         }
-        $watch.Stop()
-
-        $timedOut = ($waitException -is [Stcvrc.CvrNativeProcessException] -and [bool]$waitException.TimedOut)
-        $waitReason = 'unknown'
-        if ($waitException -is [Stcvrc.CvrNativeProcessException] -and
-            $waitException.Reason -in @('operation-timeout','tree-stop-unconfirmed','job-query','process-exit','identity-mismatch','deadline-expired','launch-failed')) {
-            $waitReason = [string]$waitException.Reason
-        }
-        $cleanupResult = if ($cleanup) { $cleanup.result } else { $null }
-        $rootExited = if ($cleanupResult) { [bool]$cleanupResult.RootExited } else { $false }
-        $activeProcesses = if ($cleanupResult) { [string]$cleanupResult.ActiveProcesses } else { 'unknown' }
-
-        if ($timedOut -and $cleanupConfirmed) {
+        if ($progressPath -and (Test-Path -LiteralPath $progressPath -PathType Leaf)) {
             try {
-                $directoriesAfter = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'preflight-idle-*' -ErrorAction Stop | ForEach-Object { $_.FullName })
-                $newDirectories = @($directoriesAfter | Where-Object { $directoriesBefore -notcontains $_ })
-                if ($newDirectories.Count -eq 1) {
-                    $directory = [IO.Path]::GetFullPath([string]$newDirectories[0])
-                    $rootPrefix = $localRoot.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
-                    if ($directory.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase) -and
-                        [IO.Path]::GetFileName($directory) -match '^preflight-idle-[0-9a-f]{32}$') {
-                        $null = Assert-CvrIdleCaptureAcl -Path $directory -Directory
-                        $resultPath = Join-Path $directory 'result.json'
-                        $resultPresent = Test-Path -LiteralPath $resultPath -PathType Leaf
-                        $empty = @(Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop).Count -eq 0
-                        if ($resultPresent) {
-                            $preflightOutputState = 'result-present'
-                        } elseif (-not $empty) {
-                            $preflightOutputState = 'unexpected-content'
-                        } else {
-                            Remove-Item -LiteralPath $directory -Force -ErrorAction Stop
-                            $directoryRemoved = -not (Test-Path -LiteralPath $directory)
-                            $preflightOutputState = if ($directoryRemoved) { 'empty-removed' } else { 'empty-remove-failed' }
-                        }
-                    } else {
-                        $preflightOutputState = 'directory-identity-mismatch'
-                    }
-                } elseif ($newDirectories.Count -eq 0) {
-                    $preflightOutputState = 'missing'
-                    $resultPresent = $false
-                    $directoryRemoved = $false
-                } else {
-                    $preflightOutputState = 'multiple'
+                $observedPhase = [IO.File]::ReadAllText($progressPath,[Text.Encoding]::ASCII).Trim()
+                if ($observedPhase -in @('runner-start','envelope-read','target-identity','process-start','stdin-write','child-wait','output-drain','result-write')) {
+                    $runnerPhase = [string]$observedPhase
                 }
-            } catch {
-                $preflightOutputState = 'inspection-failed'
-                $resultPresent = $null
-                $directoryRemoved = $false
-            }
-        } else {
-            $preflightOutputState = if ($cleanupConfirmed) { 'timeout-not-confirmed' } else { 'tree-stop-unconfirmed' }
+            } catch {}
         }
+        $watch.Stop()
+    }
 
-        $timeoutLine = 'STCVRC_PREFLIGHT_CHILD_TIMEOUT case=preflight-parent-deadline phase=child-wait elapsed_ms={0} reason={1} timedOut={2}' -f $watch.ElapsedMilliseconds,$waitReason,$timedOut.ToString().ToLowerInvariant()
-        $cleanupLine = 'STCVRC_PREFLIGHT_CHILD_CLEANUP case=preflight-parent-deadline tree_stopped={0} root_exited={1} active_processes={2} preflight_dir={3} result_present={4} directory_removed={5}' -f
-            $cleanupConfirmed.ToString().ToLowerInvariant(),$rootExited.ToString().ToLowerInvariant(),$activeProcesses,$preflightOutputState,
-            $(if ($null -eq $resultPresent) { 'unknown' } else { $resultPresent.ToString().ToLowerInvariant() }),
-            $(if ($null -eq $directoryRemoved) { 'unknown' } else { $directoryRemoved.ToString().ToLowerInvariant() })
-        if ($DiagnosticSink) {
-            $DiagnosticSink.Add($timeoutLine)
-            $DiagnosticSink.Add($cleanupLine)
+    if ($callDirectory -and $cleanupConfirmed -and -not $script:preflightChildTreeStopUnconfirmed) {
+        try {
+            $callDirectoryFull = [IO.Path]::GetFullPath($callDirectory)
+            $rootPrefix = $fixtureRootFull.TrimEnd([IO.Path]::DirectorySeparatorChar,[IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+            if (-not $callDirectoryFull.StartsWith($rootPrefix,[StringComparison]::OrdinalIgnoreCase) -or
+                [IO.Path]::GetFileName($callDirectoryFull) -notmatch '^preflight-command-[0-9a-f]{32}$') {
+                throw 'Synthetic runner cleanup target failed identity validation.'
+            }
+            if ($nativeProcess -and -not ($waitException -is [Stcvrc.CvrNativeProcessException] -and [bool]$waitException.TimedOut)) {
+                if (-not (Test-Path -LiteralPath $resultPath -PathType Leaf) -or
+                    (Get-Item -LiteralPath $resultPath -Force -ErrorAction Stop).Length -lt 1 -or
+                    (Get-Item -LiteralPath $resultPath -Force -ErrorAction Stop).Length -gt 32768) {
+                    throw 'Synthetic runner did not produce a bounded result record.'
+                }
+                $runnerRecord = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($resultPath,[Text.UTF8Encoding]::new($false,$true))) -ErrorAction Stop
+                $allowedPhases = @('runner-start','envelope-read','target-identity','process-start','stdin-write','child-wait','output-drain','result-write')
+                if ($runnerRecord.schemaVersion -ne 1 -or $runnerRecord.completed -isnot [bool] -or
+                    [string]$runnerRecord.phase -notin $allowedPhases -or
+                    $runnerRecord.failureType -isnot [string] -or
+                    (($runnerRecord.failureLine -isnot [int]) -and ($runnerRecord.failureLine -isnot [long]))) {
+                    throw 'Synthetic runner result schema is invalid.'
+                }
+                if (-not [bool]$runnerRecord.completed) {
+                    $safeType = if ([string]$runnerRecord.failureType -match '^[A-Za-z][A-Za-z0-9.]{0,63}$') { [string]$runnerRecord.failureType } else { 'unknown' }
+                    $safeLine = if (($runnerRecord.failureLine -is [int] -or $runnerRecord.failureLine -is [long]) -and [long]$runnerRecord.failureLine -ge 0) { [long]$runnerRecord.failureLine } else { 0 }
+                    $runnerFailure = 'Synthetic target runner failed phase={0} type={1} line={2}.' -f [string]$runnerRecord.phase,$safeType,$safeLine
+                } else {
+                    if ((($runnerRecord.exitCode -isnot [int]) -and ($runnerRecord.exitCode -isnot [long])) -or
+                        (($runnerRecord.stdoutLength -isnot [int]) -and ($runnerRecord.stdoutLength -isnot [long])) -or
+                        (($runnerRecord.stderrLength -isnot [int]) -and ($runnerRecord.stderrLength -isnot [long])) -or
+                        [long]$runnerRecord.stdoutLength -lt 0 -or [long]$runnerRecord.stdoutLength -gt 4096 -or
+                        [long]$runnerRecord.stderrLength -lt 0 -or [long]$runnerRecord.stderrLength -gt 4096) {
+                        throw 'Synthetic runner result lengths or exit code are invalid.'
+                    }
+                    foreach ($path in @($stdoutPath,$stderrPath)) {
+                        $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+                        if (-not $item -or $item.Length -gt 16384) { throw 'Synthetic runner output file exceeded its byte limit.' }
+                        $null = Assert-CvrIdleCaptureAcl -Path $path
+                    }
+                    $stdout = [IO.File]::ReadAllText($stdoutPath,[Text.UTF8Encoding]::new($false,$true))
+                    $stderr = [IO.File]::ReadAllText($stderrPath,[Text.UTF8Encoding]::new($false,$true))
+                    if ($stdout.Length -ne [long]$runnerRecord.stdoutLength -or $stderr.Length -ne [long]$runnerRecord.stderrLength) {
+                        throw 'Synthetic runner output length did not match its result record.'
+                    }
+                    $document = $null
+                    if ($stdout -match '^\s*\{') { try { $document = ConvertFrom-Json -InputObject $stdout -ErrorAction Stop } catch {} }
+                    $childResult = [PSCustomObject]@{
+                        ExitCode = [int]$runnerRecord.exitCode
+                        StdOut = $stdout
+                        StdErr = $stderr
+                        Document = $document
+                        TimedOut = $false
+                        ChildStopped = [bool]$cleanup.confirmed
+                        ChildExitCode = [int]$runnerRecord.exitCode
+                    }
+                }
+            }
+        } catch {
+            $runnerFailure = 'Synthetic runner result failed validation type={0}.' -f $_.Exception.GetType().Name
+        } finally {
+            Remove-Item -LiteralPath $callDirectoryFull -Recurse -Force -ErrorAction Stop
         }
-        Write-Host $timeoutLine
-        Write-Host $cleanupLine
-        if ($cleanupException) { $waitException = $cleanupException }
     }
-    return [PSCustomObject]@{
-        WaitException = $waitException
-        CleanupConfirmed = [bool]$cleanupConfirmed
-        PreflightOutputState = $preflightOutputState
-        ResultPresent = $resultPresent
-        DirectoryRemoved = $directoryRemoved
+
+    if ($waitException -is [Stcvrc.CvrNativeProcessException] -and [bool]$waitException.TimedOut) {
+        $waitReason = if ($waitException.Reason -in @('operation-timeout','tree-stop-unconfirmed','job-query','process-exit','identity-mismatch','deadline-expired','launch-failed')) { [string]$waitException.Reason } else { 'unknown' }
+        Write-Host ('STCVRC_PREFLIGHT_CHILD_TIMEOUT case={0} phase={1} readiness_ms={2} wait_ms={3} elapsed_ms={4} reason={5} timedOut=true' -f $CaseName,$runnerPhase,$readinessMilliseconds,$operationMilliseconds,$watch.ElapsedMilliseconds,$waitReason)
     }
+    if ($cleanup) {
+        $cleanupResult = $cleanup.result
+        $rootExited = if ($cleanupResult) { [bool]$cleanupResult.RootExited } else { $false }
+        $active = if ($cleanupResult) { [string]$cleanupResult.ActiveProcesses } else { 'unknown' }
+        if ($CaseName -ceq 'preflight-parent-deadline') {
+            Write-Host ('STCVRC_PREFLIGHT_CHILD_CLEANUP case={0} tree_stopped={1} root_exited={2} active_processes={3}' -f
+                $CaseName,$cleanupConfirmed.ToString().ToLowerInvariant(),$rootExited.ToString().ToLowerInvariant(),$active)
+        }
+    }
+
+    if ($ExpectedHostTimeout) {
+        return [PSCustomObject]@{
+            ExitCode = if ($childResult) { $childResult.ExitCode } else { $null }
+            StdOut = if ($childResult) { $childResult.StdOut } else { '' }
+            StdErr = if ($childResult) { $childResult.StdErr } else { '' }
+            Document = if ($childResult) { $childResult.Document } else { $null }
+            WaitException = $waitException
+            CleanupConfirmed = [bool]$cleanupConfirmed
+            CleanupResult = $cleanup
+            ProgressPhase = $runnerPhase
+            HostTimedOut = [bool]($waitException -is [Stcvrc.CvrNativeProcessException] -and [bool]$waitException.TimedOut)
+        }
+    }
+    if ($waitException) {
+        $safeType = $waitException.GetType().Name
+        if ($safeType -notmatch '^[A-Za-z][A-Za-z0-9.]{0,63}$') { $safeType = 'unknown' }
+        $safePhase = if ($runnerPhase -in @('runner-start','envelope-read','target-identity','process-start','stdin-write','child-wait','output-drain','result-write')) { $runnerPhase } else { 'unknown' }
+        throw ('Synthetic target runner failed phase={0} type={1}.' -f $safePhase,$safeType)
+    }
+    if ($cleanupException) { throw ('Synthetic target cleanup failed type={0}.' -f $cleanupException.GetType().Name) }
+    if ($runnerFailure) { throw $runnerFailure }
+    if (-not $childResult) { throw 'Synthetic target runner did not return a result.' }
+    return $childResult
 }
 
 function Invoke-CaptureOperatorTestCommand(
@@ -2740,11 +2853,8 @@ exit ([int]$operatorExitCode)
     Assert-PreflightReceipt -Invocation $timeoutPreflight -ExpectedResult 'TIMEOUT' -ExpectedExitCode 124 -ExpectedChildExitCode $null -ExpectedTimedOut $true -StageRoot $stageRoot
     Assert-PreflightTestSnapshot $snapshot $trackedPaths
 
-    $parentTimeoutDirectoriesBefore = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'preflight-idle-*' -ErrorAction Stop).Count
-    $parentTimeoutDiagnostics = [Collections.Generic.List[string]]::new()
-    $parentTimeout = Invoke-PreflightParentTimeoutJob -ScriptPath $scriptPath -PlanPath $plan.PlanPath -PlanSha256 $plan.PlanSha256 -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -DiagnosticSink $parentTimeoutDiagnostics
-    $parentTimeoutDiagnostic = [string]::Join(' ', $parentTimeoutDiagnostics.ToArray())
-    $parentTimeoutDirectoriesAfter = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'preflight-idle-*' -ErrorAction Stop).Count
+    $parentTimeoutDirectoriesBefore = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'preflight-idle-*' -ErrorAction Stop | ForEach-Object { $_.FullName })
+    $parentTimeout = Invoke-PreflightTestCommand -ScriptPath $scriptPath -PlanPath $plan.PlanPath -PlanSha256 $plan.PlanSha256 -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -TimeoutSeconds 30 -SyntheticDelaySeconds 10 -HostDeadlineSeconds 2 -ExpectedHostTimeout -CaseName 'preflight-parent-deadline'
     $parentTimeoutWaitPass = (
         $parentTimeout.WaitException -is [Stcvrc.CvrNativeProcessException] -and
         $parentTimeout.WaitException.Reason -ceq 'operation-timeout' -and
@@ -2752,19 +2862,73 @@ exit ([int]$operatorExitCode)
     )
     Write-Host ('STCVRC_PREFLIGHT_TIMEOUT_CHECK case=preflight-parent-deadline check=bounded-wait result={0}' -f $(if ($parentTimeoutWaitPass) { 'PASS' } else { 'FAIL' }))
     Assert-PreflightTest $parentTimeoutWaitPass 'Parent deadline did not produce the expected bounded process-tree timeout.'
-    $parentTimeoutCleanupPass = $parentTimeoutDiagnostic -match 'STCVRC_PREFLIGHT_CHILD_CLEANUP case=preflight-parent-deadline tree_stopped=true root_exited=true active_processes=0'
-    Write-Host ('STCVRC_PREFLIGHT_TIMEOUT_CHECK case=preflight-parent-deadline check=tree-closure result={0}' -f $(if ($parentTimeoutCleanupPass) { 'PASS' } else { 'FAIL' }))
-    Assert-PreflightTest $parentTimeoutCleanupPass 'Parent timeout did not prove Job Object tree closure.'
-    $parentTimeoutOutputPass = (
-        $parentTimeout.PreflightOutputState -ceq 'empty-removed' -and
-        ($parentTimeout.ResultPresent -is [bool] -and -not [bool]$parentTimeout.ResultPresent) -and
-        [bool]$parentTimeout.DirectoryRemoved -and
-        $parentTimeoutDirectoriesAfter -eq $parentTimeoutDirectoriesBefore
+
+    $parentTimeoutCleanup = $parentTimeout.CleanupResult
+    $parentTimeoutJobResult = if ($parentTimeoutCleanup) { $parentTimeoutCleanup.result } else { $null }
+    $parentTimeoutRootExited = if ($parentTimeoutJobResult) { [bool]$parentTimeoutJobResult.RootExited } else { $false }
+    $parentTimeoutActiveProcesses = if ($parentTimeoutJobResult) { [uint64]$parentTimeoutJobResult.ActiveProcesses } else { [uint64]::MaxValue }
+    $parentTimeoutCleanupPass = (
+        [bool]$parentTimeout.CleanupConfirmed -and
+        $parentTimeoutRootExited -and
+        $parentTimeoutActiveProcesses -eq 0 -and
+        $parentTimeout.ProgressPhase -ceq 'child-wait'
     )
-    Write-Host ('STCVRC_PREFLIGHT_TIMEOUT_CHECK case=preflight-parent-deadline check=no-output-cleanup result={0}' -f $(if ($parentTimeoutOutputPass) { 'PASS' } else { 'FAIL' }))
+    Write-Host ('STCVRC_PREFLIGHT_TIMEOUT_CHECK case=preflight-parent-deadline check=tree-closure phase={0} result={1}' -f $parentTimeout.ProgressPhase,$(if ($parentTimeoutCleanupPass) { 'PASS' } else { 'FAIL' }))
+
+    $parentTimeoutOutputState = 'tree-stop-unconfirmed'
+    $parentTimeoutResultPresent = $null
+    $parentTimeoutDirectoryRemoved = $false
+    if ($parentTimeoutCleanupPass) {
+        try {
+            $parentTimeoutDirectoriesAfterWait = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'preflight-idle-*' -ErrorAction Stop | ForEach-Object { $_.FullName })
+            $parentTimeoutNewDirectories = @($parentTimeoutDirectoriesAfterWait | Where-Object { $parentTimeoutDirectoriesBefore -notcontains $_ })
+            if ($parentTimeoutNewDirectories.Count -eq 1) {
+                $parentTimeoutDirectory = [IO.Path]::GetFullPath([string]$parentTimeoutNewDirectories[0])
+                $localRootPrefix = [IO.Path]::GetFullPath($localRoot).TrimEnd([IO.Path]::DirectorySeparatorChar,[IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+                if ($parentTimeoutDirectory.StartsWith($localRootPrefix,[StringComparison]::OrdinalIgnoreCase) -and
+                    [IO.Path]::GetFileName($parentTimeoutDirectory) -match '^preflight-idle-[0-9a-f]{32}$') {
+                    $null = Assert-CvrIdleCaptureAcl -Path $parentTimeoutDirectory -Directory
+                    $parentTimeoutResultPath = Join-Path $parentTimeoutDirectory 'result.json'
+                    $parentTimeoutResultPresent = Test-Path -LiteralPath $parentTimeoutResultPath -PathType Leaf
+                    $parentTimeoutEmpty = @(Get-ChildItem -LiteralPath $parentTimeoutDirectory -Force -ErrorAction Stop).Count -eq 0
+                    if (-not $parentTimeoutResultPresent -and $parentTimeoutEmpty) {
+                        Remove-Item -LiteralPath $parentTimeoutDirectory -Force -ErrorAction Stop
+                        $parentTimeoutDirectoryRemoved = -not (Test-Path -LiteralPath $parentTimeoutDirectory)
+                        $parentTimeoutOutputState = if ($parentTimeoutDirectoryRemoved) { 'empty-removed' } else { 'empty-remove-failed' }
+                    } elseif ($parentTimeoutResultPresent) {
+                        $parentTimeoutOutputState = 'result-present'
+                    } else {
+                        $parentTimeoutOutputState = 'unexpected-content'
+                    }
+                } else {
+                    $parentTimeoutOutputState = 'directory-identity-mismatch'
+                }
+            } elseif ($parentTimeoutNewDirectories.Count -eq 0) {
+                $parentTimeoutOutputState = 'missing'
+                $parentTimeoutResultPresent = $false
+            } else {
+                $parentTimeoutOutputState = 'multiple'
+            }
+        } catch {
+            $parentTimeoutOutputState = 'inspection-failed'
+            $parentTimeoutResultPresent = $null
+            $parentTimeoutDirectoryRemoved = $false
+        }
+    }
+    $parentTimeoutDirectoriesAfter = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'preflight-idle-*' -ErrorAction Stop | ForEach-Object { $_.FullName })
+    $parentTimeoutOutputPass = (
+        $parentTimeoutOutputState -ceq 'empty-removed' -and
+        ($parentTimeoutResultPresent -is [bool] -and -not [bool]$parentTimeoutResultPresent) -and
+        $parentTimeoutDirectoryRemoved -and
+        $parentTimeoutDirectoriesAfter.Count -eq $parentTimeoutDirectoriesBefore.Count
+    )
+    $parentTimeoutResultText = if ($parentTimeoutResultPresent -is [bool]) { $parentTimeoutResultPresent.ToString().ToLowerInvariant() } else { 'unknown' }
+    Write-Host ('STCVRC_PREFLIGHT_TIMEOUT_CHECK case=preflight-parent-deadline check=no-output-cleanup preflight_dir={0} result_present={1} directory_removed={2} result={3}' -f
+        $parentTimeoutOutputState,$parentTimeoutResultText,$parentTimeoutDirectoryRemoved.ToString().ToLowerInvariant(),$(if ($parentTimeoutOutputPass) { 'PASS' } else { 'FAIL' }))
     Assert-PreflightTest $parentTimeoutOutputPass 'Parent timeout left a receipt or synthetic output directory.'
     Assert-PreflightTestSnapshot $snapshot $trackedPaths
-    Write-Host 'STCVRC_PREFLIGHT_TIMEOUT_FIXTURE result=PASS case=preflight-parent-deadline treeStopped=true outputs=unchanged'
+    Write-Host ('STCVRC_PREFLIGHT_TIMEOUT_FIXTURE result=PASS case=preflight-parent-deadline phase={0} readiness_ms={1} wait_ms={2} treeStopped=true rootExited={3} activeProcesses={4} preflight_dir={5} result_present={6} directory_removed={7} outputs=unchanged' -f
+        $parentTimeout.ProgressPhase,$readinessMilliseconds,$operationMilliseconds,$parentTimeoutRootExited.ToString().ToLowerInvariant(),$parentTimeoutActiveProcesses,$parentTimeoutOutputState,$parentTimeoutResultText,$parentTimeoutDirectoryRemoved.ToString().ToLowerInvariant())
 
     # Issue 124: exercise the public staged transaction with real Capture, Plan, and Preflight receipts.
     $operatorPreflightReceiptPath = Join-Path (Join-Path $localRoot ('preflight-idle-' + [string]$validOperatorResult.receiptId)) 'result.json'
