@@ -337,54 +337,68 @@ try {
     $testScript = Join-Path $serverTestDir 'server.ps1'
     $testStatus = Join-Path $serverTestDir 'server.status'
     $testReady = Join-Path $serverTestDir 'listener.ready'
-    New-CvrIdleHostProtectedFile -Path $testScript -Bytes ([Text.UTF8Encoding]::new($false,$true).GetBytes((Get-CvrIdleHostServerSource)))
+    $testSourceBytes = [Text.UTF8Encoding]::new($false,$true).GetBytes((Get-CvrIdleHostServerSource))
+    New-CvrIdleHostProtectedFile -Path $testScript -Bytes $testSourceBytes
     New-CvrIdleHostProtectedFile -Path $testStatus -Bytes ([Text.Encoding]::ASCII.GetBytes('not-entered'))
+    $tokens = $null
+    $parseErrors = $null
+    $null = [Management.Automation.Language.Parser]::ParseFile($testScript,[ref]$tokens,[ref]$parseErrors)
+    if ($testSourceBytes.Length -eq 0 -or $parseErrors.Count -ne 0 -or
+        (Get-CvrFileSha256 -LiteralPath $testScript) -cne (Get-CvrRuntimeProbeSha256 -Bytes $testSourceBytes)) {
+        throw 'server-startup-script-contract'
+    }
     $testListener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
     $testJob = $null
     $testStopped = $true
-    $testExit = 'unknown'
-    $testStage = 'unknown'
-    $testReadyPresent = $false
+    $testResults = @()
     try {
         $testListener.Server.ExclusiveAddressUse = $true
         $testListener.Start()
         $testPort = [int]$testListener.LocalEndpoint.Port
         $testPowerShell = [IO.Path]::GetFullPath((Join-Path $PSHOME 'powershell.exe'))
         $testSha = (Get-FileHash -LiteralPath $testPowerShell -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
-        $testWatch = [Diagnostics.Stopwatch]::StartNew()
-        try {
-            $testJob = Start-CvrNativeJobProcess -Role 'fixture-server' -DetachedConsole -FilePath $testPowerShell -ExpectedSha256 $testSha -ArgumentList @(
-                '-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File',$testScript,
-                '-Port',[string]$testPort,'-Challenge',([Guid]::NewGuid().ToString('N')),'-HostName','fixture.invalid',
-                '-BodyBase64','WA==','-ReadyPath',$testReady,'-StatusPath',$testStatus
-            ) -WorkingDirectory $serverTestDir -DeadlineWatch $testWatch -DeadlineMilliseconds 15000 -CleanupTimeoutMilliseconds 10000
-            $testStopped = $false
-        } catch {
-            $testStopped = $_.Exception -is [Stcvrc.CvrNativeProcessException] -and [bool]$_.Exception.TreeStopped
-            throw
-        }
-        while ($testWatch.ElapsedMilliseconds -lt 10000) {
-            $testSnapshot = Get-CvrNativeJobProcessSnapshot -NativeProcess $testJob
-            if ($testSnapshot.RootExited) {
-                if ($testSnapshot.HasExitCode) { $testExit = [string][int]$testSnapshot.ExitCode }
-                break
+        foreach ($detached in @($false,$true)) {
+            [IO.File]::WriteAllText($testStatus,'not-entered',[Text.Encoding]::ASCII)
+            $testExit = 'unknown'
+            $testJob = $null
+            $testWatch = [Diagnostics.Stopwatch]::StartNew()
+            try {
+                $testJob = Start-CvrNativeJobProcess -Role 'fixture-server' -DetachedConsole:$detached -FilePath $testPowerShell -ExpectedSha256 $testSha -ArgumentList @(
+                    '-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File',$testScript,
+                    '-Port',[string]$testPort,'-Challenge',([Guid]::NewGuid().ToString('N')),'-HostName','fixture.invalid',
+                    '-BodyBase64','WA==','-ReadyPath',$testReady,'-StatusPath',$testStatus
+                ) -WorkingDirectory $serverTestDir -DeadlineWatch $testWatch -DeadlineMilliseconds 15000 -CleanupTimeoutMilliseconds 10000
+                $testStopped = $false
+                while ($testWatch.ElapsedMilliseconds -lt 10000) {
+                    $testSnapshot = Get-CvrNativeJobProcessSnapshot -NativeProcess $testJob
+                    if ($testSnapshot.RootExited) {
+                        if ($testSnapshot.HasExitCode) { $testExit = [string][int]$testSnapshot.ExitCode }
+                        break
+                    }
+                    Start-Sleep -Milliseconds 50
+                }
+            } catch {
+                if (-not $testJob) { $testStopped = $_.Exception -is [Stcvrc.CvrNativeProcessException] -and [bool]$_.Exception.TreeStopped }
+                throw
+            } finally {
+                if ($testJob) {
+                    try { $testStop = Stop-CvrNativeProcessTree -NativeProcess $testJob; $testStopped = [bool]$testStop.confirmed }
+                    catch { $testStopped = $false }
+                    $testJob = $null
+                }
             }
-            Start-Sleep -Milliseconds 50
-        }
-    } finally {
-        if ($testJob) {
-            try { $testStop = Stop-CvrNativeProcessTree -NativeProcess $testJob; $testStopped = [bool]$testStop.confirmed }
-            catch { $testStopped = $false }
-        }
-        $testListener.Stop()
-        if ($testStopped) {
+            if (-not $testStopped) { Set-CvrRuntimeStopUnconfirmed; throw 'server-startup-stop-unconfirmed' }
             $testStage = Read-CvrIdleHostServerStatus -Path $testStatus
             $testReadyPresent = Test-Path -LiteralPath $testReady -PathType Leaf
-            Remove-Item -LiteralPath $serverTestDir -Recurse -Force -ErrorAction Stop
-        } else { Set-CvrRuntimeStopUnconfirmed }
+            Write-Host ('STCVRC_CASE issue=135 case=server-startup-failure detached={0} exitCode={1} stage={2} ready={3} treeStopped={4}' -f $detached,$testExit,$testStage,$testReadyPresent,$testStopped)
+            $testResults += [PSCustomObject]@{ Exit=$testExit; Stage=$testStage; Ready=$testReadyPresent }
+        }
+    } finally {
+        $testListener.Stop()
+        if ($testStopped) { Remove-Item -LiteralPath $serverTestDir -Recurse -Force -ErrorAction Stop }
+        else { Set-CvrRuntimeStopUnconfirmed }
     }
-    Write-Host ('STCVRC_CASE issue=135 case=server-startup-failure exitCode={0} stage={1} ready={2} treeStopped={3}' -f $testExit,$testStage,$testReadyPresent,$testStopped)
-    if (-not $testStopped -or $testExit -cne '2' -or $testStage -cne 'failed-listen' -or $testReadyPresent) {
+    if ($testResults.Count -ne 2 -or @($testResults | Where-Object { $_.Exit -cne '2' -or $_.Stage -cne 'failed-listen' -or $_.Ready }).Count -ne 0) {
         throw 'server-startup-failure-contract'
     }
     $paths = [ordered]@{
