@@ -1609,6 +1609,33 @@ $expiredBeforeLaunch126 = (
 Write-Host "STCVRC_CASE issue=126 case=expired-before-launch refused=$expiredBeforeLaunch126 exceptionType=$(if($expiredError126){$expiredError126.GetType().Name}else{'none'}) launchMarkerCount=$expiredMarkers126 result=$(if($expiredBeforeLaunch126){'PASS'}else{'RED'})"
 if (-not $expiredBeforeLaunch126) { $issue125126Failures.Add('expired-before-launch') }
 
+# Hidden host exercises must not acquire a console-host child in their job.
+$detachedWatch = [Diagnostics.Stopwatch]::StartNew()
+$detachedNative = $null
+$detachedSingle = $false
+$detachedCleanup = $false
+try {
+    $detachedNative = Start-CvrNativeJobProcess -Role 'fixture-helper' -DetachedConsole -FilePath $powerShellPath125 -ExpectedSha256 $powerShellSha125 -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60') -WorkingDirectory $fixtureSystem32_125 -DeadlineWatch $detachedWatch -DeadlineMilliseconds 600000 -CleanupTimeoutMilliseconds 3000
+    $detachedSingle = $true
+    for ($sample = 0; $sample -lt 4; $sample++) {
+        Start-Sleep -Milliseconds 250
+        $snapshot = Get-CvrNativeJobProcessIdSnapshot -NativeProcess $detachedNative
+        if (-not $snapshot.Complete -or -not $snapshot.Stable -or $snapshot.RootExited -or
+            @($snapshot.ProcessIds).Count -ne 1 -or [uint32]$snapshot.ProcessIds[0] -ne [uint32]$snapshot.RootProcessId) {
+            $detachedSingle = $false
+            break
+        }
+    }
+} finally {
+    if ($detachedNative) {
+        try { $detachedCleanup = [bool](Stop-CvrNativeJobProcess -NativeProcess $detachedNative).TreeStopped }
+        finally { Close-CvrNativeJobProcess -NativeProcess $detachedNative }
+    }
+    $detachedWatch.Stop()
+}
+Write-Host "STCVRC_CASE issue=135 case=detached-console-job single=$detachedSingle cleanup=$detachedCleanup"
+if (-not $detachedSingle -or -not $detachedCleanup) { $issue125126Failures.Add('detached-console-job') }
+
 if ($issue125126Failures.Count) { throw 'Expected behavior RED: native empty arguments or separated phase/operation deadlines remain incomplete.' }
 Write-Host 'Native empty-argument launch and phase/operation deadline boundaries passed.'
 

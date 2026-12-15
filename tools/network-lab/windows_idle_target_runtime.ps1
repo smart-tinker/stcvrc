@@ -1361,39 +1361,6 @@ function New-CvrIdleHostProtectedFile([string]$Path, [byte[]]$Bytes) {
     $null = Assert-CvrIdleCaptureAcl -Path $Path
 }
 
-function Write-CvrIdleHostJobMemberEvidence {
-    param([object]$Snapshot, [string]$ExpectedPath, [string]$ExpectedSha256, [string]$ExpectedOwnerSid)
-    $ids = @($Snapshot.ProcessIds | Where-Object { [uint32]$_ -ne [uint32]$Snapshot.RootProcessId })
-    if ($ids.Count -lt 1 -or $ids.Count -gt 7) { return }
-    try {
-        $filter = ($ids | ForEach-Object { 'ProcessId = {0}' -f [uint32]$_ }) -join ' OR '
-        $rows = @(Get-CimInstance -ClassName Win32_Process -Filter $filter -OperationTimeoutSec 3 -ErrorAction Stop)
-        if ($rows.Count -ne $ids.Count) { throw 'member-observation-incomplete' }
-        $systemConsole = [IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::System)) 'conhost.exe'))
-        $powershell = [IO.Path]::GetFullPath((Join-Path $PSHOME 'powershell.exe'))
-        foreach ($row in $rows) {
-            $image = if ($row.ExecutablePath) { [IO.Path]::GetFullPath([string]$row.ExecutablePath) } else { '' }
-            $role = if ($image -ieq $systemConsole -and $row.Name -ieq 'conhost.exe') { 'system-console' }
-                elseif ($image -ieq $powershell -and $row.Name -ieq 'powershell.exe') { 'powershell' }
-                elseif ($image -ieq $ExpectedPath -and $row.Name -ieq [IO.Path]::GetFileName($ExpectedPath)) { 'expected-image' }
-                else { 'other' }
-            $owner = Invoke-CimMethod -InputObject $row -MethodName GetOwnerSid -OperationTimeoutSec 3 -ErrorAction Stop
-            $ownerMatches = [int]$owner.ReturnValue -eq 0 -and [string]$owner.Sid -ceq $ExpectedOwnerSid
-            $shaAvailable = $false
-            $shaMatchesExpected = $false
-            if ($role -ne 'other') {
-                $sha = (Get-FileHash -LiteralPath $image -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
-                $shaAvailable = $sha -cmatch '^[0-9a-f]{64}$'
-                $shaMatchesExpected = $sha -ceq $ExpectedSha256
-            }
-            Write-Host ('STCVRC_HOST_JOB_MEMBER role={0} canonical={1} parentIsRoot={2} ownerMatches={3} shaAvailable={4} shaMatchesExpected={5}' -f
-                $role,($role -ne 'other'),([uint32]$row.ParentProcessId -eq [uint32]$Snapshot.RootProcessId),$ownerMatches,$shaAvailable,$shaMatchesExpected)
-        }
-    } catch {
-        Write-Host 'STCVRC_HOST_JOB_MEMBER role=unknown canonical=False parentIsRoot=False ownerMatches=False shaAvailable=False shaMatchesExpected=False'
-    }
-}
-
 function Get-CvrIdleHostExerciseProcessIdentity {
     param(
         [Parameter(Mandatory)][object]$NativeProcess,
@@ -1418,9 +1385,6 @@ function Get-CvrIdleHostExerciseProcessIdentity {
     if (-not $jobIdentityValid) {
         $reason = if ([string]$jobSnapshot.FailureReason -cin @('none','job-query','root-exited','race','incomplete','root-missing','invalid','unknown')) { [string]$jobSnapshot.FailureReason } else { 'unknown' }
         Write-Host ('STCVRC_HOST_JOB_IDENTITY_FAILURE reason={0} complete={1} stable={2} rootExited={3} members={4} elapsed_ms={5}' -f $reason,[bool]$jobSnapshot.Complete,[bool]$jobSnapshot.Stable,[bool]$jobSnapshot.RootExited,@($jobSnapshot.ProcessIds).Count,$identityWatch.ElapsedMilliseconds)
-        if ($NativeProcess.PSObject.Properties['Job'] -and $NativeProcess.Job -is [Stcvrc.CvrJobProcess] -and $jobSnapshot.Complete -and $jobSnapshot.Stable) {
-            Write-CvrIdleHostJobMemberEvidence -Snapshot $jobSnapshot -ExpectedPath $Path -ExpectedSha256 $Sha256 -ExpectedOwnerSid $ExpectedOwnerSid
-        }
         throw 'Host exercise process job identity is ambiguous.'
     }
     $processId = [int]$jobSnapshot.RootProcessId
@@ -1767,7 +1731,7 @@ exit $exitCode
         $serverStartedUtc = [DateTime]::UtcNow
         $serverDeadlineWatch = [Diagnostics.Stopwatch]::StartNew()
         try {
-            $serverNative = Start-CvrNativeJobProcess -Role 'fixture-server' -FilePath $powershellPath -ExpectedSha256 $powershellSha -ArgumentList @(
+            $serverNative = Start-CvrNativeJobProcess -Role 'fixture-server' -DetachedConsole -FilePath $powershellPath -ExpectedSha256 $powershellSha -ArgumentList @(
                 '-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File',$serverScriptPath,
                 '-Port',[string]$serverPort,'-Challenge',$challenge,'-HostName',$hostName,'-BodyBase64',[Convert]::ToBase64String($bodyBytes),'-ReadyPath',$readyPath
             ) -WorkingDirectory $workDirectory -DeadlineWatch $serverDeadlineWatch -DeadlineMilliseconds 30000 -CleanupTimeoutMilliseconds 10000
@@ -1800,7 +1764,7 @@ exit $exitCode
         $coreStartedUtc = [DateTime]::UtcNow
         $coreDeadlineWatch = [Diagnostics.Stopwatch]::StartNew()
         try {
-            $coreNative = Start-CvrNativeJobProcess -Role 'fixture-helper' -FilePath $corePath -ExpectedSha256 $coreSha -ArgumentList @('-d',$workDirectory,'-f',$configPath) -WorkingDirectory $workDirectory -DeadlineWatch $coreDeadlineWatch -DeadlineMilliseconds 30000 -CleanupTimeoutMilliseconds 10000
+            $coreNative = Start-CvrNativeJobProcess -Role 'fixture-helper' -DetachedConsole -FilePath $corePath -ExpectedSha256 $coreSha -ArgumentList @('-d',$workDirectory,'-f',$configPath) -WorkingDirectory $workDirectory -DeadlineWatch $coreDeadlineWatch -DeadlineMilliseconds 30000 -CleanupTimeoutMilliseconds 10000
             $coreStopped = $false
         } catch {
             $coreStopped = $_.Exception -is [Stcvrc.CvrNativeProcessException] -and [bool]$_.Exception.TreeStopped
