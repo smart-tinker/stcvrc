@@ -321,6 +321,43 @@ try {
     }
     if (-not $extraRefused -or $snapshotGuard.calls -ne 1) { throw 'extra-job-member-accepted-or-retried' }
     Write-Host 'STCVRC_CASE issue=135 case=stable-extra-job-member-refused result=PASS samples=1 action=not-run'
+    $phase = 'system-console-identity'
+    $testStarted = [DateTime]::UtcNow.AddSeconds(-1)
+    $testConhostPath = Join-Path ([Environment]::SystemDirectory) 'conhost.exe'
+    $testJob = [PSCustomObject]@{ RootProcessId=[uint32]1; StartedUtc=$testStarted }
+    $testNative = [PSCustomObject]@{ Role='fixture-server'; Job=$testJob }
+    $testSnapshot = [PSCustomObject]@{ Complete=$true; Stable=$true; RootExited=$false; RootProcessId=[uint32]1; ProcessIds=[uint32[]]@(1,2) }
+    foreach ($case in @('valid','parent','path','owner','role','changed-job')) {
+        $testRow = [PSCustomObject]@{
+            ProcessId=[uint32]2; ParentProcessId=[uint32]1; Name='conhost.exe'
+            ExecutablePath=$testConhostPath; CreationUtc=$testStarted.AddMilliseconds(10)
+        }
+        $testOwner = 'S-1-0-0'
+        $testNative.Role = 'fixture-server'
+        $testAfter = $testSnapshot
+        switch ($case) {
+            'parent' { $testRow.ParentProcessId = [uint32]3 }
+            'path' { $testRow.ExecutablePath = Join-Path ([Environment]::SystemDirectory) 'other.exe' }
+            'owner' { $testOwner = 'S-1-0-1' }
+            'role' { $testNative.Role = 'fixture-helper' }
+            'changed-job' { $testAfter = [PSCustomObject]@{ Complete=$true; Stable=$true; RootExited=$false; RootProcessId=[uint32]1; ProcessIds=[uint32[]]@(1,3) } }
+        }
+        $accepted = $false
+        try {
+            & {
+                function Get-CvrRuntimeProcessSnapshot { $testRow }
+                function Get-CvrRuntimeProcessOwnerSid { param($Process) $testOwner }
+                function Get-CvrNativeJobProcessIdSnapshot { param($NativeProcess) $testAfter }
+                $proof = Get-CvrIdleHostExerciseConhostIdentity -NativeProcess $testNative -Snapshot $testSnapshot -ExpectedOwnerSid 'S-1-0-0'
+                if ($proof.ProcessId -ne 2 -or $proof.Sha256 -notmatch '^[0-9a-f]{64}$' -or $proof.AclSha256 -notmatch '^[0-9a-f]{64}$') { throw 'console-proof-shape' }
+            }
+            $accepted = $true
+        } catch {
+            if ($_.Exception.GetBaseException().Message -cne 'Host exercise system console identity is invalid.') { throw }
+        }
+        if ($accepted -ne ($case -ceq 'valid')) { throw 'console-proof-contract' }
+    }
+    Write-Host 'STCVRC_CASE issue=135 case=system-console-identity result=PASS cases=6'
     $phase = 'installed-baseline'
     $install = Get-InstalledCvrDirectory -ExpectedVersion '2.5.8'
     $programData = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)

@@ -1361,6 +1361,42 @@ function New-CvrIdleHostProtectedFile([string]$Path, [byte[]]$Bytes) {
     $null = Assert-CvrIdleCaptureAcl -Path $Path
 }
 
+function Get-CvrIdleHostExerciseConhostIdentity {
+    param(
+        [Parameter(Mandatory)][object]$NativeProcess,
+        [Parameter(Mandatory)][object]$Snapshot,
+        [Parameter(Mandatory)][string]$ExpectedOwnerSid
+    )
+    $invalid = 'Host exercise system console identity is invalid.'
+    $root = [uint32]$Snapshot.RootProcessId
+    $ids = @($Snapshot.ProcessIds | ForEach-Object { [uint32]$_ })
+    if ([string]$NativeProcess.Role -cne 'fixture-server' -or -not $Snapshot.Complete -or -not $Snapshot.Stable -or
+        $Snapshot.RootExited -or $root -eq 0 -or $root -ne [uint32]$NativeProcess.Job.RootProcessId -or
+        $ids.Count -ne 2 -or @($ids | Where-Object { $_ -eq $root }).Count -ne 1) { throw $invalid }
+    $child = [uint32](@($ids | Where-Object { $_ -ne $root })[0])
+    if ($child -eq 0) { throw $invalid }
+    $rows = @(Get-CvrRuntimeProcessSnapshot | Where-Object { [uint32]$_.ProcessId -eq $child })
+    $path = [IO.Path]::GetFullPath((Join-Path ([Environment]::SystemDirectory) 'conhost.exe'))
+    $started = $NativeProcess.Job.StartedUtc
+    if ($rows.Count -ne 1 -or [string]$rows[0].Name -ine 'conhost.exe' -or
+        [uint32]$rows[0].ParentProcessId -ne $root -or $rows[0].CreationUtc -isnot [DateTime] -or
+        $started -isnot [DateTime] -or $rows[0].CreationUtc -lt $started.AddTicks(-10) -or
+        $rows[0].CreationUtc -gt [DateTime]::UtcNow.AddSeconds(1) -or
+        [string]::IsNullOrEmpty([string]$rows[0].ExecutablePath) -or
+        [IO.Path]::GetFullPath([string]$rows[0].ExecutablePath) -ine $path) { throw $invalid }
+    Assert-CvrRuntimeProbeNoReparsePath -Path $path
+    $owner = Get-CvrRuntimeProcessOwnerSid -Process $rows[0]
+    if ($owner -cne $ExpectedOwnerSid) { throw $invalid }
+    $sha = (Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+    $acl = Get-CvrRuntimeProbeAclSha -Path $path
+    $after = Get-CvrNativeJobProcessIdSnapshot -NativeProcess $NativeProcess
+    $afterIds = @($after.ProcessIds | ForEach-Object { [uint32]$_ })
+    if (-not $after.Complete -or -not $after.Stable -or $after.RootExited -or
+        [uint32]$after.RootProcessId -ne $root -or $afterIds.Count -ne 2 -or
+        $afterIds -notcontains $root -or $afterIds -notcontains $child) { throw $invalid }
+    return [PSCustomObject]@{ ProcessId=$child; CreationUtc=$rows[0].CreationUtc; Sha256=$sha; AclSha256=$acl; OwnerSid=$owner }
+}
+
 function Get-CvrIdleHostExerciseProcessIdentity {
     param(
         [Parameter(Mandatory)][object]$NativeProcess,
@@ -1376,13 +1412,16 @@ function Get-CvrIdleHostExerciseProcessIdentity {
         $jobIdentityValid = $remainingMs -gt 0 -and $jobSnapshot.Complete -and $jobSnapshot.Stable -and -not $jobSnapshot.RootExited -and
             [uint64]$jobSnapshot.RootProcessId -ne 0 -and @($jobSnapshot.ProcessIds).Count -eq 1 -and
             [uint64]$jobSnapshot.ProcessIds[0] -eq [uint64]$jobSnapshot.RootProcessId
-        if ($jobIdentityValid) { break }
+        $conhostCandidate = [string]$NativeProcess.Role -ceq 'fixture-server' -and
+            $remainingMs -gt 0 -and $jobSnapshot.Complete -and $jobSnapshot.Stable -and -not $jobSnapshot.RootExited -and
+            [uint64]$jobSnapshot.RootProcessId -ne 0 -and @($jobSnapshot.ProcessIds).Count -eq 2
+        if ($jobIdentityValid -or $conhostCandidate) { break }
         if ($remainingMs -le 0 -or $jobSnapshot.RootExited -or $jobSnapshot.Complete -or $jobSnapshot.Stable -or
             $jobSnapshot.FailureReason -notin @('race','incomplete')) { break }
         Start-Sleep -Milliseconds ([Math]::Min(50,[int]$remainingMs))
     } while ($true)
     $identityWatch.Stop()
-    if (-not $jobIdentityValid) {
+    if (-not $jobIdentityValid -and -not $conhostCandidate) {
         $reason = if ([string]$jobSnapshot.FailureReason -cin @('none','job-query','root-exited','race','incomplete','root-missing','invalid','unknown')) { [string]$jobSnapshot.FailureReason } else { 'unknown' }
         Write-Host ('STCVRC_HOST_JOB_IDENTITY_FAILURE reason={0} complete={1} stable={2} rootExited={3} members={4} elapsed_ms={5}' -f $reason,[bool]$jobSnapshot.Complete,[bool]$jobSnapshot.Stable,[bool]$jobSnapshot.RootExited,@($jobSnapshot.ProcessIds).Count,$identityWatch.ElapsedMilliseconds)
         throw 'Host exercise process job identity is ambiguous.'
@@ -1402,6 +1441,10 @@ function Get-CvrIdleHostExerciseProcessIdentity {
         $identityStage = 'host-owner'
         $ownerSid = Get-CvrRuntimeProcessOwnerSid -Process $rows[0]
         if ($ownerSid -cne $ExpectedOwnerSid) { throw 'Host exercise process owner differs from the current operator.' }
+        $conhostBefore = $null
+        if ($conhostCandidate) {
+            $conhostBefore = Get-CvrIdleHostExerciseConhostIdentity -NativeProcess $NativeProcess -Snapshot $jobSnapshot -ExpectedOwnerSid $ExpectedOwnerSid
+        }
         $identityStage = 'host-acl'
         $aclSha = Get-CvrRuntimeProbeAclSha -Path $Path
         $expected = [PSCustomObject]@{
@@ -1413,6 +1456,16 @@ function Get-CvrIdleHostExerciseProcessIdentity {
         }
         $identityStage = 'host-probe'
         $verified = Assert-CvrRuntimeProbeProcess -Expected $expected -CanonicalPath ([string]$expected.imagePath) -ExpectedOwnerSid $ExpectedOwnerSid -IdentityTrace -DiagnosticFirstCreationUtc $rows[0].CreationUtc -DiagnosticJob $NativeProcess
+        if ($conhostBefore) {
+            $afterSnapshot = Get-CvrNativeJobProcessIdSnapshot -NativeProcess $NativeProcess
+            $conhostAfter = Get-CvrIdleHostExerciseConhostIdentity -NativeProcess $NativeProcess -Snapshot $afterSnapshot -ExpectedOwnerSid $ExpectedOwnerSid
+            if ($conhostAfter.ProcessId -ne $conhostBefore.ProcessId -or
+                $conhostAfter.CreationUtc -ne $conhostBefore.CreationUtc -or
+                $conhostAfter.Sha256 -cne $conhostBefore.Sha256 -or
+                $conhostAfter.AclSha256 -cne $conhostBefore.AclSha256 -or
+                $conhostAfter.OwnerSid -cne $conhostBefore.OwnerSid) { throw 'Host exercise system console identity changed.' }
+            Write-Host 'STCVRC_HOST_SYSTEM_CONSOLE_IDENTITY result=PASS parent=True owner=True path=True sha=True acl=True reverified=True'
+        }
         return [PSCustomObject]@{
             processId = [int]$verified.ProcessId
             startTimeUtc = [DateTime]$rows[0].CreationUtc
