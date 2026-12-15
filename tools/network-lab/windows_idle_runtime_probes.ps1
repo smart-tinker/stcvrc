@@ -214,6 +214,27 @@ function Get-CvrRuntimeProbeAclSha {
     }
 }
 
+function Get-CvrRuntimeProbeOwnerProcessState {
+    param([Parameter(Mandatory)][object]$ProcessRecord)
+    $process = $null
+    try {
+        $processId = [int]$ProcessRecord.ProcessId
+        if ($processId -le 0) { return 'unknown' }
+        try { $process = [Diagnostics.Process]::GetProcessById($processId) }
+        catch {
+            if ($_.Exception.GetBaseException() -is [ArgumentException]) { return 'absent' }
+            return 'unknown'
+        }
+        if ($process.HasExited) { return 'exited' }
+        if ($ProcessRecord.CreationDate -isnot [DateTime]) { return 'unknown' }
+        $delta = ($process.StartTime.ToUniversalTime() - $ProcessRecord.CreationDate.ToUniversalTime()).Duration()
+        if ($process.HasExited) { return 'exited' }
+        if ($delta.TotalMilliseconds -le 1000) { return 'time-close' }
+        return 'time-different'
+    } catch { return 'unknown' }
+    finally { if ($process) { $process.Dispose() } }
+}
+
 function Get-CvrRuntimeProbeOwnerSid {
     param([Parameter(Mandatory = $true)][object]$ProcessRecord, [switch]$IdentityTrace)
     try {
@@ -224,7 +245,21 @@ function Get-CvrRuntimeProbeOwnerSid {
         return [string]$owner.Sid
     } catch {
         if ($_.Exception.Message -match '^CVR_RUNTIME_PROBE:') { throw }
-        if ($IdentityTrace) { Write-CvrRuntimeIdentityDiagnostic -Stage 'owner-cim' -ErrorRecord $_ }
+        if ($IdentityTrace) {
+            $ownerError = $_
+            Write-CvrRuntimeIdentityDiagnostic -Stage 'owner-cim' -ErrorRecord $ownerError
+            $exception = $ownerError.Exception
+            for ($i = 0; $exception -and $i -lt 5; $i++) {
+                if ($exception.GetType().FullName -ceq 'Microsoft.Management.Infrastructure.CimException') {
+                    if ([int]$exception.NativeErrorCode -eq 6) {
+                        $state = Get-CvrRuntimeProbeOwnerProcessState -ProcessRecord $ProcessRecord
+                        Write-Host ('STCVRC_HOST_OWNER_NOT_FOUND processAfterFailure={0}' -f $state)
+                    }
+                    break
+                }
+                $exception = $exception.InnerException
+            }
+        }
         Stop-CvrRuntimeProbe 'process-identity'
     }
 }

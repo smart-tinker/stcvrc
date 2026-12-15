@@ -198,6 +198,18 @@ try {
         ($imageDiagnostic -join ' ').Contains($imagePath)) { throw 'identity-image-diagnostic-redaction' }
     Write-Host 'STCVRC_CASE issue=135 case=identity-image-diagnostic result=PASS cases=6 redacted=True'
 
+    $phase = 'owner-not-found-diagnostic'
+    $diagnosticSelf = [Diagnostics.Process]::GetCurrentProcess()
+    try {
+        $record = [PSCustomObject]@{ ProcessId=$diagnosticSelf.Id; CreationDate=$diagnosticSelf.StartTime.ToUniversalTime() }
+        if ((Get-CvrRuntimeProbeOwnerProcessState -ProcessRecord $record) -cne 'time-close') { throw 'owner-state-live' }
+        $record.CreationDate = $record.CreationDate.AddSeconds(-10)
+        if ((Get-CvrRuntimeProbeOwnerProcessState -ProcessRecord $record) -cne 'time-different') { throw 'owner-state-time' }
+        $record.CreationDate = $null
+        if ((Get-CvrRuntimeProbeOwnerProcessState -ProcessRecord $record) -cne 'unknown') { throw 'owner-state-unknown' }
+    } finally { $diagnosticSelf.Dispose() }
+    Write-Host 'STCVRC_CASE issue=135 case=owner-not-found-diagnostic result=PASS live=True different=True unknown=True'
+
     $phase = 'full-process-snapshot-identity'
     $self = [Diagnostics.Process]::GetCurrentProcess()
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
