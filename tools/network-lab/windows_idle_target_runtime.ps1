@@ -1774,7 +1774,7 @@ rules:
         $serverStartedUtc = [DateTime]::UtcNow
         $serverDeadlineWatch = [Diagnostics.Stopwatch]::StartNew()
         try {
-            $serverNative = Start-CvrNativeJobProcess -Role 'fixture-server' -DetachedConsole -FilePath $powershellPath -ExpectedSha256 $powershellSha -ArgumentList @(
+            $serverNative = Start-CvrNativeJobProcess -Role 'fixture-server' -FilePath $powershellPath -ExpectedSha256 $powershellSha -ArgumentList @(
                 '-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File',$serverScriptPath,
                 '-Port',[string]$serverPort,'-Challenge',$challenge,'-HostName',$hostName,'-BodyBase64',[Convert]::ToBase64String($bodyBytes),'-ReadyPath',$readyPath,'-StatusPath',$serverStatusPath
             ) -WorkingDirectory $workDirectory -DeadlineWatch $serverDeadlineWatch -DeadlineMilliseconds 30000 -CleanupTimeoutMilliseconds 10000
