@@ -2329,6 +2329,16 @@ exit ([int]$operatorExitCode)
         return $records.ToArray()
     }
 
+    $shaVector = Get-CvrByteArraySha256 -Bytes ([byte[]]@(97,98,99))
+    Assert-PreflightTest ($shaVector -ceq 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad') 'SHA256 vector mismatch.'
+    foreach ($invalidBytes in @([PSCustomObject]@{ value=$null },[PSCustomObject]@{ value=[byte[]]@() })) {
+        $rejected = $false
+        try { $null = Get-CvrByteArraySha256 -Bytes $invalidBytes.value } catch {
+            $rejected = $_.Exception.GetBaseException().Message -ceq 'Byte array is required for SHA256.'
+        }
+        Assert-PreflightTest $rejected 'SHA256 invalid input was not rejected.'
+    }
+
     $phaseParserProbePath = Join-Path $localRoot ('capture-phase-parser-' + [Guid]::NewGuid().ToString('N') + '.txt')
     $phaseParserProbeBytes = [Text.Encoding]::ASCII.GetBytes(
         'binding-start|17' + [Environment]::NewLine + 'plan-child-wait|45027' + [Environment]::NewLine +

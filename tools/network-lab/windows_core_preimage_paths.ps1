@@ -19,7 +19,8 @@ function Get-CvrStringSha256 {
 }
 
 function Get-CvrByteArraySha256 {
-    param([Parameter(Mandatory = $true)][byte[]]$Bytes)
+    param([byte[]]$Bytes)
+    if ($null -eq $Bytes -or $Bytes.Length -eq 0) { throw 'Byte array is required for SHA256.' }
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
         return [BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-', '').ToLowerInvariant()
@@ -171,6 +172,7 @@ function Get-CvrCorePreimageBackupBytes {
         $bytes = [IO.File]::ReadAllBytes($backupPath)
         if ($null -ne $PreflightTrace) { Write-CvrIdlePreflightGuardPhase -Trace $PreflightTrace -Phase ($tracePrefix + 'sha256-start') }
         $backupSha = Get-CvrByteArraySha256 -Bytes $bytes
+        if ($null -ne $PreflightTrace) { Write-CvrIdlePreflightGuardPhase -Trace $PreflightTrace -Phase ($tracePrefix + 'sha256-complete') }
         $diagnostic = "SHA256 expected=$expectedSha actual=$backupSha"
         if ($backupSha -ine $expectedSha) { throw 'backup bytes do not match the pinned preimage' }
         return ,$bytes
