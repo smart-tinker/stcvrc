@@ -7,6 +7,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $stageManifestSha256 = $ExpectedPackageManifestSha256
 $driverStageBinding = $null
+$driverBootstrapHandles = [Collections.Generic.List[IO.FileStream]]::new()
 $phase = 'stage-root'
 $applyPassed = $false
 $fixtureFailureType = $null
@@ -18,7 +19,7 @@ $fixtureFailureScriptRole = 'unknown'
 $fixtureFailureAssertion = 'unknown'
 
 function Get-CaptureOperatorPhaseRecords([string]$Path) {
-    $pattern = '^(?<phase>guard-(?:baseline|pin-(?:gui258|serviceExe258|programFilesCore|serviceCore|candidateCore|updateInstaller|updateHelper|recoveryInstaller|recoveryHelper)|core-(?:programFilesCore|serviceCore)-(?:backup|live))-(?:start|complete)|worker-pending|(?:package-stage|plan|capture-receipt|normalize-capture|idle-baseline|synthetic-delay)-(?:start|complete)|operator-start|binding-start|binding-complete|observe-start|capture-guard|rollback-paths|rollback-legacy-state|rollback-gui-preimage|rollback-service-preimage|rollback-target-capture|rollback-state-validation|capture-start|plan-start|preflight-start|post-preflight-observation|complete|plan-writer-(?:capture-validation|rollback-validation|stage-binding|receipt-validation|plan-write)-(?:start|complete)|(?:capture|plan|preflight)-(?:request-serialize|process-start|stdin-write|stdin-closed|stdin-empty|child-wait|child-exited|output-drain|complete))\|(?<milliseconds>[0-9]{1,8})$'
+    $pattern = '^(?<phase>guard-(?:baseline|pin-(?:gui258|serviceExe258|programFilesCore|serviceCore|candidateCore|updateInstaller|updateHelper|recoveryInstaller|recoveryHelper)|core-(?:programFilesCore|serviceCore)-(?:backup|live|backup-(?:metadata|paths|directory-acl|file-acl|read|sha256)))-(?:start|complete)|worker-pending|(?:package-stage|plan|capture-receipt|normalize-capture|idle-baseline|synthetic-delay)-(?:start|complete)|operator-start|binding-start|binding-complete|observe-start|capture-guard|rollback-paths|rollback-legacy-state|rollback-gui-preimage|rollback-service-preimage|rollback-target-capture|rollback-state-validation|capture-start|plan-start|preflight-start|post-preflight-observation|complete|plan-writer-(?:capture-validation|rollback-validation|stage-binding|receipt-validation|plan-write)-(?:start|complete)|(?:capture|plan|preflight)-(?:request-serialize|process-start|stdin-write|stdin-closed|stdin-empty|child-wait|child-exited|output-drain|complete))\|(?<milliseconds>[0-9]{1,8})$'
     $records = [Collections.Generic.List[object]]::new()
     foreach ($line in [IO.File]::ReadAllLines($Path,[Text.Encoding]::ASCII)) {
         $match = [regex]::Match($line,$pattern)
@@ -45,9 +46,15 @@ try {
 
     $phase = 'manifest'
     $manifestPath = Join-Path $stagePath 'source-manifest.json'
-    $manifestHash = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+    $manifestItem = Get-Item -LiteralPath $manifestPath -Force -ErrorAction Stop
+    if ($manifestItem.PSIsContainer -or (([int]$manifestItem.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0) -or $manifestItem.Length -gt 1048576) { throw 'manifest-file' }
+    $manifestStream = [IO.File]::Open($manifestPath,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    $driverBootstrapHandles.Add($manifestStream)
+    $manifestHash = (Get-FileHash -InputStream $manifestStream -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
     if ($manifestHash -cne $stageManifestSha256.ToLowerInvariant()) { throw 'manifest-pin' }
-    $manifestText = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($manifestPath))
+    $manifestStream.Position = 0
+    $manifestReader = [IO.StreamReader]::new($manifestStream,[Text.UTF8Encoding]::new($false,$true),$false,4096,$true)
+    try { $manifestText = $manifestReader.ReadToEnd() } finally { $manifestReader.Dispose() }
     $manifest = ConvertFrom-Json -InputObject $manifestText -ErrorAction Stop
     if ([int]$manifest.schemaVersion -ne 1) { throw 'manifest-schema' }
 
@@ -74,7 +81,9 @@ try {
             (([int]$item.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0)) {
             throw 'required-stage-file'
         }
-        $actualSha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+        $stageStream = [IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+        $driverBootstrapHandles.Add($stageStream)
+        $actualSha256 = (Get-FileHash -InputStream $stageStream -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
         if ($actualSha256 -ine ([string]$entries[0].sha256).ToLowerInvariant()) { throw 'required-stage-hash' }
     }
 
@@ -96,8 +105,8 @@ try {
 
     $phase = 'stage-binding'
     $driverStageBinding = Get-CvrIdlePackageStageBinding -StageRoot $stagePath -ExpectedStageRoot $stagePath -ExpectedPackageManifestSha256 $stageManifestSha256
-    foreach ($handle in @($driverStageBinding.OpenFiles)) { if ($handle) { $handle.Dispose() } }
-    $driverStageBinding = $null
+    $probeLibrary = Join-Path $networkLabRoot 'windows_idle_runtime_probes.ps1'
+    . $probeLibrary -Mode Library -ExpectedStageRoot $stagePath -ExpectedPackageManifestSha256 $stageManifestSha256
 
     if ($env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_REPOSITORY -ne 'smart-tinker/stcvrc' -or
         [IO.Path]::GetFullPath([string]$env:STCVRC_STAGE_ROOT) -ine $stagePath) { throw 'hosted-runner' }
@@ -289,6 +298,22 @@ try {
     if (-not $slotRefused) { throw 'wrong-core-slot-accepted' }
     $null = Assert-CvrCorePairPreimage -Preimage $capture.corePair -Phase 'issue 135 refused core slot'
     $null = Assert-CvrLegacyState -Expected $capture.rollbackState.legacyState -Phase 'issue 135 refused core slot'
+    $junction = Join-Path $local ('reparse-test-' + [Guid]::NewGuid().ToString('N'))
+    $junctionCreated = $false
+    $junctionRefused = $false
+    try {
+        $null = New-Item -ItemType Junction -Path $junction -Target $local -ErrorAction Stop
+        $junctionCreated = $true
+        try { $null = Assert-CvrRuntimeProbeNoReparsePath -Path (Join-Path $junction 'capture-seed.json') }
+        catch { $junctionRefused = $_.Exception.GetBaseException().Message -ceq 'CVR_RUNTIME_PROBE:process-identity' }
+        if (-not $junctionRefused) { throw 'junction-accepted' }
+    } finally {
+        if ($junctionCreated) { [IO.Directory]::Delete($junction) }
+    }
+    if (Test-Path -LiteralPath $junction) { throw 'junction-retained' }
+    $null = Assert-CvrCorePairPreimage -Preimage $capture.corePair -Phase 'issue 135 refused junction'
+    $null = Assert-CvrLegacyState -Expected $capture.rollbackState.legacyState -Phase 'issue 135 refused junction'
+    Write-Host 'STCVRC_CASE issue=135 case=reparse-refused result=PASS action=not-run'
     Write-Host 'STCVRC_CASE issue=135 case=wrong-core-slot result=PASS action=not-run'
     $phase = 'invalid-plan'
     $invalid = @{}; foreach ($key in $arguments.Keys) { $invalid[$key] = $arguments[$key] }
@@ -338,8 +363,6 @@ try {
     $fresh = Get-CvrIdleOperatorFreshObservation -Capture $capture -ExpectedPins $pins
     $null = Assert-CvrIdleFreshObservation -Capture $capture -Fresh $fresh
 
-    $probeLibrary = Join-Path $networkLabRoot 'windows_idle_runtime_probes.ps1'
-    . $probeLibrary -Mode Library -ExpectedStageRoot $stagePath -ExpectedPackageManifestSha256 $stageManifestSha256
     $runtimePath = [IO.Path]::GetFullPath((Join-Path $networkLabRoot 'windows_idle_target_runtime.ps1'))
     $exercise = @(Get-Command -Name Invoke-CvrIdleHostCoreExercise -CommandType Function -All | Where-Object {
         $_.ScriptBlock.File -and [IO.Path]::GetFullPath([string]$_.ScriptBlock.File) -ieq $runtimePath
@@ -374,6 +397,7 @@ try {
         original=(Get-Item -LiteralPath 'Function:\Stop-CvrNativeProcessTree' -ErrorAction Stop).ScriptBlock
         stops=[Collections.Generic.List[object]]::new()
         injected=[bool]$false
+        injectedError=$null
     }
     $stopWrapper = {
         [CmdletBinding()]
@@ -382,11 +406,14 @@ try {
         $stopState.stops.Add([PSCustomObject]@{ role=[string]$NativeProcess.Role; confirmed=[bool]$actual.confirmed })
         if (-not $stopState.injected -and $NativeProcess.Role -ceq 'fixture-helper') {
             $stopState.injected = $true
-            return [PSCustomObject]@{ confirmed=[bool]$false; result=$actual.result; exception=(New-CvrNativeProcessException -Role 'fixture-helper' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false) }
+            $stopState.injectedError = New-CvrNativeProcessException -Role 'fixture-helper' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false
+            return [PSCustomObject]@{ confirmed=[bool]$false; result=$actual.result; exception=$stopState.injectedError }
         }
         return $actual
     }.GetNewClosure()
     $beforeWork = @(Get-ChildItem -LiteralPath $local -Directory -Filter 'host-exercise-*' -ErrorAction Stop | ForEach-Object { $_.FullName })
+    $handoffFilter = '^(capture-idle|prepared-idle|preflight-idle)-[0-9a-f]{32}$'
+    $beforeHandoffs = @(Get-ChildItem -LiteralPath $local -Directory -ErrorAction Stop | Where-Object { $_.Name -cmatch $handoffFilter } | ForEach-Object { $_.Name } | Sort-Object)
     $stopError = $null
     Set-Item -LiteralPath 'Function:\Stop-CvrNativeProcessTree' -Value $stopWrapper -Force -ErrorAction Stop
     try {
@@ -398,9 +425,14 @@ try {
         $blocked = [string]$_.Exception.GetBaseException().Message -ceq 'CVR runtime mutation is blocked because process stop was not proven.'
     }
     $work = @(Get-ChildItem -LiteralPath $local -Directory -Filter 'host-exercise-*' -ErrorAction Stop | Where-Object { $_.FullName -notin $beforeWork })
+    $afterHandoffs = @(Get-ChildItem -LiteralPath $local -Directory -ErrorAction Stop | Where-Object { $_.Name -cmatch $handoffFilter } | ForEach-Object { $_.Name } | Sort-Object)
     if (-not $stopState.injected -or $stopState.stops.Count -ne 2 -or
         @($stopState.stops | Where-Object { -not $_.confirmed }).Count -ne 0 -or
-        $stopError -isnot [Stcvrc.CvrNativeProcessException] -or $stopError.TreeStopped -or
+        $stopError -isnot [Stcvrc.CvrNativeProcessException] -or
+        -not [object]::ReferenceEquals($stopError,$stopState.injectedError) -or
+        $stopError.Role -cne 'fixture-helper' -or $stopError.Reason -cne 'tree-stop-unconfirmed' -or
+        $stopError.TreeStopped -or $stopError.TimedOut -or
+        ($beforeHandoffs -join ',') -cne ($afterHandoffs -join ',') -or
         -not (Test-CvrNativeJobStopUnconfirmed -ErrorValue $stopError) -or -not $blocked -or $work.Count -ne 1 -or
         [IO.Path]::GetDirectoryName($work[0].FullName) -ine [IO.Path]::GetFullPath($local)) { throw 'typed-stop-proof' }
     $null = Assert-CvrIdleCaptureAcl -Path $work[0].FullName -Directory
@@ -448,6 +480,9 @@ try {
         $fixtureFailureAssertion = [regex]::Replace($failureMessage, '\s+', '_')
     }
 } finally {
+    foreach ($handle in $driverBootstrapHandles) {
+        try { $handle.Dispose() } catch { $fixtureFailureType = 'IOException' }
+    }
     if ($driverStageBinding -and $driverStageBinding.OpenFiles) {
         foreach ($handle in $driverStageBinding.OpenFiles) {
             if ($handle) {

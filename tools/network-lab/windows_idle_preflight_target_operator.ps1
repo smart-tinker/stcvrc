@@ -23,6 +23,8 @@ function Assert-CvrIdleInstalledCoreSlots {
         [IO.Path]::GetFullPath([string]$Capture.corePair.service.path) -ine [IO.Path]::GetFullPath((Join-Path $programData 'clash-verge-service\cores\verge-mihomo.exe'))) {
         throw 'Installed CVR core slots do not match the registered installation.'
     }
+    $null = Assert-CvrRuntimeProbeNoReparsePath -Path ([string]$Capture.corePair.programFiles.path)
+    $null = Assert-CvrRuntimeProbeNoReparsePath -Path ([string]$Capture.corePair.service.path)
 }
 
 function Assert-CvrIdlePackagedCandidateIdentity {

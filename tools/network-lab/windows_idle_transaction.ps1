@@ -282,7 +282,7 @@ function Write-CvrIdlePreflightGuardPhase {
     param([object]$Trace, [string]$Phase)
     if ($null -eq $Trace) { return }
     if ([string]::IsNullOrWhiteSpace([string]$env:STCVRC_TEST_CAPTURE_PHASE_PATH) -or
-        $Phase -cnotmatch '^guard-(baseline|pin-(gui258|serviceExe258|programFilesCore|serviceCore|candidateCore|updateInstaller|updateHelper|recoveryInstaller|recoveryHelper)|core-(programFilesCore|serviceCore)-(backup|live))-(start|complete)$') {
+        $Phase -cnotmatch '^guard-(baseline|pin-(gui258|serviceExe258|programFilesCore|serviceCore|candidateCore|updateInstaller|updateHelper|recoveryInstaller|recoveryHelper)|core-(programFilesCore|serviceCore)-(?:backup|live|backup-(?:metadata|paths|directory-acl|file-acl|read|sha256)))-(start|complete)$') {
         throw 'Invalid Preflight guard trace phase.'
     }
     $root = [IO.Path]::GetFullPath([string]$Trace.StageRoot)
@@ -438,7 +438,7 @@ function Assert-CvrIdleTargetCapture {
                 throw 'missing live core'
             }
             Write-CvrIdlePreflightGuardPhase -Trace $PreflightTrace -Phase ('guard-core-' + $entryInfo.pin + '-backup-start')
-            $null = Get-CvrCorePreimageBackupBytes -Entry $entry -Role $entryInfo.role
+            $null = Get-CvrCorePreimageBackupBytes -Entry $entry -Role $entryInfo.role -PreflightTrace $PreflightTrace
             Write-CvrIdlePreflightGuardPhase -Trace $PreflightTrace -Phase ('guard-core-' + $entryInfo.pin + '-backup-complete')
             Write-CvrIdlePreflightGuardPhase -Trace $PreflightTrace -Phase ('guard-core-' + $entryInfo.pin + '-live-start')
             $liveHash = (Get-CvrFileSha256 -LiteralPath $livePath)
