@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedPackageManifestSha256,
     [ValidateRange(1, 300)][int]$TimeoutSeconds = 30,
     [ValidateRange(0, 10)][int]$SyntheticTestDelaySeconds = 0,
+    [string]$PhaseTracePath,
     [switch]$Worker
 )
 
@@ -48,7 +49,18 @@ function Convert-CvrPreflightCoreEntry([object]$Entry) {
     }
 }
 
+function Write-CvrPreflightWorkerPhase([string]$Name) {
+    if (-not $script:preflightWorkerTrace) { return }
+    if ($Name -cnotmatch '^(package-stage|plan|capture-receipt|normalize-capture|idle-baseline|synthetic-delay)-(start|complete)$') { throw 'trace phase' }
+    $elapsed = [long]$script:preflightWorkerWatch.ElapsedMilliseconds
+    if ($elapsed -gt 300000) { return }
+    $null = Assert-CvrIdleCaptureAcl -Path $script:preflightWorkerTrace
+    [IO.File]::AppendAllText($script:preflightWorkerTrace, ('{0}|{1}' -f $Name,$elapsed) + [Environment]::NewLine, [Text.Encoding]::ASCII)
+}
+
 function Invoke-CvrIdlePreflightWorker {
+    $script:preflightWorkerTrace = $null
+    $script:preflightWorkerWatch = [Diagnostics.Stopwatch]::StartNew()
     $stage = 'load-helpers'
     $binding = $null
     try {
@@ -57,13 +69,29 @@ function Invoke-CvrIdlePreflightWorker {
         . (Join-Path $PSScriptRoot 'windows_idle_transaction.ps1')
 
         $root = [IO.Path]::GetFullPath($ExpectedStageRoot)
+        if ($PhaseTracePath) {
+            if ([string]::IsNullOrWhiteSpace([string]$env:STCVRC_TEST_CAPTURE_PHASE_PATH)) { throw 'trace disabled' }
+            $trace = [IO.Path]::GetFullPath($PhaseTracePath)
+            $traceDirectory = [IO.Path]::GetDirectoryName($trace)
+            $local = [IO.Path]::GetFullPath((Join-Path $root 'local'))
+            if ([IO.Path]::GetFileName($trace) -cne 'worker-phase.txt' -or
+                [IO.Path]::GetDirectoryName($traceDirectory) -ine $local -or
+                [IO.Path]::GetFileName($traceDirectory) -cnotmatch '^preflight-idle-[0-9a-f]{32}$') { throw 'trace path' }
+            $null = Assert-CvrIdleCaptureAcl -Path $local -Directory
+            $null = Assert-CvrIdleCaptureAcl -Path $traceDirectory -Directory
+            $null = Assert-CvrIdleCaptureAcl -Path $trace
+            $script:preflightWorkerTrace = $trace
+        }
         $stage = 'package-stage'
+        Write-CvrPreflightWorkerPhase 'package-stage-start'
         $binding = Get-CvrIdlePackageStageBinding -StageRoot $root -ExpectedStageRoot $root -ExpectedPackageManifestSha256 $ExpectedPackageManifestSha256
         $null = Assert-CvrIdleCaptureAcl -Path $root -Directory
         $local = [IO.Path]::GetFullPath((Join-Path $root 'local'))
         $null = Assert-CvrIdleCaptureAcl -Path $local -Directory
 
+        Write-CvrPreflightWorkerPhase 'package-stage-complete'
         $stage = 'plan'
+        Write-CvrPreflightWorkerPhase 'plan-start'
         $planPath = Assert-CvrPreflightPlanPath -Path $PlanPath -Root $root
         $planDirectory = [IO.Path]::GetDirectoryName($planPath)
         $null = Assert-CvrIdleCaptureAcl -Path $planDirectory -Directory
@@ -88,7 +116,9 @@ function Invoke-CvrIdlePreflightWorker {
             $plan.corePair -isnot [PSCustomObject] -or
             -not $plan.corePair.programFiles -or -not $plan.corePair.service) { throw 'plan shape' }
 
+        Write-CvrPreflightWorkerPhase 'plan-complete'
         $stage = 'capture-receipt'
+        Write-CvrPreflightWorkerPhase 'capture-receipt-start'
         $captureDirectory = [IO.Path]::GetFullPath([string]$plan.captureDirectory)
         $receiptPath = [IO.Path]::GetFullPath([string]$plan.captureReceiptPath)
         if ([IO.Path]::GetDirectoryName($captureDirectory) -ine $local -or
@@ -112,7 +142,9 @@ function Invoke-CvrIdlePreflightWorker {
             [IO.Path]::GetFullPath([string]$receipt.packageStageBinding.stageRoot) -ine $root -or
             [string]$receipt.packageStageBinding.sourceManifestSha256 -ine $ExpectedPackageManifestSha256) { throw 'receipt binding' }
 
+        Write-CvrPreflightWorkerPhase 'capture-receipt-complete'
         $stage = 'normalize-capture'
+        Write-CvrPreflightWorkerPhase 'normalize-capture-start'
         $pins = [ordered]@{}
         foreach ($property in @($plan.expectedPins.PSObject.Properties)) {
             if ($property.Value -isnot [string]) { throw 'pins' }
@@ -140,13 +172,18 @@ function Invoke-CvrIdlePreflightWorker {
             }
         }
 
+        Write-CvrPreflightWorkerPhase 'normalize-capture-complete'
         $stage = 'idle-baseline'
+        Write-CvrPreflightWorkerPhase 'idle-baseline-start'
         $valid = Assert-CvrIdleTargetCapture -Capture $capture -ExpectedTargetIdentity ([string]$plan.targetIdentity) -ExpectedPins $pins
         if ($valid -isnot [bool] -or -not $valid) { throw 'idle baseline' }
+        Write-CvrPreflightWorkerPhase 'idle-baseline-complete'
         if ($SyntheticTestDelaySeconds -gt 0) {
             if ([string]$plan.targetIdentity -cne 'stcvrc-ci-synthetic-preflight') { throw 'synthetic delay' }
             $stage = 'synthetic-delay'
+            Write-CvrPreflightWorkerPhase 'synthetic-delay-start'
             Start-Sleep -Seconds $SyntheticTestDelaySeconds
+            Write-CvrPreflightWorkerPhase 'synthetic-delay-complete'
         }
     } catch {
         $failureType = Get-CvrPreflightExceptionType $_
@@ -225,6 +262,14 @@ function Invoke-CvrIdlePreflightParent {
     $parentExitCode = 1
     try {
         $powershell51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $tracePath = $null
+        if (-not [string]::IsNullOrWhiteSpace([string]$env:STCVRC_TEST_CAPTURE_PHASE_PATH)) {
+            $tracePath = Join-Path $directory 'worker-phase.txt'
+            $traceStream = [IO.File]::Open($tracePath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            $traceStream.Dispose()
+            $null = Set-CvrIdleCaptureAcl -Path $tracePath
+            [IO.File]::WriteAllText($tracePath, 'worker-pending|0' + [Environment]::NewLine, [Text.Encoding]::ASCII)
+        }
         $parts = @(
             '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned',
             '-File', (Quote-CvrPreflightArgument $PSCommandPath), '-Worker',
@@ -235,6 +280,7 @@ function Invoke-CvrIdlePreflightParent {
             '-TimeoutSeconds', [string]$TimeoutSeconds,
             '-SyntheticTestDelaySeconds', [string]$SyntheticTestDelaySeconds
         )
+        if ($tracePath) { $parts += @('-PhaseTracePath', (Quote-CvrPreflightArgument $tracePath)) }
         $info = New-Object System.Diagnostics.ProcessStartInfo
         $info.FileName = $powershell51
         $info.Arguments = $parts -join ' '

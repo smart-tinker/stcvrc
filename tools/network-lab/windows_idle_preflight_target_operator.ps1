@@ -554,6 +554,7 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
                     } catch {
                         $recoveryErrorRecord = $_
                         $recoveryException = $recoveryErrorRecord.Exception.GetBaseException()
+                        Assert-CvrIdleRecoveryFailurePropagates -Failure $recoveryException
                         $restoreState.recoveryVerificationErrorType = $recoveryException.GetType().Name
                         $commandName = 'unknown'
                         $commandProperty = $recoveryException.PSObject.Properties['CommandName']

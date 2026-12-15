@@ -2314,7 +2314,7 @@ exit ([int]$operatorExitCode)
     }
 
     function Get-CaptureOperatorPhaseRecords([string]$Path) {
-        $pattern = '^(?<phase>operator-start|binding-start|binding-complete|observe-start|capture-guard|rollback-paths|rollback-legacy-state|rollback-gui-preimage|rollback-service-preimage|rollback-target-capture|rollback-state-validation|capture-start|plan-start|preflight-start|post-preflight-observation|complete|plan-writer-(?:capture-validation|rollback-validation|stage-binding|receipt-validation|plan-write)-(?:start|complete)|(?:capture|plan|preflight)-(?:request-serialize|process-start|stdin-write|stdin-closed|stdin-empty|child-wait|child-exited|output-drain|complete))\|(?<milliseconds>[0-9]{1,8})$'
+        $pattern = '^(?<phase>worker-pending|(?:package-stage|plan|capture-receipt|normalize-capture|idle-baseline|synthetic-delay)-(?:start|complete)|operator-start|binding-start|binding-complete|observe-start|capture-guard|rollback-paths|rollback-legacy-state|rollback-gui-preimage|rollback-service-preimage|rollback-target-capture|rollback-state-validation|capture-start|plan-start|preflight-start|post-preflight-observation|complete|plan-writer-(?:capture-validation|rollback-validation|stage-binding|receipt-validation|plan-write)-(?:start|complete)|(?:capture|plan|preflight)-(?:request-serialize|process-start|stdin-write|stdin-closed|stdin-empty|child-wait|child-exited|output-drain|complete))\|(?<milliseconds>[0-9]{1,8})$'
         $records = [Collections.Generic.List[object]]::new()
         foreach ($line in [IO.File]::ReadAllLines($Path,[Text.Encoding]::ASCII)) {
             $match = [regex]::Match($line,$pattern)
@@ -2348,6 +2348,27 @@ exit ([int]$operatorExitCode)
         Remove-Item -LiteralPath $phaseParserProbePath -Force -ErrorAction Stop
     }
 
+    function Write-PreflightWorkerTrace([string[]]$PreviousDirectories) {
+        if ($script:preflightChildTreeStopUnconfirmed) { return }
+        $directories = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'preflight-idle-*' -ErrorAction Stop |
+            Where-Object { $_.FullName -notin $PreviousDirectories })
+        if ($directories.Count -ne 1) { return }
+        $directory = [IO.Path]::GetFullPath($directories[0].FullName)
+        if ([IO.Path]::GetDirectoryName($directory) -ine [IO.Path]::GetFullPath($localRoot) -or
+            [IO.Path]::GetFileName($directory) -cnotmatch '^preflight-idle-[0-9a-f]{32}$') { return }
+        $trace = Join-Path $directory 'worker-phase.txt'
+        if (-not (Test-Path -LiteralPath $trace -PathType Leaf)) { return }
+        $null = Assert-CvrIdleCaptureAcl -Path $directory -Directory
+        $null = Assert-CvrIdleCaptureAcl -Path $trace
+        if ((Get-Item -LiteralPath $trace -Force -ErrorAction Stop).Length -gt 4096) { throw 'Preflight trace exceeded its limit.' }
+        $records = @(Get-CaptureOperatorPhaseRecords -Path $trace | Where-Object {
+            $_.Phase -cmatch '^(worker-pending|(package-stage|plan|capture-receipt|normalize-capture|idle-baseline|synthetic-delay)-(start|complete))$'
+        })
+        if ($records.Count -eq 0) { return }
+        $last = $records[$records.Count - 1]
+        Write-Host ('STCVRC_PREFLIGHT_WORKER_PHASE phase={0} elapsed_ms={1}' -f $last.Phase,$last.Milliseconds)
+    }
+
     function Invoke-CaptureOperatorScenario([string]$Name, [object]$Scenario) {
         $scenarioPath = Save-CaptureOperatorScenario -Name $Name -Scenario $Scenario
         $caseName = if ($Name -ceq 'valid') {
@@ -2360,8 +2381,13 @@ exit ([int]$operatorExitCode)
         $phasePath = Join-Path $localRoot ('capture-phase-' + [Guid]::NewGuid().ToString('N') + '.txt')
         Write-PreflightTestFile -Path $phasePath -Bytes ([Text.Encoding]::ASCII.GetBytes(('operator-start|0' + [Environment]::NewLine))) -Protected
         $phaseWatch = [Diagnostics.Stopwatch]::StartNew()
+        $preflightTraceDirectoriesBefore = @()
+        if ($caseName -ceq 'capture-operator-valid-issue135') {
+            $preflightTraceDirectoriesBefore = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'preflight-idle-*' -ErrorAction Stop | ForEach-Object { $_.FullName })
+        }
         try {
             $invocation = Invoke-CaptureOperatorTestCommand -BootstrapPath $bootstrapPath -OperatorPath $operatorPath -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -RequestPath $seedPath -ScenarioPath $scenarioPath -CaseName $caseName -TimeoutSeconds 30 -ProgressPath $phasePath
+            if ($caseName -ceq 'capture-operator-valid-issue135') { Write-PreflightWorkerTrace -PreviousDirectories $preflightTraceDirectoriesBefore }
             $phaseRecords = @(Get-CaptureOperatorPhaseRecords -Path $phasePath)
             if ($Name -ceq 'valid') {
                 $seenPhases = @{}
@@ -2390,6 +2416,7 @@ exit ([int]$operatorExitCode)
             $phaseMilliseconds = 'unknown'
             if (-not $script:preflightChildTreeStopUnconfirmed) {
                 try {
+                    if ($caseName -ceq 'capture-operator-valid-issue135') { Write-PreflightWorkerTrace -PreviousDirectories $preflightTraceDirectoriesBefore }
                     $phaseRecords = @(Get-CaptureOperatorPhaseRecords -Path $phasePath)
                     if ($phaseRecords.Count -gt 0) {
                         $lastPhase = $phaseRecords[$phaseRecords.Count - 1]
@@ -2681,7 +2708,7 @@ exit ([int]$operatorExitCode)
             throw 'Issue 135 staged Apply did not complete and restore the idle baseline.'
         }
         $null = Assert-CvrCorePairPreimage -Preimage $operatorCaptureReceipt.corePair -Phase 'issue 135 packaged Apply final state'
-        $null = Assert-CvrLegacyState -Expected $operatorCaptureReceipt.legacyState -Phase 'issue 135 packaged Apply final state'
+        $null = Assert-CvrLegacyState -Expected $operatorCaptureReceipt.rollbackState.legacyState -Phase 'issue 135 packaged Apply final state'
         $null = Assert-CvrIdleRollbackState -Capture $operatorCaptureReceipt -ExpectedPins $expectedPins -ExpectedLocalRoot $localRoot
         $issue135Fresh = Get-CvrIdleOperatorFreshObservation -Capture $operatorCaptureReceipt -ExpectedPins $expectedPins
         $null = Assert-CvrIdleFreshObservation -Capture $operatorCaptureReceipt -Fresh $issue135Fresh
@@ -2700,28 +2727,25 @@ exit ([int]$operatorExitCode)
 
         $challengeExpected = [Guid]::NewGuid().ToString('N')
         $challengeTampered = if ($challengeExpected -ceq ('0' * 32)) { '1' * 32 } else { '0' * 32 }
-        $challengeStart = [DateTime]::UtcNow.AddSeconds(-1)
-        $challengeEnd = [DateTime]::UtcNow
         $challengeContext = [PSCustomObject]@{
             Capture = $operatorCaptureReceipt
             ExpectedPins = $expectedPins
+            StageRoot = $stageRoot
             SourceManifestSha256 = $manifestSha256
-        }
-        $tamperedChallengeVerification = [PSCustomObject]@{
-            schemaVersion = 1
-            status = 'PASS'
-            phase = 'candidate'
-            challenge = $challengeTampered
-            sourceManifestSha256 = $manifestSha256
-            tunEnabled = [bool]$false
-            startedAtUtc = $challengeStart
-            completedAtUtc = $challengeEnd
         }
         $challengeSnapshotBefore = Get-PreflightTestSnapshot -Paths $issue135TrackedPaths
         $challengeOutputsBefore = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
+        $challengeStart = [DateTime]::UtcNow
+        $challengeControl = Invoke-CvrIdleHostCoreExercise -Context $challengeContext -Phase recovery -Challenge $challengeExpected
+        $challengeEnd = [DateTime]::UtcNow
+        $null = Assert-CvrIdleCoreExerciseReceipt -Verification $challengeControl -Context $challengeContext -Phase recovery -Challenge $challengeExpected -StartedUtc $challengeStart -CompletedUtc $challengeEnd
+        $tamperedProperties = [ordered]@{}
+        foreach ($property in $challengeControl.PSObject.Properties) { $tamperedProperties[$property.Name] = $property.Value }
+        $tamperedProperties.challenge = $challengeTampered
+        $tamperedChallengeVerification = [PSCustomObject]$tamperedProperties
         $challengeFailure = $null
         try {
-            $null = Assert-CvrIdleCoreExerciseReceipt -Verification $tamperedChallengeVerification -Context $challengeContext -Phase candidate -Challenge $challengeExpected -StartedUtc $challengeStart -CompletedUtc $challengeEnd
+            $null = Assert-CvrIdleCoreExerciseReceipt -Verification $tamperedChallengeVerification -Context $challengeContext -Phase recovery -Challenge $challengeExpected -StartedUtc $challengeStart -CompletedUtc $challengeEnd
         } catch { $challengeFailure = $_.Exception.GetBaseException() }
         Assert-PreflightTest (
             $challengeFailure -and

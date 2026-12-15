@@ -360,7 +360,7 @@ function Invoke-CvrStateTransaction {
         throw $actionException
     }
     if (Get-Command -Name Stop-CvrRunnerRuntime -CommandType Function -ErrorAction SilentlyContinue) {
-        try { Stop-CvrRunnerRuntime }
+        try { $null = Stop-CvrRunnerRuntime }
         catch {
             if (Test-CvrLegacyTransactionStopUnconfirmed -ErrorValue $_) { throw $_.Exception }
             throw
