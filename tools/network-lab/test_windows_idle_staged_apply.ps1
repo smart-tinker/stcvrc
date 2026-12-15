@@ -198,6 +198,51 @@ try {
         ($imageDiagnostic -join ' ').Contains($imagePath)) { throw 'identity-image-diagnostic-redaction' }
     Write-Host 'STCVRC_CASE issue=135 case=identity-image-diagnostic result=PASS cases=6 redacted=True'
 
+    $phase = 'snapshot-tuple-diagnostic'
+    $time = [DateTime]::UtcNow
+    $one = [PSCustomObject]@{ ExecutablePath='present'; CreationDate=$time }
+    $noPath = [PSCustomObject]@{ ExecutablePath=''; CreationDate=$time.AddSeconds(-1) }
+    $cases = @(
+        @{ Rows=@(); Count='zero'; Path='unknown'; Creation='unknown'; Exited=$false; Root='alive' }
+        @{ Rows=@($one); Count='one'; Path='present'; Creation='same'; Exited=$false; Root='alive' }
+        @{ Rows=@($noPath); Count='one'; Path='absent'; Creation='different'; Exited=$true; Root='exited' }
+        @{ Rows=@($one,$noPath); Count='many'; Path='unknown'; Creation='unknown'; Exited=$false; Root='alive' }
+    )
+    foreach ($case in $cases) {
+        & {
+            function Get-CvrNativeJobProcessIdSnapshot {
+                param($NativeProcess)
+                return [PSCustomObject]@{
+                    RootProcessId=[uint32]1; RootExited=$NativeProcess.Exited
+                    Complete=$true; Stable=$true; ProcessIds=[uint32[]]@(1)
+                }
+            }
+            $tuple = Get-CvrRuntimeProbeSnapshotTuple -Rows @($case.Rows) -FirstCreationUtc $time -NativeProcess $case -ExpectedProcessId 1
+            if ($tuple.Count -cne $case.Count -or $tuple.Path -cne $case.Path -or
+                $tuple.Creation -cne $case.Creation -or $tuple.JobRoot -cne $case.Root) { throw 'snapshot-tuple-contract' }
+        }
+    }
+    $unknownTuple = Get-CvrRuntimeProbeSnapshotTuple -Rows @([PSCustomObject]@{ ExecutablePath=''; CreationDate=$null }) -FirstCreationUtc $time
+    if ($unknownTuple.Path -cne 'absent' -or $unknownTuple.Creation -cne 'unknown' -or $unknownTuple.JobRoot -cne 'unknown') {
+        throw 'snapshot-tuple-unknown'
+    }
+    $tupleLines = [Collections.Generic.List[string]]::new()
+    $tupleRefused = $false
+    try {
+        & {
+            function Get-CimInstance {
+                [PSCustomObject]@{ ProcessId=[int]1; Name='fixture.exe'; ExecutablePath=''; CreationDate=$time }
+            }
+            function Get-CvrNativeJobProcessIdSnapshot {
+                [PSCustomObject]@{ RootProcessId=[uint32]1; RootExited=$false; Complete=$true; Stable=$true; ProcessIds=[uint32[]]@(1) }
+            }
+            Assert-CvrRuntimeProbeProcess -Expected $diagnosticExpected -CanonicalPath $diagnosticPath -ExpectedOwnerSid 'S-1-0-0' -IdentityTrace -DiagnosticFirstCreationUtc $time -DiagnosticJob ([PSCustomObject]@{})
+        } 6>&1 | ForEach-Object { $tupleLines.Add([string]$_) }
+    } catch { $tupleRefused = $_.Exception.Message -ceq 'CVR_RUNTIME_PROBE:process-identity' }
+    if (-not $tupleRefused -or $tupleLines.Count -ne 3 -or
+        $tupleLines[0] -cne 'STCVRC_HOST_SNAPSHOT_TUPLE count=one path=absent creation=same jobRoot=alive') { throw 'snapshot-tuple-refusal' }
+    Write-Host 'STCVRC_CASE issue=135 case=snapshot-tuple-diagnostic result=PASS cases=6 redacted=True'
+
     $phase = 'owner-not-found-diagnostic'
     $diagnosticSelf = [Diagnostics.Process]::GetCurrentProcess()
     try {

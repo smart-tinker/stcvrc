@@ -334,12 +334,43 @@ function Get-CvrRuntimeProbeImageEvidence {
     }
 }
 
+function Get-CvrRuntimeProbeSnapshotTuple {
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Rows,
+        [object]$FirstCreationUtc,
+        [object]$NativeProcess,
+        [int]$ExpectedProcessId
+    )
+    $count = if ($Rows.Count -eq 0) { 'zero' } elseif ($Rows.Count -eq 1) { 'one' } else { 'many' }
+    $path = 'unknown'
+    $creation = 'unknown'
+    $jobRoot = 'unknown'
+    if ($Rows.Count -eq 1) {
+        $path = if ([string]::IsNullOrEmpty([string]$Rows[0].ExecutablePath)) { 'absent' } else { 'present' }
+        if ($FirstCreationUtc -is [DateTime] -and $Rows[0].CreationDate -is [DateTime]) {
+            $creation = if ($FirstCreationUtc.ToUniversalTime().Ticks -eq $Rows[0].CreationDate.ToUniversalTime().Ticks) { 'same' } else { 'different' }
+        }
+    }
+    if ($null -ne $NativeProcess -and $ExpectedProcessId -gt 0) {
+        try {
+            $snapshot = Get-CvrNativeJobProcessIdSnapshot -NativeProcess $NativeProcess
+            if ([uint64]$snapshot.RootProcessId -eq [uint64]$ExpectedProcessId) {
+                if ($snapshot.RootExited) { $jobRoot = 'exited' }
+                elseif ($snapshot.Complete -and $snapshot.Stable -and @($snapshot.ProcessIds) -contains [uint64]$ExpectedProcessId) { $jobRoot = 'alive' }
+            }
+        } catch { $jobRoot = 'unknown' }
+    }
+    return [PSCustomObject]@{ Count=$count; Path=$path; Creation=$creation; JobRoot=$jobRoot }
+}
+
 function Assert-CvrRuntimeProbeProcess {
     param(
         [Parameter(Mandatory = $true)][object]$Expected,
         [Parameter(Mandatory = $true)][string]$CanonicalPath,
         [Parameter(Mandatory = $true)][string]$ExpectedOwnerSid,
-        [switch]$IdentityTrace
+        [switch]$IdentityTrace,
+        [object]$DiagnosticFirstCreationUtc,
+        [object]$DiagnosticJob
     )
     $identityStage = 'input'
     $queryError = $null
@@ -365,6 +396,10 @@ function Assert-CvrRuntimeProbeProcess {
         $imageEvidence = Get-CvrRuntimeProbeImageEvidence -Rows $rows -ExpectedName ([string]$Expected.imageName) -CanonicalPath $CanonicalPath
         if (-not $imageEvidence.Valid) {
             if ($IdentityTrace) {
+                if ($null -ne $DiagnosticJob) {
+                    $tuple = Get-CvrRuntimeProbeSnapshotTuple -Rows $rows -FirstCreationUtc $DiagnosticFirstCreationUtc -NativeProcess $DiagnosticJob -ExpectedProcessId ([int]$Expected.processId)
+                    Write-Host ('STCVRC_HOST_SNAPSHOT_TUPLE count={0} path={1} creation={2} jobRoot={3}' -f $tuple.Count,$tuple.Path,$tuple.Creation,$tuple.JobRoot)
+                }
                 Write-Host ('STCVRC_HOST_IMAGE_EVIDENCE countMatches={0} nameMatches={1} pathPresent={2} pathChecked={3} pathMatches={4}' -f
                     $imageEvidence.CountMatches,$imageEvidence.NameMatches,$imageEvidence.PathPresent,$imageEvidence.PathChecked,$imageEvidence.PathMatches)
             }

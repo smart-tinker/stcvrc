@@ -1412,7 +1412,7 @@ function Get-CvrIdleHostExerciseProcessIdentity {
             aclSha256 = $aclSha
         }
         $identityStage = 'host-probe'
-        $verified = Assert-CvrRuntimeProbeProcess -Expected $expected -CanonicalPath ([string]$expected.imagePath) -ExpectedOwnerSid $ExpectedOwnerSid -IdentityTrace
+        $verified = Assert-CvrRuntimeProbeProcess -Expected $expected -CanonicalPath ([string]$expected.imagePath) -ExpectedOwnerSid $ExpectedOwnerSid -IdentityTrace -DiagnosticFirstCreationUtc $rows[0].CreationUtc -DiagnosticJob $NativeProcess
         return [PSCustomObject]@{
             processId = [int]$verified.ProcessId
             startTimeUtc = [DateTime]$rows[0].CreationUtc
