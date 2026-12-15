@@ -281,6 +281,24 @@ function Write-CvrRuntimeIdentityDiagnostic {
     } catch { Write-Host ('STCVRC_HOST_IDENTITY_DIAGNOSTIC stage={0} category=other status=unknown nativeCode=unknown hresult=unknown' -f $Stage) }
 }
 
+function Get-CvrRuntimeProbeImageEvidence {
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Rows,
+        [Parameter(Mandatory)][string]$ExpectedName,
+        [Parameter(Mandatory)][string]$CanonicalPath
+    )
+    $countMatches = $Rows.Count -eq 1
+    $nameMatches = $countMatches -and [string]$Rows[0].Name -ceq $ExpectedName
+    $pathPresent = $countMatches -and -not [string]::IsNullOrEmpty([string]$Rows[0].ExecutablePath)
+    $pathChecked = $nameMatches -and $pathPresent
+    $pathMatches = $pathChecked -and [IO.Path]::GetFullPath([string]$Rows[0].ExecutablePath) -ieq $CanonicalPath
+    return [PSCustomObject]@{
+        Valid=[bool]($countMatches -and $nameMatches -and $pathPresent -and $pathMatches)
+        CountMatches=[bool]$countMatches; NameMatches=[bool]$nameMatches
+        PathPresent=[bool]$pathPresent; PathChecked=[bool]$pathChecked; PathMatches=[bool]$pathMatches
+    }
+}
+
 function Assert-CvrRuntimeProbeProcess {
     param(
         [Parameter(Mandatory = $true)][object]$Expected,
@@ -308,9 +326,12 @@ function Assert-CvrRuntimeProbeProcess {
             Stop-CvrRuntimeProbe 'process-identity'
         }
         $identityStage = 'image'
-        if ($rows.Count -ne 1 -or [string]$rows[0].Name -cne [string]$Expected.imageName -or
-            -not $rows[0].ExecutablePath -or
-            [IO.Path]::GetFullPath([string]$rows[0].ExecutablePath) -ine $CanonicalPath) {
+        $imageEvidence = Get-CvrRuntimeProbeImageEvidence -Rows $rows -ExpectedName ([string]$Expected.imageName) -CanonicalPath $CanonicalPath
+        if (-not $imageEvidence.Valid) {
+            if ($IdentityTrace) {
+                Write-Host ('STCVRC_HOST_IMAGE_EVIDENCE countMatches={0} nameMatches={1} pathPresent={2} pathChecked={3} pathMatches={4}' -f
+                    $imageEvidence.CountMatches,$imageEvidence.NameMatches,$imageEvidence.PathPresent,$imageEvidence.PathChecked,$imageEvidence.PathMatches)
+            }
             Stop-CvrRuntimeProbe 'process-identity'
         }
         $identityStage = 'reparse'

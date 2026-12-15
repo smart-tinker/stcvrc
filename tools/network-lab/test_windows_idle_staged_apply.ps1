@@ -164,6 +164,36 @@ try {
         ([string]$cimDiagnostic[0]).Contains('STCVRC_Issue135_MissingClass')) { throw 'identity-cim-fixture-redaction' }
     Write-Host 'STCVRC_CASE issue=135 case=identity-cim-native-code result=PASS redacted=True'
 
+    $imagePath = Join-Path $env:SystemRoot 'System32\fixture.exe'
+    $imageOtherPath = Join-Path $env:SystemRoot 'System32\other.exe'
+    $imageGood = [PSCustomObject]@{ Name='fixture.exe'; ExecutablePath=$imagePath }
+    $imageCases = @(
+        @{ Rows=@(); Flags='False,False,False,False,False,False' }
+        @{ Rows=@($imageGood,$imageGood); Flags='False,False,False,False,False,False' }
+        @{ Rows=@([PSCustomObject]@{ Name='other.exe'; ExecutablePath=$imagePath }); Flags='False,True,False,True,False,False' }
+        @{ Rows=@([PSCustomObject]@{ Name='fixture.exe'; ExecutablePath='' }); Flags='False,True,True,False,False,False' }
+        @{ Rows=@([PSCustomObject]@{ Name='fixture.exe'; ExecutablePath=$imageOtherPath }); Flags='False,True,True,True,True,False' }
+        @{ Rows=@($imageGood); Flags='True,True,True,True,True,True' }
+    )
+    foreach ($imageCase in $imageCases) {
+        $imageEvidence = Get-CvrRuntimeProbeImageEvidence -Rows $imageCase.Rows -ExpectedName 'fixture.exe' -CanonicalPath $imagePath
+        $flags = @($imageEvidence.Valid,$imageEvidence.CountMatches,$imageEvidence.NameMatches,$imageEvidence.PathPresent,$imageEvidence.PathChecked,$imageEvidence.PathMatches) -join ','
+        if ($flags -cne $imageCase.Flags) { throw 'identity-image-evidence-contract' }
+    }
+    $imageDiagnostic = [Collections.Generic.List[string]]::new()
+    $imageRefused = $false
+    try {
+        & {
+            function Get-CimInstance { [PSCustomObject]@{ Name='other.exe'; ExecutablePath=$imagePath } }
+            Assert-CvrRuntimeProbeProcess -Expected $diagnosticExpected -CanonicalPath $imagePath -ExpectedOwnerSid 'S-1-0-0' -IdentityTrace
+        } 6>&1 | ForEach-Object { $imageDiagnostic.Add([string]$_) }
+    } catch { $imageRefused = $_.Exception.Message -ceq 'CVR_RUNTIME_PROBE:process-identity' }
+    if (-not $imageRefused -or $imageDiagnostic.Count -ne 2 -or
+        $imageDiagnostic[0] -cne 'STCVRC_HOST_IMAGE_EVIDENCE countMatches=True nameMatches=False pathPresent=True pathChecked=False pathMatches=False' -or
+        $imageDiagnostic[1] -notmatch '^STCVRC_HOST_IDENTITY_DIAGNOSTIC stage=image category=probe status=unknown nativeCode=unknown hresult=(?:unknown|[0-9A-F]{8})$' -or
+        ($imageDiagnostic -join ' ').Contains($imagePath)) { throw 'identity-image-diagnostic-redaction' }
+    Write-Host 'STCVRC_CASE issue=135 case=identity-image-diagnostic result=PASS cases=6 redacted=True'
+
     $phase = 'job-identity-guard'
     $snapshotGuard = [PSCustomObject]@{
         original=(Get-Item -LiteralPath 'Function:\Get-CvrNativeJobProcessIdSnapshot' -ErrorAction Stop).ScriptBlock
