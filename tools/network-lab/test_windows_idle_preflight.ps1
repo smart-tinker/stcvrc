@@ -149,6 +149,31 @@ function Invoke-PreflightTestCommand(
     [string]$ManifestSha256,
     [int]$TimeoutSeconds,
     [int]$SyntheticDelaySeconds = 0,
+    [ValidateRange(1,45)][int]$HostDeadlineSeconds = 45,
+    [ValidateSet(
+        'capture-operator-valid',
+        'capture-operator-valid-issue135',
+        'capture-operator-issue136-positive',
+        'capture-operator-negative',
+        'capture-operator-stage-negative',
+        'capture-operator-alternate-pin',
+        'runtime-probe-loopback-http-bypass-refusal',
+        'runtime-probe-positive-explicit-core-binding',
+        'runtime-probe-wrong-service-stage-pin',
+        'runtime-probe-wrong-http-owner',
+        'runtime-probe-wrong-dns-owner',
+        'runtime-probe-bounded-dns-timeout',
+        'runtime-probe-full-http-deadline',
+        'writer-capture-invalid-stage',
+        'writer-capture-valid',
+        'writer-plan-invalid-stage',
+        'writer-plan-valid',
+        'preflight-pass',
+        'preflight-wrong-plan',
+        'preflight-wrong-stage',
+        'preflight-child-timeout',
+        'preflight-parent-deadline'
+    )][string]$CaseName,
     [ValidateSet('Capture', 'Plan')][string]$WriterMode,
     [object]$Request
 ) {
@@ -203,25 +228,36 @@ function Invoke-PreflightTestCommand(
     $stdinTask = $null
     $stdoutTask = $null
     $stderrTask = $null
+    $stopwatch = [Diagnostics.Stopwatch]::StartNew()
+    $phase = 'process-start'
+    $deadlineTimedOut = $false
     try {
         if (-not $process.Start()) { throw 'Preflight command did not start.' }
         $started = $true
-        $deadline = [DateTime]::UtcNow.AddSeconds(45)
+        $deadline = [DateTime]::UtcNow.AddSeconds($HostDeadlineSeconds)
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         $stderrTask = $process.StandardError.ReadToEndAsync()
         if ($null -ne $requestBytes) {
+            $phase = 'stdin-write'
             $stdinTask = $process.StandardInput.BaseStream.WriteAsync($requestBytes, 0, $requestBytes.Length)
             $remaining = [int][Math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
-            if (-not $stdinTask.Wait($remaining)) { throw 'Preflight request write exceeded the bounded test deadline.' }
+            if (-not $stdinTask.Wait($remaining)) {
+                $deadlineTimedOut = $true
+                throw 'Preflight request write exceeded the bounded test deadline.'
+            }
             $stdinTask.GetAwaiter().GetResult()
             $process.StandardInput.Close()
         }
+        $phase = 'child-wait'
         $remaining = [int][Math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
         if (-not $process.WaitForExit($remaining)) {
+            $deadlineTimedOut = $true
             throw 'Preflight command exceeded the bounded test deadline.'
         }
+        $phase = 'output-drain'
         $remaining = [int][Math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
         if (-not $stdoutTask.Wait($remaining) -or -not $stderrTask.Wait($remaining)) {
+            $deadlineTimedOut = $true
             throw 'Preflight output exceeded the bounded test deadline.'
         }
         $stdout = $stdoutTask.GetAwaiter().GetResult()
@@ -229,24 +265,38 @@ function Invoke-PreflightTestCommand(
         if ($stdout.Length -gt 4096 -or $stderr.Length -gt 4096) {
             throw 'Preflight diagnostics exceeded the test output limit.'
         }
+        $phase = 'output-parse'
         $document = $null
         if ($stdout -match '^\s*\{') {
             try { $document = ConvertFrom-Json -InputObject $stdout -ErrorAction Stop } catch {}
         }
         return [PSCustomObject]@{ ExitCode = [int]$process.ExitCode; StdOut = $stdout; StdErr = $stderr; Document = $document }
     } finally {
+        $stopped = $false
+        $stdinCompleted = 'n/a'
+        $stdoutCompleted = 'n/a'
+        $stderrCompleted = 'n/a'
         if ($started) {
             if (-not $process.HasExited) {
                 try { $process.Kill(); $null = $process.WaitForExit(5000) } catch {}
             }
-            if (-not $process.HasExited) { throw 'Preflight command stop could not be proven.' }
             foreach ($task in @($stdinTask, $stdoutTask, $stderrTask)) {
                 if ($task -and -not $task.IsCompleted) {
                     try { $null = $task.Wait(5000) } catch {}
                 }
             }
+            $stopped = [bool]$process.HasExited
+            if ($stdinTask) { $stdinCompleted = ([bool]$stdinTask.IsCompleted).ToString().ToLowerInvariant() }
+            if ($stdoutTask) { $stdoutCompleted = ([bool]$stdoutTask.IsCompleted).ToString().ToLowerInvariant() }
+            if ($stderrTask) { $stderrCompleted = ([bool]$stderrTask.IsCompleted).ToString().ToLowerInvariant() }
+            if ($deadlineTimedOut) {
+                Write-Host ('STCVRC_PREFLIGHT_CHILD_TIMEOUT case={0} phase={1} elapsed_ms={2}' -f $CaseName,$phase,$stopwatch.ElapsedMilliseconds)
+                Write-Host ('STCVRC_PREFLIGHT_CHILD_CLEANUP case={0} stopped={1} stdin_task={2} stdout_task={3} stderr_task={4}' -f $CaseName,$stopped.ToString().ToLowerInvariant(),$stdinCompleted,$stdoutCompleted,$stderrCompleted)
+            }
         }
+        $stopUnconfirmed = $started -and -not $stopped
         $process.Dispose()
+        if ($stopUnconfirmed) { throw 'Preflight command stop could not be proven.' }
     }
 }
 
@@ -257,6 +307,7 @@ function Invoke-CaptureOperatorTestCommand(
     [string]$ManifestSha256,
     [string]$RequestPath,
     [string]$ScenarioPath,
+    [Parameter(Mandatory)][string]$CaseName,
     [int]$TimeoutSeconds = 30
 ) {
     $arguments = @(
@@ -267,7 +318,7 @@ function Invoke-CaptureOperatorTestCommand(
         '-ScenarioPath', $ScenarioPath,
         '-TimeoutSeconds', [string]$TimeoutSeconds
     )
-    return Invoke-PreflightTestCommand -ScriptPath $BootstrapPath -ScriptArguments $arguments -TimeoutSeconds 30
+    return Invoke-PreflightTestCommand -ScriptPath $BootstrapPath -ScriptArguments $arguments -CaseName $CaseName -TimeoutSeconds 30
 }
 
 function Get-CaptureOperatorOutputCounts([string]$LocalRoot) {
@@ -1088,7 +1139,7 @@ exit $child.ExitCode
         Write-PreflightTestFile -Path $requestPath -Bytes $bytes -Protected
         try {
             $arguments = @('-Mode','Probe','-ExpectedStageRoot',$stageRoot,'-ExpectedPackageManifestSha256',$manifestSha256,'-RequestPath',$requestPath)
-            $result = Invoke-PreflightTestCommand -ScriptPath $stagedProbePath -ScriptArguments $arguments -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -TimeoutSeconds 45
+            $result = Invoke-PreflightTestCommand -ScriptPath $stagedProbePath -ScriptArguments $arguments -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -TimeoutSeconds 45 -CaseName ('runtime-probe-' + $Name)
             Assert-PreflightTest (
                 $result.StdOut -notmatch [regex]::Escape($fixtureRoot) -and
                 $result.StdErr -notmatch [regex]::Escape($fixtureRoot) -and
@@ -1996,7 +2047,14 @@ exit ([int]$operatorExitCode)
 
     function Invoke-CaptureOperatorScenario([string]$Name, [object]$Scenario) {
         $scenarioPath = Save-CaptureOperatorScenario -Name $Name -Scenario $Scenario
-        return Invoke-CaptureOperatorTestCommand -BootstrapPath $bootstrapPath -OperatorPath $operatorPath -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -RequestPath $seedPath -ScenarioPath $scenarioPath -TimeoutSeconds 30
+        $caseName = if ($Name -ceq 'valid') {
+            if ($Issue135ApplyCheck) { 'capture-operator-valid-issue135' } else { 'capture-operator-valid' }
+        } elseif ($Name -ceq 'positive-service-intent-no-core') {
+            'capture-operator-issue136-positive'
+        } else {
+            'capture-operator-negative'
+        }
+        return Invoke-CaptureOperatorTestCommand -BootstrapPath $bootstrapPath -OperatorPath $operatorPath -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -RequestPath $seedPath -ScenarioPath $scenarioPath -CaseName $caseName -TimeoutSeconds 30
     }
 
     function Assert-CaptureOperatorNegative([string]$Name, [object]$Scenario, [string]$Status, [string]$Reason) {
@@ -2397,13 +2455,13 @@ exit ([int]$operatorExitCode)
     }
 
     $wrongRootBefore = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
-    $wrongRoot = Invoke-CaptureOperatorTestCommand -BootstrapPath $bootstrapPath -OperatorPath $operatorPath -StageRoot $fixtureRoot -ManifestSha256 $manifestSha256 -RequestPath $seedPath -ScenarioPath (Save-CaptureOperatorScenario -Name 'wrong-stage-root' -Scenario (New-CaptureOperatorScenario)) -TimeoutSeconds 30
+    $wrongRoot = Invoke-CaptureOperatorTestCommand -BootstrapPath $bootstrapPath -OperatorPath $operatorPath -StageRoot $fixtureRoot -ManifestSha256 $manifestSha256 -RequestPath $seedPath -ScenarioPath (Save-CaptureOperatorScenario -Name 'wrong-stage-root' -Scenario (New-CaptureOperatorScenario)) -CaseName 'capture-operator-stage-negative' -TimeoutSeconds 30
     $wrongRootAfter = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
     Assert-CaptureOperatorNoOutput -Before $wrongRootBefore -After $wrongRootAfter -Reason 'wrong-stage-root'
     Assert-CaptureOperatorResponse -Invocation $wrongRoot -ExpectedStatus 'INCOMPLETE' -ExpectedReason 'stage-path' -StageRoot $fixtureRoot -RequestPath $seedPath -TargetIdentity $targetIdentity -ServiceImagePath $operatorServiceExePath -OwnerSid $seedRequest.Observer.ExpectedOwnerSid
 
     $wrongDigestBefore = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
-    $wrongDigest = Invoke-CaptureOperatorTestCommand -BootstrapPath $bootstrapPath -OperatorPath $operatorPath -StageRoot $stageRoot -ManifestSha256 '0000000000000000000000000000000000000000000000000000000000000000' -RequestPath $seedPath -ScenarioPath (Save-CaptureOperatorScenario -Name 'wrong-stage-digest' -Scenario (New-CaptureOperatorScenario)) -TimeoutSeconds 30
+    $wrongDigest = Invoke-CaptureOperatorTestCommand -BootstrapPath $bootstrapPath -OperatorPath $operatorPath -StageRoot $stageRoot -ManifestSha256 '0000000000000000000000000000000000000000000000000000000000000000' -RequestPath $seedPath -ScenarioPath (Save-CaptureOperatorScenario -Name 'wrong-stage-digest' -Scenario (New-CaptureOperatorScenario)) -CaseName 'capture-operator-stage-negative' -TimeoutSeconds 30
     $wrongDigestAfter = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
     Assert-CaptureOperatorNoOutput -Before $wrongDigestBefore -After $wrongDigestAfter -Reason 'wrong-stage-digest'
     Assert-CaptureOperatorResponse -Invocation $wrongDigest -ExpectedStatus 'INCOMPLETE' -ExpectedReason 'stage-pin' -StageRoot $stageRoot -RequestPath $seedPath -TargetIdentity $targetIdentity -ServiceImagePath $operatorServiceExePath -OwnerSid $seedRequest.Observer.ExpectedOwnerSid
@@ -2426,7 +2484,7 @@ exit ([int]$operatorExitCode)
         [IO.File]::WriteAllBytes($seedPath, [Text.UTF8Encoding]::new($false, $true).GetBytes((ConvertTo-Json -InputObject $alternateSeed -Depth 20 -Compress -ErrorAction Stop)))
         try {
             $alternateBefore = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
-            $alternate = Invoke-CaptureOperatorTestCommand -BootstrapPath $bootstrapPath -OperatorPath $operatorPath -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -RequestPath $seedPath -ScenarioPath (Save-CaptureOperatorScenario -Name ($pinName + '-alternate-pin') -Scenario (New-CaptureOperatorScenario)) -TimeoutSeconds 30
+            $alternate = Invoke-CaptureOperatorTestCommand -BootstrapPath $bootstrapPath -OperatorPath $operatorPath -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -RequestPath $seedPath -ScenarioPath (Save-CaptureOperatorScenario -Name ($pinName + '-alternate-pin') -Scenario (New-CaptureOperatorScenario)) -CaseName 'capture-operator-alternate-pin' -TimeoutSeconds 30
             $alternateAfter = Get-CaptureOperatorOutputCounts -LocalRoot $localRoot
             Assert-CaptureOperatorNoOutput -Before $alternateBefore -After $alternateAfter -Reason 'alternate-stage-pin'
             Assert-CaptureOperatorResponse -Invocation $alternate -ExpectedStatus 'INCOMPLETE' -ExpectedReason 'stage-pin' -StageRoot $stageRoot -RequestPath $seedPath -TargetIdentity $targetIdentity -ServiceImagePath $operatorServiceExePath -OwnerSid $seedRequest.Observer.ExpectedOwnerSid
@@ -2462,7 +2520,7 @@ exit ([int]$operatorExitCode)
     foreach ($name in $writerRequest.Keys) { $badCaptureRequest[$name] = $writerRequest[$name] }
     $badCaptureRequest.ExpectedPackageManifestSha256 = $wrongWriterManifest
     $captureDirectoriesBefore = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'capture-idle-*' -ErrorAction Stop | ForEach-Object { $_.FullName })
-    $badCapture = Invoke-PreflightTestCommand -ScriptPath $writerPath -WriterMode Capture -Request $badCaptureRequest -TimeoutSeconds 30
+    $badCapture = Invoke-PreflightTestCommand -ScriptPath $writerPath -WriterMode Capture -Request $badCaptureRequest -TimeoutSeconds 30 -CaseName 'writer-capture-invalid-stage'
     $captureDirectoriesAfter = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'capture-idle-*' -ErrorAction Stop | ForEach-Object { $_.FullName })
     Assert-PreflightTest (
         $badCapture.ExitCode -ne 0 -and $null -eq $badCapture.Document -and
@@ -2471,7 +2529,7 @@ exit ([int]$operatorExitCode)
         $captureDirectoriesAfter.Count -eq $captureDirectoriesBefore.Count
     ) 'Invalid Capture stage pin was not rejected before output.'
 
-    $captureInvocation = Invoke-PreflightTestCommand -ScriptPath $writerPath -WriterMode Capture -Request $writerRequest -TimeoutSeconds 30
+    $captureInvocation = Invoke-PreflightTestCommand -ScriptPath $writerPath -WriterMode Capture -Request $writerRequest -TimeoutSeconds 30 -CaseName 'writer-capture-valid'
     Assert-PreflightTest ($captureInvocation.ExitCode -eq 0 -and $null -ne $captureInvocation.Document -and [string]::IsNullOrEmpty($captureInvocation.StdErr)) 'The actual PS5.1 Capture CLI did not return a clean result.'
     $captureResult = $captureInvocation.Document
     Assert-PreflightTest (
@@ -2494,7 +2552,7 @@ exit ([int]$operatorExitCode)
     $planRequest.ReceiptPath = [string]$captureResult.ReceiptPath
     $planRequest.ExpectedPackageManifestSha256 = $wrongWriterManifest
     $planDirectoriesBefore = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'prepared-idle-*' -ErrorAction Stop | ForEach-Object { $_.FullName })
-    $badPlan = Invoke-PreflightTestCommand -ScriptPath $writerPath -WriterMode Plan -Request $planRequest -TimeoutSeconds 30
+    $badPlan = Invoke-PreflightTestCommand -ScriptPath $writerPath -WriterMode Plan -Request $planRequest -TimeoutSeconds 30 -CaseName 'writer-plan-invalid-stage'
     $planDirectoriesAfter = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'prepared-idle-*' -ErrorAction Stop | ForEach-Object { $_.FullName })
     Assert-PreflightTest (
         $badPlan.ExitCode -ne 0 -and $null -eq $badPlan.Document -and
@@ -2504,7 +2562,7 @@ exit ([int]$operatorExitCode)
     ) 'Invalid Plan stage pin was not rejected before output.'
 
     $planRequest.ExpectedPackageManifestSha256 = $manifestSha256
-    $planInvocation = Invoke-PreflightTestCommand -ScriptPath $writerPath -WriterMode Plan -Request $planRequest -TimeoutSeconds 30
+    $planInvocation = Invoke-PreflightTestCommand -ScriptPath $writerPath -WriterMode Plan -Request $planRequest -TimeoutSeconds 30 -CaseName 'writer-plan-valid'
     Assert-PreflightTest ($planInvocation.ExitCode -eq 0 -and $null -ne $planInvocation.Document -and [string]::IsNullOrEmpty($planInvocation.StdErr)) 'The actual PS5.1 Plan CLI did not return a clean result.'
     $plan = $planInvocation.Document
     Assert-PreflightTest (
@@ -2529,27 +2587,50 @@ exit ([int]$operatorExitCode)
         $capture.rollbackState.gui.backup, $capture.rollbackState.serviceExe.backup
     ) + @($pinPaths.Values) + @($stagePinPaths.Values) + @($captureResult.ReceiptPath, $plan.PlanPath)
     $snapshot = Get-PreflightTestSnapshot -Paths $trackedPaths
-    $firstPreflight = Invoke-PreflightTestCommand -ScriptPath $scriptPath -PlanPath $plan.PlanPath -PlanSha256 $plan.PlanSha256 -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -TimeoutSeconds 30
+    $firstPreflight = Invoke-PreflightTestCommand -ScriptPath $scriptPath -PlanPath $plan.PlanPath -PlanSha256 $plan.PlanSha256 -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -TimeoutSeconds 30 -CaseName 'preflight-pass'
     Assert-PreflightReceipt -Invocation $firstPreflight -ExpectedResult 'PASS' -ExpectedExitCode 0 -ExpectedChildExitCode 0 -ExpectedTimedOut $false -StageRoot $stageRoot
     Assert-PreflightTestSnapshot $snapshot $trackedPaths
 
     $wrongPlan = ('0' * 64)
     if ($plan.PlanSha256 -ceq $wrongPlan) { $wrongPlan = ('f' * 64) }
-    $failedPreflight = Invoke-PreflightTestCommand -ScriptPath $scriptPath -PlanPath $plan.PlanPath -PlanSha256 $wrongPlan -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -TimeoutSeconds 30
+    $failedPreflight = Invoke-PreflightTestCommand -ScriptPath $scriptPath -PlanPath $plan.PlanPath -PlanSha256 $wrongPlan -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -TimeoutSeconds 30 -CaseName 'preflight-wrong-plan'
     Assert-PreflightReceipt -Invocation $failedPreflight -ExpectedResult 'FAIL' -ExpectedExitCode 1 -ExpectedChildExitCode 1 -ExpectedTimedOut $false -StageRoot $stageRoot
     Assert-PreflightTestSnapshot $snapshot $trackedPaths
 
     $preflightDirectoriesBefore = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'preflight-idle-*' -ErrorAction Stop | ForEach-Object { $_.FullName })
     $wrongManifest = ('0' * 64)
     if ($manifestSha256 -ceq $wrongManifest) { $wrongManifest = ('f' * 64) }
-    $wrongBinding = Invoke-PreflightTestCommand -ScriptPath $scriptPath -PlanPath $plan.PlanPath -PlanSha256 $plan.PlanSha256 -StageRoot $stageRoot -ManifestSha256 $wrongManifest -TimeoutSeconds 30
+    $wrongBinding = Invoke-PreflightTestCommand -ScriptPath $scriptPath -PlanPath $plan.PlanPath -PlanSha256 $plan.PlanSha256 -StageRoot $stageRoot -ManifestSha256 $wrongManifest -TimeoutSeconds 30 -CaseName 'preflight-wrong-stage'
     $preflightDirectoriesAfter = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'preflight-idle-*' -ErrorAction Stop | ForEach-Object { $_.FullName })
     Assert-PreflightTest ($wrongBinding.ExitCode -ne 0 -and $null -eq $wrongBinding.Document -and $preflightDirectoriesAfter.Count -eq $preflightDirectoriesBefore.Count) 'Invalid external stage pin was not rejected before output.'
     Assert-PreflightTestSnapshot $snapshot $trackedPaths
 
-    $timeoutPreflight = Invoke-PreflightTestCommand -ScriptPath $scriptPath -PlanPath $plan.PlanPath -PlanSha256 $plan.PlanSha256 -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -TimeoutSeconds 1 -SyntheticDelaySeconds 10
+    $timeoutPreflight = Invoke-PreflightTestCommand -ScriptPath $scriptPath -PlanPath $plan.PlanPath -PlanSha256 $plan.PlanSha256 -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -TimeoutSeconds 1 -SyntheticDelaySeconds 10 -CaseName 'preflight-child-timeout'
     Assert-PreflightReceipt -Invocation $timeoutPreflight -ExpectedResult 'TIMEOUT' -ExpectedExitCode 124 -ExpectedChildExitCode $null -ExpectedTimedOut $true -StageRoot $stageRoot
     Assert-PreflightTestSnapshot $snapshot $trackedPaths
+
+    $parentTimeoutDirectoriesBefore = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'preflight-idle-*' -ErrorAction Stop).Count
+    $parentTimeoutOutput = @()
+    $parentTimeoutFailure = $null
+    try {
+        $parentTimeoutOutput = @(
+            Invoke-PreflightTestCommand -ScriptPath $scriptPath -PlanPath $plan.PlanPath -PlanSha256 $plan.PlanSha256 -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -TimeoutSeconds 30 -SyntheticDelaySeconds 10 -HostDeadlineSeconds 2 -CaseName 'preflight-parent-deadline' 6>&1
+        )
+    } catch {
+        $parentTimeoutFailure = [string]$_.Exception.Message
+    }
+    $parentTimeoutLines = @($parentTimeoutOutput | ForEach-Object {
+        if ($_ -is [System.Management.Automation.InformationRecord]) { [string]$_.MessageData } else { [string]$_ }
+    })
+    $parentTimeoutDiagnostic = [string]::Join(' ', $parentTimeoutLines)
+    $parentTimeoutDirectoriesAfter = @(Get-ChildItem -LiteralPath $localRoot -Directory -Filter 'preflight-idle-*' -ErrorAction Stop).Count
+    Assert-PreflightTest (
+        $parentTimeoutFailure -ceq 'Preflight command exceeded the bounded test deadline.' -and
+        $parentTimeoutDiagnostic -match '(?s)STCVRC_PREFLIGHT_CHILD_TIMEOUT case=preflight-parent-deadline phase=child-wait elapsed_ms=[0-9]+.*STCVRC_PREFLIGHT_CHILD_CLEANUP case=preflight-parent-deadline stopped=true stdin_task=n/a stdout_task=true stderr_task=true' -and
+        $parentTimeoutDirectoriesAfter -eq $parentTimeoutDirectoriesBefore
+    ) 'Bounded parent timeout did not identify its phase and prove child/output cleanup.'
+    Assert-PreflightTestSnapshot $snapshot $trackedPaths
+    Write-Host 'STCVRC_PREFLIGHT_TIMEOUT_FIXTURE result=PASS case=preflight-parent-deadline stopped=true outputs=unchanged'
 
     # Issue 124: exercise the public staged transaction with real Capture, Plan, and Preflight receipts.
     $operatorPreflightReceiptPath = Join-Path (Join-Path $localRoot ('preflight-idle-' + [string]$validOperatorResult.receiptId)) 'result.json'
