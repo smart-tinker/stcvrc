@@ -528,6 +528,9 @@ exit 0
             CleanupConfirmed = [bool]$cleanupConfirmed
             CleanupResult = $cleanup
             ProgressPhase = $runnerPhase
+            ReadinessMilliseconds = [int]$readinessMilliseconds
+            OperationMilliseconds = [int]$operationMilliseconds
+            ElapsedMilliseconds = [int]$watch.ElapsedMilliseconds
             HostTimedOut = [bool]($waitException -is [Stcvrc.CvrNativeProcessException] -and [bool]$waitException.TimedOut)
         }
     }
@@ -551,7 +554,8 @@ function Invoke-CaptureOperatorTestCommand(
     [string]$RequestPath,
     [string]$ScenarioPath,
     [Parameter(Mandatory)][string]$CaseName,
-    [int]$TimeoutSeconds = 30
+    [int]$TimeoutSeconds = 30,
+    [string]$ProgressPath
 ) {
     $arguments = @(
         '-OperatorPath', $OperatorPath,
@@ -561,6 +565,7 @@ function Invoke-CaptureOperatorTestCommand(
         '-ScenarioPath', $ScenarioPath,
         '-TimeoutSeconds', [string]$TimeoutSeconds
     )
+    if (-not [string]::IsNullOrWhiteSpace($ProgressPath)) { $arguments += @('-ProgressPath',$ProgressPath) }
     return Invoke-PreflightTestCommand -ScriptPath $BootstrapPath -ScriptArguments $arguments -CaseName $CaseName -TimeoutSeconds 30
 }
 
@@ -1392,7 +1397,11 @@ exit $child.ExitCode
             ) ('Runtime probe result disclosed fixture endpoint data for case ' + $Name + '.')
             return $result
         } finally {
-            Remove-Item -LiteralPath $requestPath -Force -ErrorAction Stop
+            if ($script:preflightChildTreeStopUnconfirmed) {
+                Write-Host 'STCVRC_PREFLIGHT_CHILD_CLEANUP request_state=preserved reason=tree-stop-unconfirmed'
+            } else {
+                Remove-Item -LiteralPath $requestPath -Force -ErrorAction Stop
+            }
         }
     }
     function Get-PreflightRuntimeProbeCounterSnapshot {
@@ -1928,6 +1937,7 @@ param(
     [Parameter(Mandatory = $true)][string]$ExpectedPackageManifestSha256,
     [Parameter(Mandatory = $true)][string]$RequestPath,
     [Parameter(Mandatory = $true)][string]$ScenarioPath,
+    [string]$ProgressPath,
     [ValidateRange(1, 300)][int]$TimeoutSeconds = 30
 )
 $ErrorActionPreference = 'Stop'
@@ -1976,8 +1986,22 @@ function global:Get-NetUDPEndpoint {
     })
 }
 
-& $OperatorPath -StageRoot $StageRoot -ExpectedPackageManifestSha256 $ExpectedPackageManifestSha256 -RequestPath $RequestPath -TimeoutSeconds $TimeoutSeconds
-$operatorExitCode = $LASTEXITCODE
+$previousPhasePath = $env:STCVRC_TEST_CAPTURE_PHASE_PATH
+try {
+    if ([string]::IsNullOrWhiteSpace($ProgressPath)) {
+        Remove-Item Env:STCVRC_TEST_CAPTURE_PHASE_PATH -ErrorAction SilentlyContinue
+    } else {
+        $env:STCVRC_TEST_CAPTURE_PHASE_PATH = $ProgressPath
+    }
+    & $OperatorPath -StageRoot $StageRoot -ExpectedPackageManifestSha256 $ExpectedPackageManifestSha256 -RequestPath $RequestPath -TimeoutSeconds $TimeoutSeconds
+    $operatorExitCode = $LASTEXITCODE
+} finally {
+    if ($null -eq $previousPhasePath) {
+        Remove-Item Env:STCVRC_TEST_CAPTURE_PHASE_PATH -ErrorAction SilentlyContinue
+    } else {
+        $env:STCVRC_TEST_CAPTURE_PHASE_PATH = $previousPhasePath
+    }
+}
 if ($null -eq $operatorExitCode) { throw 'Operator exit code was unavailable.' }
 exit ([int]$operatorExitCode)
 '@
@@ -2298,7 +2322,33 @@ exit ([int]$operatorExitCode)
         } else {
             'capture-operator-negative'
         }
-        return Invoke-CaptureOperatorTestCommand -BootstrapPath $bootstrapPath -OperatorPath $operatorPath -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -RequestPath $seedPath -ScenarioPath $scenarioPath -CaseName $caseName -TimeoutSeconds 30
+        $phasePath = Join-Path $localRoot ('capture-phase-' + [Guid]::NewGuid().ToString('N') + '.txt')
+        Write-PreflightTestFile -Path $phasePath -Bytes ([Text.Encoding]::ASCII.GetBytes('operator-start|0')) -Protected
+        $phaseWatch = [Diagnostics.Stopwatch]::StartNew()
+        try {
+            return Invoke-CaptureOperatorTestCommand -BootstrapPath $bootstrapPath -OperatorPath $operatorPath -StageRoot $stageRoot -ManifestSha256 $manifestSha256 -RequestPath $seedPath -ScenarioPath $scenarioPath -CaseName $caseName -TimeoutSeconds 30 -ProgressPath $phasePath
+        } catch {
+            $phaseWatch.Stop()
+            $phase = 'unknown'
+            $phaseMilliseconds = 'unknown'
+            if (-not $script:preflightChildTreeStopUnconfirmed) {
+                try {
+                    $record = [IO.File]::ReadAllText($phasePath,[Text.Encoding]::ASCII)
+                    if ($record -match '^(operator-start|binding-start|binding-complete|observe-start|capture-guard|rollback-paths|rollback-legacy-state|rollback-gui-preimage|rollback-service-preimage|rollback-target-capture|rollback-state-validation|capture-start|plan-start|preflight-start|post-preflight-observation|complete|(capture|plan|preflight)-(request-serialize|process-start|stdin-write|stdin-closed|stdin-empty|child-wait|child-exited|output-drain|complete))\|([0-9]{1,8})$') {
+                        $phase = [string]$Matches[1]
+                        $phaseMilliseconds = [int]$Matches[2]
+                    }
+                } catch {}
+            }
+            $callMilliseconds = if ($phaseWatch.ElapsedMilliseconds -le 300000) { [string][int]$phaseWatch.ElapsedMilliseconds } else { 'unknown' }
+            Write-Host ('STCVRC_CAPTURE_OPERATOR_PHASE case={0} phase={1} phase_ms={2} call_ms={3} tree_stop_unconfirmed={4} result=failed' -f
+                $caseName,$phase,$phaseMilliseconds,$callMilliseconds,$script:preflightChildTreeStopUnconfirmed.ToString().ToLowerInvariant())
+            throw
+        } finally {
+            if (-not $script:preflightChildTreeStopUnconfirmed -and (Test-Path -LiteralPath $phasePath -PathType Leaf)) {
+                Remove-Item -LiteralPath $phasePath -Force -ErrorAction Stop
+            }
+        }
     }
 
     function Assert-CaptureOperatorNegative([string]$Name, [object]$Scenario, [string]$Status, [string]$Reason) {
@@ -2927,8 +2977,8 @@ exit ([int]$operatorExitCode)
         $parentTimeoutOutputState,$parentTimeoutResultText,$parentTimeoutDirectoryRemoved.ToString().ToLowerInvariant(),$(if ($parentTimeoutOutputPass) { 'PASS' } else { 'FAIL' }))
     Assert-PreflightTest $parentTimeoutOutputPass 'Parent timeout left a receipt or synthetic output directory.'
     Assert-PreflightTestSnapshot $snapshot $trackedPaths
-    Write-Host ('STCVRC_PREFLIGHT_TIMEOUT_FIXTURE result=PASS case=preflight-parent-deadline phase={0} readiness_ms={1} wait_ms={2} treeStopped=true rootExited={3} activeProcesses={4} preflight_dir={5} result_present={6} directory_removed={7} outputs=unchanged' -f
-        $parentTimeout.ProgressPhase,$readinessMilliseconds,$operationMilliseconds,$parentTimeoutRootExited.ToString().ToLowerInvariant(),$parentTimeoutActiveProcesses,$parentTimeoutOutputState,$parentTimeoutResultText,$parentTimeoutDirectoryRemoved.ToString().ToLowerInvariant())
+    Write-Host ('STCVRC_PREFLIGHT_TIMEOUT_FIXTURE result=PASS case=preflight-parent-deadline phase={0} readiness_ms={1} wait_ms={2} elapsed_ms={3} treeStopped=true rootExited={4} activeProcesses={5} preflight_dir={6} result_present={7} directory_removed={8} outputs=unchanged' -f
+        $parentTimeout.ProgressPhase,$parentTimeout.ReadinessMilliseconds,$parentTimeout.OperationMilliseconds,$parentTimeout.ElapsedMilliseconds,$parentTimeoutRootExited.ToString().ToLowerInvariant(),$parentTimeoutActiveProcesses,$parentTimeoutOutputState,$parentTimeoutResultText,$parentTimeoutDirectoryRemoved.ToString().ToLowerInvariant())
 
     # Issue 124: exercise the public staged transaction with real Capture, Plan, and Preflight receipts.
     $operatorPreflightReceiptPath = Join-Path (Join-Path $localRoot ('preflight-idle-' + [string]$validOperatorResult.receiptId)) 'result.json'
@@ -4066,13 +4116,14 @@ exit ([int]$operatorExitCode)
 
 } finally {
     try {
-        if ($runtimeProbeProcesses.Count -gt 0) {
+        if (-not $script:preflightChildTreeStopUnconfirmed -and $runtimeProbeProcesses.Count -gt 0) {
             Stop-PreflightRuntimeProbeProcesses -Processes $runtimeProbeProcesses -StopPaths $runtimeProbeStopPaths
         }
     } finally {
         try {
-            if ($script:preflightChildTreeStopUnconfirmed) {
-                Write-Host 'STCVRC_PREFLIGHT_CHILD_CLEANUP fixture_state=preserved reason=tree-stop-unconfirmed'
+            if ($script:preflightChildTreeStopUnconfirmed -or $runtimeProbeProcesses.Count -gt 0) {
+                $preserveReason = if ($script:preflightChildTreeStopUnconfirmed) { 'tree-stop-unconfirmed' } else { 'runtime-probe-stop-unconfirmed' }
+                Write-Host ('STCVRC_PREFLIGHT_CHILD_CLEANUP fixture_state=preserved reason={0}' -f $preserveReason)
             } else {
                 if ($legacyFixture) { Remove-CvrSyntheticLegacyPreimage -Fixture $legacyFixture }
                 if (Test-Path -LiteralPath $fixtureRoot -PathType Container) {

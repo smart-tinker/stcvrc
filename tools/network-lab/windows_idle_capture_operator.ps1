@@ -7,6 +7,15 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$script:cvrIdleCapturePhasePath = $null
+$script:cvrIdleCapturePhaseWatch = $null
+
+function Write-CvrIdleCapturePhase([string]$Name) {
+    if (-not $script:cvrIdleCapturePhasePath -or -not $script:cvrIdleCapturePhaseWatch) { return }
+    if ($Name -cnotmatch '^(operator-start|binding-start|binding-complete|observe-start|capture-guard|rollback-paths|rollback-legacy-state|rollback-gui-preimage|rollback-service-preimage|rollback-target-capture|rollback-state-validation|capture-start|plan-start|preflight-start|post-preflight-observation|complete|(capture|plan|preflight)-(request-serialize|process-start|stdin-write|stdin-closed|stdin-empty|child-wait|child-exited|output-drain|complete))$') { return }
+    $record = '{0}|{1}' -f $Name,[int]$script:cvrIdleCapturePhaseWatch.ElapsedMilliseconds
+    try { [IO.File]::WriteAllText($script:cvrIdleCapturePhasePath,$record,[Text.Encoding]::ASCII) } catch {}
+}
 
 function Get-CvrIdleOperatorAccountSid([string]$Account) {
     $name = $Account.Trim()
@@ -341,8 +350,10 @@ function Invoke-CvrIdleOperatorChild {
         [Parameter(Mandatory = $true)][string[]]$Arguments,
         [object]$Request,
         [Parameter(Mandatory = $true)][int]$TimeoutSeconds,
-        [Parameter(Mandatory = $true)][string]$WorkingDirectory
+        [Parameter(Mandatory = $true)][string]$WorkingDirectory,
+        [Parameter(Mandatory = $true)][ValidateSet('capture','plan','preflight')][string]$Phase
     )
+    Write-CvrIdleCapturePhase -Name ($Phase + '-request-serialize')
     $powershell51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $parts = @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File',
         (Quote-CvrIdleOperatorArgument $ScriptPath))
@@ -373,27 +384,36 @@ function Invoke-CvrIdleOperatorChild {
     $stderrTask = $null
     $stdinTask = $null
     try {
+        Write-CvrIdleCapturePhase -Name ($Phase + '-process-start')
         if (-not $process.Start()) { throw 'CVR_CAPTURE_UNKNOWN:child-start' }
         $started = $true
         $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         $stderrTask = $process.StandardError.ReadToEndAsync()
         if ($null -ne $requestBytes) {
+            Write-CvrIdleCapturePhase -Name ($Phase + '-stdin-write')
             $stdinTask = $process.StandardInput.BaseStream.WriteAsync($requestBytes, 0, $requestBytes.Length)
             $remaining = [int][Math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
             if (-not $stdinTask.Wait($remaining)) { throw 'CVR_CAPTURE_UNKNOWN:child-timeout' }
             $stdinTask.GetAwaiter().GetResult()
             $process.StandardInput.Close()
+            Write-CvrIdleCapturePhase -Name ($Phase + '-stdin-closed')
+        } else {
+            Write-CvrIdleCapturePhase -Name ($Phase + '-stdin-empty')
         }
+        Write-CvrIdleCapturePhase -Name ($Phase + '-child-wait')
         $remaining = [int][Math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
         if (-not $process.WaitForExit($remaining)) { throw 'CVR_CAPTURE_UNKNOWN:child-timeout' }
+        Write-CvrIdleCapturePhase -Name ($Phase + '-child-exited')
         $remaining = [int][Math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+        Write-CvrIdleCapturePhase -Name ($Phase + '-output-drain')
         if (-not $stdoutTask.Wait($remaining) -or -not $stderrTask.Wait($remaining)) {
             throw 'CVR_CAPTURE_UNKNOWN:child-output-timeout'
         }
         $stdout = $stdoutTask.GetAwaiter().GetResult()
         $stderr = $stderrTask.GetAwaiter().GetResult()
         if ($stdout.Length -gt 4096 -or $stderr.Length -gt 4096) { throw 'CVR_CAPTURE_UNKNOWN:child-output-limit' }
+        Write-CvrIdleCapturePhase -Name ($Phase + '-complete')
         return [PSCustomObject]@{
             ExitCode = [int]$process.ExitCode
             StdOut = [string]$stdout
@@ -461,6 +481,9 @@ function Invoke-CvrIdleCaptureOperator {
     )
 
     $stage = 'stage'
+    $progressRequested = -not [string]::IsNullOrWhiteSpace([string]$env:STCVRC_TEST_CAPTURE_PHASE_PATH)
+    $script:cvrIdleCapturePhasePath = $null
+    $script:cvrIdleCapturePhaseWatch = if ($progressRequested) { [Diagnostics.Stopwatch]::StartNew() } else { $null }
     $binding = $null
     $manifestHandle = $null
     $seedHandle = $null
@@ -536,10 +559,26 @@ function Invoke-CvrIdleCaptureOperator {
         . (Join-Path $root 'tools\network-lab\windows_legacy_state_transaction.ps1')
         . (Join-Path $root 'tools\network-lab\windows_idle_transaction.ps1')
         $null = Assert-CvrIdleCaptureAcl -Path $root -Directory
-        $stage = 'binding'
-        $binding = Get-CvrIdlePackageStageBinding -StageRoot $root -ExpectedStageRoot $root -ExpectedPackageManifestSha256 $ExpectedPackageManifestSha256
         $local = [IO.Path]::GetFullPath((Join-Path $root 'local'))
         $null = Assert-CvrIdleCaptureAcl -Path $local -Directory
+        if ($progressRequested) {
+            $phasePath = [IO.Path]::GetFullPath([string]$env:STCVRC_TEST_CAPTURE_PHASE_PATH)
+            if ([IO.Path]::GetDirectoryName($phasePath) -ine $local -or
+                [IO.Path]::GetFileName($phasePath) -notmatch '^capture-phase-[0-9a-f]{32}\.txt$') {
+                throw 'Capture diagnostic path is invalid.'
+            }
+            $phaseItem = Get-Item -LiteralPath $phasePath -Force -ErrorAction Stop
+            if ($phaseItem.PSIsContainer -or
+                (([int]$phaseItem.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                throw 'Capture diagnostic file is invalid.'
+            }
+            $null = Assert-CvrIdleCaptureAcl -Path $phasePath
+            $script:cvrIdleCapturePhasePath = $phasePath
+        }
+        $stage = 'binding'
+        Write-CvrIdleCapturePhase -Name 'binding-start'
+        $binding = Get-CvrIdlePackageStageBinding -StageRoot $root -ExpectedStageRoot $root -ExpectedPackageManifestSha256 $ExpectedPackageManifestSha256
+        Write-CvrIdleCapturePhase -Name 'binding-complete'
         $requestFullPath = [IO.Path]::GetFullPath($RequestPath)
         if ([IO.Path]::GetDirectoryName($requestFullPath) -ine $local -or
             [IO.Path]::GetFileName($requestFullPath) -cne 'capture-seed.json') {
@@ -637,6 +676,7 @@ function Invoke-CvrIdleCaptureOperator {
             return [PSCustomObject]@{ Public = (New-CvrIdleOperatorOutcome -Status 'INCOMPLETE' -Reason 'observer-pin') }
         }
         $stage = 'observe'
+        Write-CvrIdleCapturePhase -Name 'observe-start'
         try {
             $snapshot = Get-CvrIdleOperatorWindowsSnapshot -Request $request
             $observation = ConvertTo-CvrIdleOperatorObservation -Snapshot $snapshot -Request $request
@@ -664,6 +704,7 @@ function Invoke-CvrIdleCaptureOperator {
         $null = $capture | Add-Member -MemberType NoteProperty -Name idleObservation -Value $observation
         $null = $capture | Add-Member -MemberType NoteProperty -Name capturedAtUtc -Value ([DateTime]$snapshot.SampledAtUtc)
         $stage = 'capture-guard'
+        Write-CvrIdleCapturePhase -Name 'capture-guard'
         $serviceIntent = $null
         try {
             $null = Assert-CvrIdleBaseline @observation
@@ -672,6 +713,7 @@ function Invoke-CvrIdleCaptureOperator {
             return [PSCustomObject]@{ Public = (New-CvrIdleOperatorOutcome -Status 'REFUSED' -Reason 'not-idle') }
         }
         $rollbackStage = 'rollback-paths'
+        Write-CvrIdleCapturePhase -Name 'rollback-paths'
         try {
             $installDirectory = [IO.Path]::GetFullPath([IO.Path]::GetDirectoryName([string]$capture.pinnedFiles.gui258))
             $programData = [IO.Path]::GetFullPath([string]$env:ProgramData)
@@ -688,6 +730,7 @@ function Invoke-CvrIdleCaptureOperator {
                 }
             }
             $rollbackStage = 'rollback-legacy-state'
+            Write-CvrIdleCapturePhase -Name 'rollback-legacy-state'
             $legacySnapshot = Get-CvrLegacyState
             $legacyState = [ordered]@{
                 files = @($legacySnapshot.files | ForEach-Object {
@@ -698,8 +741,10 @@ function Invoke-CvrIdleCaptureOperator {
                 })
             }
             $rollbackStage = 'rollback-gui-preimage'
+            Write-CvrIdleCapturePhase -Name 'rollback-gui-preimage'
             $guiPreimage = Save-CvrIdleFilePreimageBackup -Root $local -Role 'gui' -SourcePath ([string]$capture.pinnedFiles.gui258) -ExpectedDirectory $installDirectory -ExpectedSha256 ([string]$pins.gui258)
             $rollbackStage = 'rollback-service-preimage'
+            Write-CvrIdleCapturePhase -Name 'rollback-service-preimage'
             $servicePreimage = Save-CvrIdleFilePreimageBackup -Root $local -Role 'service-exe' -SourcePath ([string]$capture.pinnedFiles.serviceExe258) -ExpectedDirectory $ExpectedServiceExecutableDirectory -ExpectedSha256 ([string]$pins.serviceExe258)
             $rollbackState = [ordered]@{
                 schemaVersion = 1
@@ -717,8 +762,10 @@ function Invoke-CvrIdleCaptureOperator {
             }
             $null = $capture | Add-Member -MemberType NoteProperty -Name 'rollbackState' -Value $rollbackState
             $rollbackStage = 'rollback-target-capture'
+            Write-CvrIdleCapturePhase -Name 'rollback-target-capture'
             $null = Assert-CvrIdleTargetCapture -Capture $capture -ExpectedTargetIdentity ([string]$request.ExpectedTargetIdentity) -ExpectedPins $pins
             $rollbackStage = 'rollback-state-validation'
+            Write-CvrIdleCapturePhase -Name 'rollback-state-validation'
             $null = Assert-CvrIdleRollbackState -Capture $capture -ExpectedPins $pins -ExpectedLocalRoot $local
         } catch {
             $failure = $_
@@ -752,7 +799,8 @@ function Invoke-CvrIdleCaptureOperator {
         }
         $writer = Join-Path $root 'tools\network-lab\windows_idle_preflight_package_writer.ps1'
         $stage = 'capture'
-        $captureChild = Invoke-CvrIdleOperatorChild -ScriptPath $writer -Arguments @('-Mode','Capture') -Request $writerRequest -TimeoutSeconds 60 -WorkingDirectory $root
+        Write-CvrIdleCapturePhase -Name 'capture-start'
+        $captureChild = Invoke-CvrIdleOperatorChild -Phase 'capture' -ScriptPath $writer -Arguments @('-Mode','Capture') -Request $writerRequest -TimeoutSeconds 60 -WorkingDirectory $root
         if ($captureChild.ExitCode -ne 0 -or -not [string]::IsNullOrEmpty($captureChild.StdErr)) {
             return [PSCustomObject]@{ Public = (New-CvrIdleOperatorOutcome -Status 'REFUSED' -Reason 'capture-rejected') }
         }
@@ -769,7 +817,8 @@ function Invoke-CvrIdleCaptureOperator {
         $planRequest.CaptureDirectory = $captureDirectory
         $planRequest.ReceiptPath = $receiptPath
         $stage = 'plan'
-        $planChild = Invoke-CvrIdleOperatorChild -ScriptPath $writer -Arguments @('-Mode','Plan') -Request $planRequest -TimeoutSeconds 60 -WorkingDirectory $root
+        Write-CvrIdleCapturePhase -Name 'plan-start'
+        $planChild = Invoke-CvrIdleOperatorChild -Phase 'plan' -ScriptPath $writer -Arguments @('-Mode','Plan') -Request $planRequest -TimeoutSeconds 60 -WorkingDirectory $root
         if ($planChild.ExitCode -ne 0 -or -not [string]::IsNullOrEmpty($planChild.StdErr)) {
             return [PSCustomObject]@{ Public = (New-CvrIdleOperatorOutcome -Status 'REFUSED' -Reason 'plan-rejected') }
         }
@@ -785,8 +834,9 @@ function Invoke-CvrIdleCaptureOperator {
         }
 
         $stage = 'preflight'
+        Write-CvrIdleCapturePhase -Name 'preflight-start'
         $preflightScript = Join-Path $root 'tools\network-lab\windows_idle_preflight.ps1'
-        $preflightChild = Invoke-CvrIdleOperatorChild -ScriptPath $preflightScript -Arguments @(
+        $preflightChild = Invoke-CvrIdleOperatorChild -Phase 'preflight' -ScriptPath $preflightScript -Arguments @(
             '-PlanPath',$planPath,
             '-ExpectedPlanSha256',$planSha,
             '-ExpectedStageRoot',$root,
@@ -831,9 +881,11 @@ function Invoke-CvrIdleCaptureOperator {
             return [PSCustomObject]@{ Public = (New-CvrIdleOperatorOutcome -Status 'INCOMPLETE' -Reason 'preflight-receipt') }
         }
         $stage = 'post-preflight-observation'
+        Write-CvrIdleCapturePhase -Name 'post-preflight-observation'
         $freshObservation = Get-CvrIdleOperatorFreshObservation -Capture $capture -ExpectedPins $pins
         $null = Assert-CvrIdleFreshObservation -Capture $capture -Fresh $freshObservation -RequireSameServicePid
         $public = New-CvrIdleOperatorOutcome -Status 'COMPLETE' -Reason 'preflight-complete' -Result ([string]$preflight.result) -ExitCode ([int]$preflight.exitCode) -TimedOut ([bool]$preflight.timedOut) -ChildStopped ([bool]$preflight.childStopped) -ChildExitCode $preflight.childExitCode -ReceiptId ([string]$preflight.receiptId) -PlanSha256 $planSha -SourceManifestSha256 ([string]$preflight.sourceManifestSha256)
+        Write-CvrIdleCapturePhase -Name 'complete'
         return [PSCustomObject]@{
             Public = $public
             CaptureDirectory = $captureDirectory
