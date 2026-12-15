@@ -7,12 +7,12 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:openHandles = [Collections.Generic.List[IO.FileStream]]::new()
-$script:targetHandles = @{}
-$script:stageBinding = $null
-$script:result = $null
-$script:exitCode = 1
-$script:httpPhase = 'not-started'
+$script:cvrRuntimeProbeOpenHandles = [Collections.Generic.List[IO.FileStream]]::new()
+$script:cvrRuntimeProbeTargetHandles = @{}
+$script:cvrRuntimeProbeStageBinding = $null
+$script:cvrRuntimeProbeResult = $null
+$script:cvrRuntimeProbeExitCode = 1
+$script:cvrRuntimeProbeHttpPhase = 'not-started'
 
 function Stop-CvrRuntimeProbe([string]$Reason) {
     throw [InvalidOperationException]::new('CVR_RUNTIME_PROBE:' + $Reason)
@@ -155,7 +155,7 @@ function Read-CvrRuntimeProbeLockedFile {
             $stream.Dispose()
             Stop-CvrRuntimeProbe $FailureReason
         }
-        $null = $script:openHandles.Add($stream)
+        $null = $script:cvrRuntimeProbeOpenHandles.Add($stream)
         $memory = [IO.MemoryStream]::new()
         try {
             $stream.CopyTo($memory)
@@ -181,12 +181,12 @@ function Get-CvrRuntimeProbeManifestSha {
 function Get-CvrRuntimeProbeFileSha {
     param([Parameter(Mandatory = $true)][string]$Path)
     $full = [IO.Path]::GetFullPath($Path)
-    if ($script:targetHandles.ContainsKey($full)) {
-        $stream = [IO.FileStream]$script:targetHandles[$full]
+    if ($script:cvrRuntimeProbeTargetHandles.ContainsKey($full)) {
+        $stream = [IO.FileStream]$script:cvrRuntimeProbeTargetHandles[$full]
     } else {
         try {
             $stream = [IO.File]::Open($full, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-            $script:targetHandles[$full] = $stream
+            $script:cvrRuntimeProbeTargetHandles[$full] = $stream
         } catch {
             Stop-CvrRuntimeProbe 'process-identity'
         }
@@ -532,18 +532,18 @@ function Read-CvrRuntimeProbeBody {
     try {
         while ($true) {
             Assert-CvrRuntimeProbeDeadline -Deadline $Deadline -Cancellation $Cancellation
-            $script:httpPhase = 'body-read'
+            $script:cvrRuntimeProbeHttpPhase = 'body-read'
             $readTask = $Stream.ReadAsync($buffer, 0, $buffer.Length, $Cancellation.Token)
             $read = [int](Wait-CvrRuntimeProbeTask -Task $readTask -Deadline $Deadline -Cancellation $Cancellation)
             Assert-CvrRuntimeProbeDeadline -Deadline $Deadline -Cancellation $Cancellation
             if ($read -eq 0) { break }
-            $script:httpPhase = 'body-size'
+            $script:cvrRuntimeProbeHttpPhase = 'body-size'
             if ($memory.Length + $read -gt 65536) { Stop-CvrRuntimeProbe 'http-response' }
-            $script:httpPhase = 'body-read'
+            $script:cvrRuntimeProbeHttpPhase = 'body-read'
             $memory.Write($buffer, 0, $read)
         }
         Assert-CvrRuntimeProbeDeadline -Deadline $Deadline -Cancellation $Cancellation
-        $script:httpPhase = 'body-digest'
+        $script:cvrRuntimeProbeHttpPhase = 'body-digest'
         $bodySha = Get-CvrRuntimeProbeSha256 -Bytes ([byte[]]$memory.ToArray())
         Assert-CvrRuntimeProbeDeadline -Deadline $Deadline -Cancellation $Cancellation
         return $bodySha
@@ -582,9 +582,9 @@ function Invoke-CvrRuntimeProbeHttp {
     }
     $proxyUri = [Uri]::new(('http://{0}:{1}/' -f $proxyAddress, [int]$Probe.proxyPort), [UriKind]::Absolute)
     $proxy = [Net.WebProxy]::new($proxyUri, $false)
-    $script:httpPhase = 'proxy-bypass'
+    $script:cvrRuntimeProbeHttpPhase = 'proxy-bypass'
     if ($proxy.IsBypassed($target)) { Stop-CvrRuntimeProbe 'http-response' }
-    $script:httpPhase = 'assembly-load'
+    $script:cvrRuntimeProbeHttpPhase = 'assembly-load'
     $httpAssemblyName = 'System.Net.Http, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a'
     try {
         $httpAssembly = [Reflection.Assembly]::Load($httpAssemblyName)
@@ -596,7 +596,7 @@ function Invoke-CvrRuntimeProbeHttp {
         if ($_.Exception.Message -match '^CVR_RUNTIME_PROBE:') { throw }
         Stop-CvrRuntimeProbe 'http-response'
     }
-    $script:httpPhase = 'handler-setup'
+    $script:cvrRuntimeProbeHttpPhase = 'handler-setup'
     $handler = [Net.Http.HttpClientHandler]::new()
     $handler.UseProxy = $true
     $handler.Proxy = $proxy
@@ -608,7 +608,7 @@ function Invoke-CvrRuntimeProbeHttp {
     $handler.MaxResponseHeadersLength = 16
     $client = [Net.Http.HttpClient]::new($handler, $true)
     $client.Timeout = [Threading.Timeout]::InfiniteTimeSpan
-    $script:httpPhase = 'request-setup'
+    $script:cvrRuntimeProbeHttpPhase = 'request-setup'
     $request = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get, $target)
     $null = $request.Headers.TryAddWithoutValidation('X-CVR-Probe-Challenge', $Challenge)
     $request.Headers.CacheControl = [Net.Http.Headers.CacheControlHeaderValue]::new()
@@ -617,26 +617,26 @@ function Invoke-CvrRuntimeProbeHttp {
     $response = $null
     $deadline = [DateTime]::UtcNow.AddMilliseconds([int]$Probe.timeoutMs)
     try {
-        $script:httpPhase = 'send-wait'
+        $script:cvrRuntimeProbeHttpPhase = 'send-wait'
         Assert-CvrRuntimeProbeDeadline -Deadline $deadline -Cancellation $cancel
         $send = $client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $cancel.Token)
         $response = Wait-CvrRuntimeProbeTask -Task $send -Deadline $deadline -Cancellation $cancel
-        $script:httpPhase = 'send-result'
+        $script:cvrRuntimeProbeHttpPhase = 'send-result'
         Assert-CvrRuntimeProbeDeadline -Deadline $deadline -Cancellation $cancel
-        $script:httpPhase = 'response-headers'
+        $script:cvrRuntimeProbeHttpPhase = 'response-headers'
         Assert-CvrRuntimeProbeDeadline -Deadline $deadline -Cancellation $cancel
         if ([int]$response.StatusCode -ne [int]$Probe.expectedStatus -or
             ($response.Content.Headers.ContentLength -and [long]$response.Content.Headers.ContentLength -gt 65536)) {
             Stop-CvrRuntimeProbe 'http-response'
         }
         Assert-CvrRuntimeProbeDeadline -Deadline $deadline -Cancellation $cancel
-        $script:httpPhase = 'stream-open'
+        $script:cvrRuntimeProbeHttpPhase = 'stream-open'
         $streamTask = $response.Content.ReadAsStreamAsync()
         $bodyStream = Wait-CvrRuntimeProbeTask -Task $streamTask -Deadline $deadline -Cancellation $cancel
-        $script:httpPhase = 'stream-result'
+        $script:cvrRuntimeProbeHttpPhase = 'stream-result'
         Assert-CvrRuntimeProbeDeadline -Deadline $deadline -Cancellation $cancel
         try {
-            $script:httpPhase = 'body-read'
+            $script:cvrRuntimeProbeHttpPhase = 'body-read'
             $bodySha = Read-CvrRuntimeProbeBody -Stream $bodyStream -Deadline $deadline -Cancellation $cancel
         } finally {
             if ($bodyStream) { $bodyStream.Dispose() }
@@ -644,7 +644,7 @@ function Invoke-CvrRuntimeProbeHttp {
         Assert-CvrRuntimeProbeDeadline -Deadline $deadline -Cancellation $cancel
         if ($bodySha -cne [string]$Probe.expectedBodySha256) { Stop-CvrRuntimeProbe 'http-response' }
         Assert-CvrRuntimeProbeDeadline -Deadline $deadline -Cancellation $cancel
-        $script:httpPhase = 'listener-recheck'
+        $script:cvrRuntimeProbeHttpPhase = 'listener-recheck'
         Assert-CvrRuntimeProbeDeadline -Deadline $deadline -Cancellation $cancel
         try {
             $null = Assert-CvrRuntimeProbeListener -Transport 'tcp' -Address $proxyAddress -Port ([int]$Probe.proxyPort) -ExpectedProcessId $CoreProcessId
@@ -653,7 +653,7 @@ function Invoke-CvrRuntimeProbeHttp {
             throw
         }
         Assert-CvrRuntimeProbeDeadline -Deadline $deadline -Cancellation $cancel
-        $script:httpPhase = 'verified'
+        $script:cvrRuntimeProbeHttpPhase = 'verified'
     } catch {
         if ($_.Exception.Message -match '^CVR_RUNTIME_PROBE:') { throw }
         if ($_.Exception.GetBaseException() -is [OperationCanceledException] -or
@@ -717,9 +717,9 @@ try {
         Stop-CvrRuntimeProbe 'stage-binding'
     }
     . $transactionPath
-    $script:stageBinding = Get-CvrIdlePackageStageBinding -StageRoot $root -ExpectedStageRoot $root -ExpectedPackageManifestSha256 $ExpectedPackageManifestSha256
-    if ([string]$script:stageBinding.StageRoot -ine $root -or
-        [string]$script:stageBinding.SourceManifestSha256 -ine $ExpectedPackageManifestSha256.ToLowerInvariant()) {
+    $script:cvrRuntimeProbeStageBinding = Get-CvrIdlePackageStageBinding -StageRoot $root -ExpectedStageRoot $root -ExpectedPackageManifestSha256 $ExpectedPackageManifestSha256
+    if ([string]$script:cvrRuntimeProbeStageBinding.StageRoot -ine $root -or
+        [string]$script:cvrRuntimeProbeStageBinding.SourceManifestSha256 -ine $ExpectedPackageManifestSha256.ToLowerInvariant()) {
         Stop-CvrRuntimeProbe 'stage-binding'
     }
 
@@ -808,7 +808,7 @@ try {
     $dnsBinding = Assert-CvrRuntimeProbeListener -Transport 'udp' -Address ([string]$dns.address) -Port ([int]$dns.port) -ExpectedProcessId $coreAfter.ProcessId
     $httpBinding = Assert-CvrRuntimeProbeListener -Transport 'tcp' -Address ([string]$http.proxyAddress) -Port ([int]$http.proxyPort) -ExpectedProcessId $coreAfter.ProcessId
     $completedUtc = [DateTime]::UtcNow
-    $script:result = [ordered]@{
+    $script:cvrRuntimeProbeResult = [ordered]@{
         schemaVersion = 1
         status = 'PASS'
         reason = 'verified'
@@ -821,7 +821,7 @@ try {
         serviceProcessId = [int]$serviceIdentity.ProcessId
         serviceImageSha256 = [string]$serviceIdentity.Sha256
         serviceAclSha256 = [string]$serviceAfter.AclSha256
-        sourceManifestSha256 = [string]$script:stageBinding.SourceManifestSha256
+        sourceManifestSha256 = [string]$script:cvrRuntimeProbeStageBinding.SourceManifestSha256
         startedAtUtcMs = [DateTimeOffset]::new($startUtc).ToUnixTimeMilliseconds()
         completedAtUtcMs = [DateTimeOffset]::new($completedUtc).ToUnixTimeMilliseconds()
         probes = @(
@@ -849,36 +849,36 @@ try {
             }
         )
     }
-    $script:exitCode = 0
+    $script:cvrRuntimeProbeExitCode = 0
 } catch {
     $reason = 'internal'
     $message = [string]$_.Exception.GetBaseException().Message
     if ($message -cmatch '^CVR_RUNTIME_PROBE:(stage-binding|input-protection|process-identity|listener-owner|input-invalid|dns-timeout|dns-response|http-timeout|http-response)$') {
         $reason = $Matches[1]
     }
-    if ($script:httpPhase -cin @('proxy-bypass','assembly-load','handler-setup','request-setup','send-wait','send-result','response-headers','stream-open','stream-result','body-read','body-size','body-digest','listener-recheck','verified')) {
-        [Console]::Error.WriteLine(('CVR_RUNTIME_PROBE_HTTP_PHASE={0}' -f $script:httpPhase))
+    if ($script:cvrRuntimeProbeHttpPhase -cin @('proxy-bypass','assembly-load','handler-setup','request-setup','send-wait','send-result','response-headers','stream-open','stream-result','body-read','body-size','body-digest','listener-recheck','verified')) {
+        [Console]::Error.WriteLine(('CVR_RUNTIME_PROBE_HTTP_PHASE={0}' -f $script:cvrRuntimeProbeHttpPhase))
     }
-    $script:result = [ordered]@{
+    $script:cvrRuntimeProbeResult = [ordered]@{
         schemaVersion = 1
         status = 'FAIL'
         reason = $reason
         exitCode = 1
         timedOut = [bool]($reason -in @('dns-timeout','http-timeout'))
     }
-    $script:exitCode = 1
+    $script:cvrRuntimeProbeExitCode = 1
 } finally {
-    if ($script:stageBinding -and $script:stageBinding.OpenFiles) {
-        foreach ($handle in $script:stageBinding.OpenFiles) {
+    if ($script:cvrRuntimeProbeStageBinding -and $script:cvrRuntimeProbeStageBinding.OpenFiles) {
+        foreach ($handle in $script:cvrRuntimeProbeStageBinding.OpenFiles) {
             if ($handle) { try { $handle.Dispose() } catch {} }
         }
     }
-    foreach ($handle in $script:openHandles) {
+    foreach ($handle in $script:cvrRuntimeProbeOpenHandles) {
         if ($handle) { try { $handle.Dispose() } catch {} }
     }
-    foreach ($handle in $script:targetHandles.Values) {
+    foreach ($handle in $script:cvrRuntimeProbeTargetHandles.Values) {
         if ($handle) { try { $handle.Dispose() } catch {} }
     }
 }
-[Console]::Out.WriteLine((ConvertTo-Json -InputObject $script:result -Depth 8 -Compress))
-exit $script:exitCode
+[Console]::Out.WriteLine((ConvertTo-Json -InputObject $script:cvrRuntimeProbeResult -Depth 8 -Compress))
+exit $script:cvrRuntimeProbeExitCode

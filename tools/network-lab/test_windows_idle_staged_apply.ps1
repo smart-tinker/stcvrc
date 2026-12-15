@@ -6,7 +6,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $stageManifestSha256 = $ExpectedPackageManifestSha256
-$stageBinding = $null
+$driverStageBinding = $null
 $phase = 'stage-root'
 $applyPassed = $false
 $fixtureFailureType = $null
@@ -16,6 +16,24 @@ $fixtureFailureErrorId = 'unknown'
 $fixtureFailureLine = 0
 $fixtureFailureScriptRole = 'unknown'
 $fixtureFailureAssertion = 'unknown'
+
+function Get-CaptureOperatorPhaseRecords([string]$Path) {
+    $pattern = '^(?<phase>guard-(?:baseline|pin-(?:gui258|serviceExe258|programFilesCore|serviceCore|candidateCore|updateInstaller|updateHelper|recoveryInstaller|recoveryHelper)|core-(?:programFilesCore|serviceCore)-(?:backup|live))-(?:start|complete)|worker-pending|(?:package-stage|plan|capture-receipt|normalize-capture|idle-baseline|synthetic-delay)-(?:start|complete)|operator-start|binding-start|binding-complete|observe-start|capture-guard|rollback-paths|rollback-legacy-state|rollback-gui-preimage|rollback-service-preimage|rollback-target-capture|rollback-state-validation|capture-start|plan-start|preflight-start|post-preflight-observation|complete|plan-writer-(?:capture-validation|rollback-validation|stage-binding|receipt-validation|plan-write)-(?:start|complete)|(?:capture|plan|preflight)-(?:request-serialize|process-start|stdin-write|stdin-closed|stdin-empty|child-wait|child-exited|output-drain|complete))\|(?<milliseconds>[0-9]{1,8})$'
+    $records = [Collections.Generic.List[object]]::new()
+    foreach ($line in [IO.File]::ReadAllLines($Path,[Text.Encoding]::ASCII)) {
+        $match = [regex]::Match($line,$pattern)
+        if (-not $match.Success) { continue }
+        $milliseconds = [int]$match.Groups['milliseconds'].Value
+        if ($milliseconds -gt 300000) { continue }
+        $records.Add([PSCustomObject]@{
+            Phase = [string]$match.Groups['phase'].Value
+            Milliseconds = $milliseconds
+        })
+    }
+    return $records.ToArray()
+}
+
+
 
 try {
     $stagePath = [IO.Path]::GetFullPath($StageRoot)
@@ -77,7 +95,9 @@ try {
     }
 
     $phase = 'stage-binding'
-    $stageBinding = Get-CvrIdlePackageStageBinding -StageRoot $stagePath -ExpectedStageRoot $stagePath -ExpectedPackageManifestSha256 $stageManifestSha256
+    $driverStageBinding = Get-CvrIdlePackageStageBinding -StageRoot $stagePath -ExpectedStageRoot $stagePath -ExpectedPackageManifestSha256 $stageManifestSha256
+    foreach ($handle in @($driverStageBinding.OpenFiles)) { if ($handle) { $handle.Dispose() } }
+    $driverStageBinding = $null
 
     if ($env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_REPOSITORY -ne 'smart-tinker/stcvrc' -or
         [IO.Path]::GetFullPath([string]$env:STCVRC_STAGE_ROOT) -ine $stagePath) { throw 'hosted-runner' }
@@ -174,50 +194,79 @@ try {
     $stream.Dispose()
     $null = Set-CvrIdleCaptureAcl -Path $tracePath
     $previousTrace = $env:STCVRC_TEST_CAPTURE_PHASE_PATH
+    $captureJob = $null
+    $captureTreeStopped = $false
+    $captureFailure = $null
     try {
+        Initialize-CvrRuntimeProcessContainment
+        $powershell51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $operator = Join-Path $networkLabRoot 'windows_idle_capture_operator.ps1'
         $env:STCVRC_TEST_CAPTURE_PHASE_PATH = $tracePath
-        $captureOutcome = Invoke-CvrIdleCaptureOperator -StageRoot $stagePath -ExpectedPackageManifestSha256 $stageManifestSha256 -RequestPath $seedPath -TimeoutSeconds 30
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $captureJob = Start-CvrNativeJobProcess -Role 'fixture-helper' -FilePath $powershell51 -ExpectedSha256 (Get-CvrFileSha256 -LiteralPath $powershell51) -ArgumentList @(
+            '-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File',$operator,
+            '-StageRoot',$stagePath,'-ExpectedPackageManifestSha256',$stageManifestSha256,'-RequestPath',$seedPath,'-TimeoutSeconds','30'
+        ) -WorkingDirectory $stagePath -DeadlineWatch $watch -DeadlineMilliseconds 45000 -CleanupTimeoutMilliseconds 10000
+        $null = Complete-CvrNativeJobProcess -NativeProcess $captureJob -OperationTimeoutMilliseconds 45000
+    } catch {
+        $captureFailure = $_
+        if (-not $captureJob -and $_.Exception -is [Stcvrc.CvrNativeProcessException]) {
+            $captureTreeStopped = [bool]$_.Exception.TreeStopped
+        }
     } finally {
+        if ($captureJob) {
+            $cleanup = Stop-CvrNativeProcessTree -NativeProcess $captureJob
+            $captureTreeStopped = [bool]$cleanup.confirmed
+        }
         if ($null -eq $previousTrace) { Remove-Item Env:STCVRC_TEST_CAPTURE_PHASE_PATH -ErrorAction SilentlyContinue }
         else { $env:STCVRC_TEST_CAPTURE_PHASE_PATH = $previousTrace }
     }
-    $result = $captureOutcome.Public
-    if ($result.status -cne 'COMPLETE' -or $result.result -cne 'PASS') {
-        $null = Assert-CvrIdleCaptureAcl -Path $tracePath
-        if ((Get-Item -LiteralPath $tracePath -Force -ErrorAction Stop).Length -le 65536) {
-            $lastPhase = 'unknown'
-            $lastMs = 'unknown'
-            foreach ($line in [IO.File]::ReadAllLines($tracePath, [Text.Encoding]::ASCII)) {
-                $record = [regex]::Match($line, '^(?<phase>operator-start|binding-(?:start|complete)|observe-start|capture-guard|rollback-(?:paths|legacy-state|gui-preimage|service-preimage|target-capture|state-validation)|(?:capture|plan|preflight)-(?:start|request-serialize|process-start|stdin-write|stdin-closed|stdin-empty|child-wait|child-exited|output-drain|complete)|post-preflight-observation|complete)\|(?<ms>[0-9]{1,8})$')
-                if ($record.Success -and [int]$record.Groups['ms'].Value -le 300000) {
-                    $lastPhase = $record.Groups['phase'].Value
-                    $lastMs = $record.Groups['ms'].Value
-                }
+    if (-not $captureTreeStopped) {
+        Set-CvrRuntimeStopUnconfirmed
+        throw 'Capture process tree stop was not confirmed; protected evidence retained.'
+    }
+    if ($captureFailure) {
+        $traceDirectories = @(Get-ChildItem -LiteralPath $local -Directory -Filter 'preflight-idle-*' -ErrorAction Stop | Where-Object { $_.FullName -notin $beforePreflights })
+        $traceFiles = @([PSCustomObject]@{ role='operator'; path=$tracePath })
+        if ($traceDirectories.Count -eq 1 -and $traceDirectories[0].Name -cmatch '^preflight-idle-[0-9a-f]{32}$') {
+            $null = Assert-CvrIdleCaptureAcl -Path $traceDirectories[0].FullName -Directory
+            $workerTrace = Join-Path $traceDirectories[0].FullName 'worker-phase.txt'
+            if (Test-Path -LiteralPath $workerTrace -PathType Leaf) {
+                $traceFiles += [PSCustomObject]@{ role='worker'; path=$workerTrace }
             }
-            Write-Host ('STCVRC_STAGE_CAPTURE_PHASE phase={0} elapsed_ms={1}' -f $lastPhase,$lastMs)
         }
+        foreach ($traceFile in $traceFiles) {
+            $null = Assert-CvrIdleCaptureAcl -Path $traceFile.path
+            if ((Get-Item -LiteralPath $traceFile.path -Force -ErrorAction Stop).Length -gt 65536) { continue }
+            $records = @(Get-CaptureOperatorPhaseRecords -Path $traceFile.path)
+            foreach ($record in @($records | Select-Object -Last 8)) {
+                Write-Host ('STCVRC_STAGE_CAPTURE_PHASE role={0} phase={1} elapsed_ms={2}' -f $traceFile.role,$record.Phase,$record.Milliseconds)
+            }
+        }
+        throw $captureFailure
     }
-    if ($result.status -ceq 'COMPLETE' -and $result.childStopped -is [bool] -and $result.childStopped) {
-        $null = Assert-CvrIdleCaptureAcl -Path $tracePath
-        Remove-Item -LiteralPath $tracePath -Force -ErrorAction Stop
-    }
-    if ($result.status -cne 'COMPLETE' -or $result.result -cne 'PASS' -or [int]$result.exitCode -ne 0 -or
-        $result.childStopped -isnot [bool] -or -not $result.childStopped -or $result.timedOut -isnot [bool] -or $result.timedOut -or
-        [int]$result.childExitCode -ne 0 -or [string]$result.sourceManifestSha256 -cne $stageManifestSha256.ToLowerInvariant() -or
-        [string]$result.planSha256 -notmatch '^[0-9a-f]{64}$' -or [string]$result.receiptId -notmatch '^[0-9a-f]{32}$') {
-        $safeReason = if ([string]$result.reason -cmatch '^[a-z][a-z0-9-]{0,63}$') { [string]$result.reason } else { 'unknown' }
-        throw ('Hosted Capture/Plan/Preflight refused: ' + $safeReason)
-    }
+    $null = Assert-CvrIdleCaptureAcl -Path $tracePath
+    Remove-Item -LiteralPath $tracePath -Force -ErrorAction Stop
     $captures = @(Get-ChildItem -LiteralPath $local -Directory -Filter 'capture-idle-*' | Where-Object { $_.FullName -notin $beforeCaptures })
     $plans = @(Get-ChildItem -LiteralPath $local -Directory -Filter 'prepared-idle-*' | Where-Object { $_.FullName -notin $beforePlans })
     $preflights = @(Get-ChildItem -LiteralPath $local -Directory -Filter 'preflight-idle-*' | Where-Object { $_.FullName -notin $beforePreflights })
     if ($captures.Count -ne 1 -or $plans.Count -ne 1 -or $preflights.Count -ne 1 -or
-        $preflights[0].Name -cne ('preflight-idle-' + [string]$result.receiptId)) { throw 'handoff-count' }
+        $preflights[0].Name -cnotmatch '^preflight-idle-[0-9a-f]{32}$') { throw 'handoff-count' }
+    foreach ($directory in @($captures[0],$plans[0],$preflights[0])) { $null = Assert-CvrIdleCaptureAcl -Path $directory.FullName -Directory }
     $capturePath = Join-Path $captures[0].FullName 'capture.json'
     $planPath = Join-Path $plans[0].FullName 'plan.json'
     $preflightPath = Join-Path $preflights[0].FullName 'result.json'
     foreach ($path in @($capturePath,$planPath,$preflightPath)) { $null = Assert-CvrIdleCaptureAcl -Path $path }
-    if ((Get-CvrFileSha256 -LiteralPath $planPath) -cne [string]$result.planSha256) { throw 'plan-pin' }
+    if ((Get-Item -LiteralPath $preflightPath -Force -ErrorAction Stop).Length -gt 4096) { throw 'preflight-size' }
+    $result = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($preflightPath, [Text.UTF8Encoding]::new($false,$true)))
+    if ($result.result -cne 'PASS' -or $result.exitCode -isnot [int] -or $result.exitCode -ne 0 -or
+        $result.childExitCode -isnot [int] -or $result.childExitCode -ne 0 -or
+        $result.childStopped -isnot [bool] -or -not $result.childStopped -or
+        $result.timedOut -isnot [bool] -or $result.timedOut -or
+        [string]$result.sourceManifestSha256 -cne $stageManifestSha256.ToLowerInvariant() -or
+        [string]$result.receiptId -cne $preflights[0].Name.Substring('preflight-idle-'.Length) -or
+        [string]$result.planSha256 -notmatch '^[0-9a-f]{64}$' -or
+        (Get-CvrFileSha256 -LiteralPath $planPath) -cne [string]$result.planSha256) { throw 'preflight-binding' }
     $receipt = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($capturePath, [Text.UTF8Encoding]::new($false,$true)))
     $capture = ConvertTo-CvrIdleTransactionCapture -Receipt $receipt
     $null = Assert-CvrIdleRollbackState -Capture $capture -ExpectedPins $pins -ExpectedLocalRoot $local
@@ -231,6 +280,16 @@ try {
         ExpectedPins=$pins; ExpectedCandidateGuiSha256=([string]$env:CVR_2510_GUI_SHA256).ToLowerInvariant()
         ExpectedCandidateServiceExeSha256=([string]$env:CVR_2510_SERVICE_SHA256).ToLowerInvariant()
     }
+    $wrongSlot = ConvertTo-CvrIdleTransactionCapture -Receipt $receipt
+    $wrongSlot.corePair.service.path = Join-Path $local 'verge-mihomo.exe'
+    $slotRefused = $false
+    try { $null = Assert-CvrIdleInstalledCoreSlots -Capture $wrongSlot } catch {
+        $slotRefused = $_.Exception.GetBaseException().Message -ceq 'Installed CVR core slots do not match the registered installation.'
+    }
+    if (-not $slotRefused) { throw 'wrong-core-slot-accepted' }
+    $null = Assert-CvrCorePairPreimage -Preimage $capture.corePair -Phase 'issue 135 refused core slot'
+    $null = Assert-CvrLegacyState -Expected $capture.rollbackState.legacyState -Phase 'issue 135 refused core slot'
+    Write-Host 'STCVRC_CASE issue=135 case=wrong-core-slot result=PASS action=not-run'
     $phase = 'invalid-plan'
     $invalid = @{}; foreach ($key in $arguments.Keys) { $invalid[$key] = $arguments[$key] }
     $invalid.ExpectedPlanSha256 = if ($result.planSha256 -ceq ('0' * 64)) { '1' * 64 } else { '0' * 64 }
@@ -244,7 +303,24 @@ try {
     $null = Assert-CvrIdleFreshObservation -Capture $capture -Fresh $fresh
 
     $phase = 'apply-recover'
-    $applied = Invoke-CvrIdlePreflightTargetAcceptance @arguments
+    $exerciseFunction = Get-Item -LiteralPath 'Function:\Invoke-CvrIdleHostCoreExercise' -ErrorAction Stop
+    $savedExercise = $exerciseFunction.ScriptBlock
+    if ([IO.Path]::GetFullPath([string]$savedExercise.File) -ine [IO.Path]::GetFullPath((Join-Path $networkLabRoot 'windows_idle_target_runtime.ps1'))) { throw 'stage-exercise-binding' }
+    $shadowState = [PSCustomObject]@{ invoked=[bool]$false }
+    $shadow = { $shadowState.invoked = $true; throw 'Caller shadow must not execute.' }.GetNewClosure()
+    Set-Item -LiteralPath 'Function:\Invoke-CvrIdleHostCoreExercise' -Value $shadow -Force -ErrorAction Stop
+    try { $applied = Invoke-CvrIdlePreflightTargetAcceptance @arguments }
+    finally { Set-Item -LiteralPath 'Function:\Invoke-CvrIdleHostCoreExercise' -Value $savedExercise -Force -ErrorAction Stop }
+    if ($shadowState.invoked) { throw 'caller-shadow-invoked' }
+    if ($applied.status -cne 'PASS' -or $applied.actionErrorType -or $applied.restoreErrorType) {
+        $safe = foreach ($name in @('status','actionErrorType','actionFailurePhase','actionFailureStep','restoreErrorType','restoreFailurePhase','restoreFailureStep')) {
+            $value = [string]$applied.$name
+            if ($value -cnotmatch '^[A-Za-z][A-Za-z0-9_-]{0,63}$') { $value = 'unknown' }
+            '{0}={1}' -f $name,$value
+        }
+        Write-Host ('STCVRC_STAGE_APPLY_STATUS ' + ($safe -join ' '))
+        throw 'apply-result'
+    }
     foreach ($entry in @(
         [PSCustomObject]@{ phase='candidate'; receipt=$applied.candidateTrafficVerification; sha=$pins.candidateCore },
         [PSCustomObject]@{ phase='recovery'; receipt=$applied.recoveryTrafficVerification; sha=$pins.serviceCore }
@@ -294,6 +370,43 @@ try {
         }
         if (-not $refused) { throw 'receipt-mismatch-accepted' }
     }
+    $stopState = [PSCustomObject]@{
+        original=(Get-Item -LiteralPath 'Function:\Stop-CvrNativeProcessTree' -ErrorAction Stop).ScriptBlock
+        stops=[Collections.Generic.List[object]]::new()
+        injected=[bool]$false
+    }
+    $stopWrapper = {
+        [CmdletBinding()]
+        param([Parameter(Mandatory)][object]$NativeProcess,[ValidateRange(1,120000)][int]$GraceWaitMilliseconds = 1000)
+        $actual = & $stopState.original -NativeProcess $NativeProcess -GraceWaitMilliseconds $GraceWaitMilliseconds
+        $stopState.stops.Add([PSCustomObject]@{ role=[string]$NativeProcess.Role; confirmed=[bool]$actual.confirmed })
+        if (-not $stopState.injected -and $NativeProcess.Role -ceq 'fixture-helper') {
+            $stopState.injected = $true
+            return [PSCustomObject]@{ confirmed=[bool]$false; result=$actual.result; exception=(New-CvrNativeProcessException -Role 'fixture-helper' -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false) }
+        }
+        return $actual
+    }.GetNewClosure()
+    $beforeWork = @(Get-ChildItem -LiteralPath $local -Directory -Filter 'host-exercise-*' -ErrorAction Stop | ForEach-Object { $_.FullName })
+    $stopError = $null
+    Set-Item -LiteralPath 'Function:\Stop-CvrNativeProcessTree' -Value $stopWrapper -Force -ErrorAction Stop
+    try {
+        $null = & $exercise[0].ScriptBlock -Context $context -Phase recovery -Challenge ([Guid]::NewGuid().ToString('N'))
+    } catch { $stopError = $_.Exception.GetBaseException() }
+    finally { Set-Item -LiteralPath 'Function:\Stop-CvrNativeProcessTree' -Value $stopState.original -Force -ErrorAction Stop }
+    $blocked = $false
+    try { $null = Assert-CvrRuntimeMutationAllowed } catch {
+        $blocked = [string]$_.Exception.GetBaseException().Message -ceq 'CVR runtime mutation is blocked because process stop was not proven.'
+    }
+    $work = @(Get-ChildItem -LiteralPath $local -Directory -Filter 'host-exercise-*' -ErrorAction Stop | Where-Object { $_.FullName -notin $beforeWork })
+    if (-not $stopState.injected -or $stopState.stops.Count -ne 2 -or
+        @($stopState.stops | Where-Object { -not $_.confirmed }).Count -ne 0 -or
+        $stopError -isnot [Stcvrc.CvrNativeProcessException] -or $stopError.TreeStopped -or
+        -not (Test-CvrNativeJobStopUnconfirmed -ErrorValue $stopError) -or -not $blocked -or $work.Count -ne 1 -or
+        [IO.Path]::GetDirectoryName($work[0].FullName) -ine [IO.Path]::GetFullPath($local)) { throw 'typed-stop-proof' }
+    $null = Assert-CvrIdleCaptureAcl -Path $work[0].FullName -Directory
+    Remove-Item -LiteralPath $work[0].FullName -Recurse -Force -ErrorAction Stop
+    $script:cvrRuntimeMutationBlocked = $false
+    Write-Host 'STCVRC_CASE issue=135 case=typed-host-stop-failure result=PASS actualTreesStopped=true retainedWorkCleaned=true'
     $null = Assert-CvrCorePairPreimage -Preimage $capture.corePair -Phase 'issue 135 receipt refusal'
     $null = Assert-CvrLegacyState -Expected $capture.rollbackState.legacyState -Phase 'issue 135 receipt refusal'
     $null = Assert-CvrIdleRollbackState -Capture $capture -ExpectedPins $pins -ExpectedLocalRoot $local
@@ -335,8 +448,8 @@ try {
         $fixtureFailureAssertion = [regex]::Replace($failureMessage, '\s+', '_')
     }
 } finally {
-    if ($stageBinding -and $stageBinding.OpenFiles) {
-        foreach ($handle in $stageBinding.OpenFiles) {
+    if ($driverStageBinding -and $driverStageBinding.OpenFiles) {
+        foreach ($handle in $driverStageBinding.OpenFiles) {
             if ($handle) {
                 try { $handle.Dispose() } catch { $fixtureFailureType = 'IOException' }
             }

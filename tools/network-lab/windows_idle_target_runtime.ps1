@@ -1220,9 +1220,9 @@ function Get-CvrRuntimeProcessTree {
     while ($added) {
         $added = $false
         foreach ($row in $Snapshot) {
-            $pid = [int]$row.ProcessId
-            if ($known.ContainsKey($pid)) {
-                if (-not $row.CreationUtc -or [DateTime]$known[$pid] -ne [DateTime]$row.CreationUtc) {
+            $rowProcessId = [int]$row.ProcessId
+            if ($known.ContainsKey($rowProcessId)) {
+                if (-not $row.CreationUtc -or [DateTime]$known[$rowProcessId] -ne [DateTime]$row.CreationUtc) {
                     throw 'CVR process identity changed during tree capture.'
                 }
                 continue
@@ -1238,12 +1238,12 @@ function Get-CvrRuntimeProcessTree {
             if ([DateTime]$row.CreationUtc -lt [DateTime]$known[$parentId]) {
                 throw 'CVR descendant creation order is ambiguous.'
             }
-            $known[$pid] = [DateTime]$row.CreationUtc
-            $depthByPid[$pid] = [int]$depthByPid[$parentId] + 1
+            $known[$rowProcessId] = [DateTime]$row.CreationUtc
+            $depthByPid[$rowProcessId] = [int]$depthByPid[$parentId] + 1
             $null = Assert-CvrRuntimeOwnedProcessRow -Process $row -ServiceRecord $ServiceRecord -CurrentOwner $CurrentOwner
             $identities.Add([PSCustomObject]@{
-                ProcessId=$pid; ParentProcessId=$parentId; CreationUtc=[DateTime]$row.CreationUtc
-                Name=[string]$row.Name; ExecutablePath=[string]$row.ExecutablePath; Depth=[int]$depthByPid[$pid]
+                ProcessId=$rowProcessId; ParentProcessId=$parentId; CreationUtc=[DateTime]$row.CreationUtc
+                Name=[string]$row.Name; ExecutablePath=[string]$row.ExecutablePath; Depth=[int]$depthByPid[$rowProcessId]
             })
             $added = $true
         }
@@ -1419,7 +1419,7 @@ function Assert-CvrIdleCoreExerciseReceipt {
     $corePath = if ($Phase -ceq 'candidate') {
         [IO.Path]::GetFullPath((Join-Path ([string]$Context.Capture.installDirectory) 'verge-mihomo.exe'))
     } else {
-        [IO.Path]::GetFullPath([string]$Context.Capture.corePair.service.path)
+        [IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)) 'clash-verge-service\cores\verge-mihomo.exe'))
     }
     $coreSha = if ($Phase -ceq 'candidate') { [string]$Context.ExpectedPins.candidateCore } else { [string]$Context.ExpectedPins.serviceCore }
     $expectedOwnerSid = [string]$Context.Capture.rollbackState.observer.ownerSid
@@ -1501,6 +1501,20 @@ function Assert-CvrIdleCoreExerciseReceipt {
         verifiedAtUtc = $CompletedUtc
     }
 }
+function Test-CvrIdleHostExerciseListener {
+    param([ValidateSet('tcp','udp')][string]$Transport,[int]$Port)
+    try {
+        if ($Transport -ceq 'tcp') {
+            return @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction Stop).Count -gt 0
+        }
+        return @(Get-NetUDPEndpoint -LocalPort $Port -ErrorAction Stop).Count -gt 0
+    } catch {
+        if ($_.CategoryInfo.Category -eq [System.Management.Automation.ErrorCategory]::ObjectNotFound -and
+            [string]$_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound*') { return $false }
+        throw
+    }
+}
+
 function Invoke-CvrIdleHostCoreExercise {
     [CmdletBinding()]
     param(
@@ -1526,12 +1540,15 @@ function Invoke-CvrIdleHostCoreExercise {
     $workDirectory = $null
     $receipt = $null
     $stopFailure = $null
+    $failure = $null
     $coreStopped = $true
     $serverStopped = $true
     $listenersReleased = $false
     $temporaryStateRemoved = $false
     $tcpPorts = [Collections.Generic.List[int]]::new()
     $udpPorts = [Collections.Generic.List[int]]::new()
+    $probeHandleKeys = @($script:cvrRuntimeProbeTargetHandles.Keys)
+    $probeReleaseFailed = $false
     try {
         if ([string]$binding.SourceManifestSha256 -ine $manifestSha -or
             $manifestSha -notmatch '^[0-9a-f]{64}$') {
@@ -1549,12 +1566,15 @@ function Invoke-CvrIdleHostCoreExercise {
         } else {
             [IO.Path]::GetFullPath([string]$Context.Capture.corePair.service.path)
         }
+        if ($probeHandleKeys -contains $corePath) { throw 'Host exercise core already has an outstanding probe handle.' }
         $coreSha = if ($Phase -ceq 'candidate') {
             [string]$Context.ExpectedPins.candidateCore
         } else {
             [string]$Context.ExpectedPins.serviceCore
         }
-        $allowedCorePath = if ($Phase -ceq 'candidate') { $corePath } else { [IO.Path]::GetFullPath([string]$Context.Capture.corePair.service.path) }
+        $allowedCorePath = if ($Phase -ceq 'candidate') { $corePath } else {
+            [IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)) 'clash-verge-service\cores\verge-mihomo.exe'))
+        }
         if ($coreSha -notmatch '^[0-9a-f]{64}$' -or
             $corePath -ine $allowedCorePath -or
             -not (Test-Path -LiteralPath $corePath -PathType Leaf) -or
@@ -1798,10 +1818,10 @@ exit $exitCode
         if ($coreStopped -and $serverStopped -and $null -eq $stopFailure) {
             try {
                 foreach ($port in $tcpPorts) {
-                    if (@(Get-NetTCPConnection -State Listen -LocalPort ([int]$port) -ErrorAction Stop).Count) { throw 'listener-active' }
+                    if (Test-CvrIdleHostExerciseListener -Transport tcp -Port $port) { throw 'listener-active' }
                 }
                 foreach ($port in $udpPorts) {
-                    if (@(Get-NetUDPEndpoint -LocalPort ([int]$port) -ErrorAction Stop).Count) { throw 'listener-active' }
+                    if (Test-CvrIdleHostExerciseListener -Transport udp -Port $port) { throw 'listener-active' }
                 }
                 $listenersReleased = $true
             } catch { $listenersReleased = $false }
@@ -1823,6 +1843,14 @@ exit $exitCode
             $NativeIntervals.Add([PSCustomObject]@{ phase=('issue135-' + $Phase); startUtc=$coreStartedUtc; endUtc=$endedUtc })
             $PhaseBoundaries.Add([PSCustomObject]@{ phase=('host-exercise-' + $Phase); startUtc=$coreStartedUtc; endUtc=$endedUtc })
         }
+        foreach ($key in @($script:cvrRuntimeProbeTargetHandles.Keys)) {
+            if ($key -in $probeHandleKeys) { continue }
+            try {
+                $script:cvrRuntimeProbeTargetHandles[$key].Dispose()
+                $script:cvrRuntimeProbeTargetHandles.Remove($key)
+            } catch { $probeReleaseFailed = $true }
+        }
+        if ($probeReleaseFailed) { Set-CvrRuntimeStopUnconfirmed }
         foreach ($handle in @($binding.OpenFiles)) { if ($handle) { try { $handle.Dispose() } catch {} } }
         if ($coreDeadlineWatch) { $coreDeadlineWatch.Stop() }
         if ($serverDeadlineWatch) { $serverDeadlineWatch.Stop() }
@@ -1836,6 +1864,7 @@ exit $exitCode
         $elapsedMs = if ($stopWatch) { [long]$stopWatch.ElapsedMilliseconds } else { 0L }
         throw (New-CvrNativeProcessException -Role $stopRole -Reason 'tree-stop-unconfirmed' -TreeStopped $false -TimedOut $false -ElapsedMilliseconds $elapsedMs)
     }
+    if ($probeReleaseFailed) { throw 'Host exercise probe handles could not be released.' }
     if ($failure) { throw $failure }
     if (-not $listenersReleased -or -not $temporaryStateRemoved -or -not $receipt) {
         Set-CvrRuntimeStopUnconfirmed

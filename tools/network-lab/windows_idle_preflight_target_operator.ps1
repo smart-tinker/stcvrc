@@ -1,5 +1,30 @@
 $ErrorActionPreference = 'Stop'
 
+function Assert-CvrIdleInstalledCoreSlots {
+    param([Parameter(Mandatory)]$Capture)
+
+    $records = @(foreach ($hive in @('HKLM:','HKCU:')) {
+        $key = Join-Path $hive 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Clash Verge'
+        if (Test-Path -LiteralPath $key) { Get-ItemProperty -LiteralPath $key -ErrorAction Stop }
+    })
+    if ($records.Count -ne 1 -or $records[0].DisplayName -cne 'Clash Verge' -or
+        [string]$records[0].DisplayVersion -cne '2.5.8' -or
+        [string]::IsNullOrWhiteSpace([string]$records[0].InstallLocation)) { throw 'Installed CVR core slots are unknown.' }
+    $install = [IO.Path]::GetFullPath(([string]$records[0].InstallLocation).Trim([char]34)).TrimEnd([char]92)
+    $allowed = @(foreach ($folder in @([Environment+SpecialFolder]::ProgramFiles,[Environment+SpecialFolder]::LocalApplicationData)) {
+        [IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath($folder)) 'Clash Verge')).TrimEnd([char]92)
+    })
+    $programData = [IO.Path]::GetFullPath([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData))
+    if ($install -notin $allowed -or [IO.Path]::GetFullPath([string]$env:ProgramData) -ine $programData -or
+        [IO.Path]::GetFullPath([string]$Capture.installDirectory).TrimEnd([char]92) -ine $install -or
+        [IO.Path]::GetFullPath([string]$Capture.pinnedFiles.gui258) -ine [IO.Path]::GetFullPath((Join-Path $install 'clash-verge.exe')) -or
+        [IO.Path]::GetFullPath([string]$Capture.pinnedFiles.serviceExe258) -ine [IO.Path]::GetFullPath((Join-Path $programData 'clash-verge-service\bin\clash-verge-service.exe')) -or
+        [IO.Path]::GetFullPath([string]$Capture.corePair.programFiles.path) -ine [IO.Path]::GetFullPath((Join-Path $install 'verge-mihomo.exe')) -or
+        [IO.Path]::GetFullPath([string]$Capture.corePair.service.path) -ine [IO.Path]::GetFullPath((Join-Path $programData 'clash-verge-service\cores\verge-mihomo.exe'))) {
+        throw 'Installed CVR core slots do not match the registered installation.'
+    }
+}
+
 function Assert-CvrIdlePackagedCandidateIdentity {
     param([Parameter(Mandatory)]$Context, [Parameter(Mandatory)]$ActionResult)
     if ([string]$ActionResult.version -cne '2.5.10' -or
@@ -309,6 +334,7 @@ function Invoke-CvrIdlePreflightTargetAcceptance {
         ProgressState = $progressState
         RefreshObservationScript = {
             param($capture)
+            $null = Assert-CvrIdleInstalledCoreSlots -Capture $capture
             Get-CvrIdleOperatorFreshObservation -Capture $capture -ExpectedPins $refreshPins
         }.GetNewClosure()
         ActionScript = {
