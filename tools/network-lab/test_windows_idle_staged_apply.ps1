@@ -15,6 +15,7 @@ $fixtureFailureParameter = 'unknown'
 $fixtureFailureErrorId = 'unknown'
 $fixtureFailureLine = 0
 $fixtureFailureScriptRole = 'unknown'
+$fixtureFailureAssertion = 'unknown'
 
 try {
     $stagePath = [IO.Path]::GetFullPath($StageRoot)
@@ -111,6 +112,12 @@ try {
         'windows_native_waits.ps1' { $fixtureFailureScriptRole = 'native-waits' }
         default { $fixtureFailureScriptRole = 'unknown' }
     }
+    $failureMessage = [string]$failure.Message
+    if ($fixtureFailureType -ceq 'RuntimeException' -and
+        $fixtureFailureScriptRole -ceq 'preflight-fixture' -and
+        $failureMessage -cmatch "^[A-Za-z][A-Za-z0-9 .,()'_-]{0,159}$") {
+        $fixtureFailureAssertion = [regex]::Replace($failureMessage, '\s+', '_')
+    }
 } finally {
     if ($stageBinding -and $stageBinding.OpenFiles) {
         foreach ($handle in $stageBinding.OpenFiles) {
@@ -122,7 +129,7 @@ try {
 }
 
 if ($fixtureFailureType) {
-    [Console]::Error.WriteLine(('CVR_ISSUE_135_FIXTURE_INVALID: phase={0} role={1} type={2} command={3} parameter={4} errorId={5} line={6}' -f $phase, $fixtureFailureScriptRole, $fixtureFailureType, $fixtureFailureCommand, $fixtureFailureParameter, $fixtureFailureErrorId, $fixtureFailureLine))
+    [Console]::Error.WriteLine(('CVR_ISSUE_135_FIXTURE_INVALID: phase={0} role={1} type={2} command={3} parameter={4} errorId={5} line={6} assertion={7}' -f $phase, $fixtureFailureScriptRole, $fixtureFailureType, $fixtureFailureCommand, $fixtureFailureParameter, $fixtureFailureErrorId, $fixtureFailureLine, $fixtureFailureAssertion))
     exit 2
 }
 if ($applyPassed) {

@@ -764,8 +764,28 @@ try {
             (Get-FileHash -LiteralPath $issue135RecoveryCoreSourcePath258 -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -cne $issue135RecoveryCoreSha256) {
             throw 'Issue 135 pinned 2.5.8 installer core hash changed.'
         }
+        if ([string]::IsNullOrWhiteSpace([string]$env:CUSTOM_CORE) -or
+            [string]$env:CUSTOM_CORE_SHA256 -notmatch '^[0-9a-fA-F]{64}$') {
+            throw 'Issue 135 source-built service core pin is unavailable.'
+        }
+        $issue135ServiceCoreSourcePath = [IO.Path]::GetFullPath([string]$env:CUSTOM_CORE)
+        $serviceCoreSourceItem = Get-Item -LiteralPath $issue135ServiceCoreSourcePath -Force -ErrorAction Stop
+        if ($serviceCoreSourceItem.PSIsContainer -or
+            (([int]$serviceCoreSourceItem.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw 'Issue 135 source-built service core is not a regular file.'
+        }
+        $issue135ServiceCoreBytes = [IO.File]::ReadAllBytes($issue135ServiceCoreSourcePath)
+        $issue135ServiceCoreSha256 = Get-CvrByteArraySha256 -Bytes $issue135ServiceCoreBytes
+        if ($issue135ServiceCoreSha256 -notmatch '^[0-9a-f]{64}$' -or
+            $issue135ServiceCoreSha256 -cne ([string]$env:CUSTOM_CORE_SHA256).ToLowerInvariant() -or
+            (Get-FileHash -LiteralPath $issue135ServiceCoreSourcePath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -cne $issue135ServiceCoreSha256) {
+            throw 'Issue 135 source-built service core hash changed.'
+        }
+        if ($issue135RecoveryCoreSha256 -ceq $issue135ServiceCoreSha256) {
+            throw 'Issue 135 split-core preimages must have distinct pinned bytes.'
+        }
         $programFilesCoreBytes = [byte[]]$issue135RecoveryCoreBytes258
-        $serviceCoreBytes = [byte[]]$issue135RecoveryCoreBytes258
+        $serviceCoreBytes = [byte[]]$issue135ServiceCoreBytes
     }
     Write-PreflightTestFile -Path $programFilesPath -Bytes $programFilesCoreBytes -Protected:$Issue135ApplyCheck
     Write-PreflightTestFile -Path $serviceCorePath -Bytes $serviceCoreBytes -Protected:$Issue135ApplyCheck
@@ -1698,6 +1718,18 @@ exit ([int]$operatorExitCode)
         if (@(Get-ChildItem -LiteralPath $localRoot -Force -ErrorAction Stop).Count -ne 0) {
             throw 'Issue 135 verified stage local root was not empty before the fixture.'
         }
+        $programFilesBackup = Save-CvrCorePreimageBackup -Root $localRoot -Label 'program-files' -SourcePath $programFilesPath -ExpectedSha256 $programFilesSha
+        $serviceBackup = Save-CvrCorePreimageBackup -Root $localRoot -Label 'service' -SourcePath $serviceCorePath -ExpectedSha256 $serviceSha
+        $issue135LocalRoot = [IO.Path]::GetFullPath($localRoot)
+        $programFilesBackupDirectory = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath([string]$programFilesBackup.backup))
+        $serviceBackupDirectory = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath([string]$serviceBackup.backup))
+        if ([IO.Path]::GetFullPath([string]$programFilesBackup.backupRoot) -ine $issue135LocalRoot -or
+            [IO.Path]::GetFullPath([string]$serviceBackup.backupRoot) -ine $issue135LocalRoot -or
+            [IO.Path]::GetDirectoryName($programFilesBackupDirectory) -ine $issue135LocalRoot -or
+            [IO.Path]::GetDirectoryName($serviceBackupDirectory) -ine $issue135LocalRoot -or
+            $programFilesBackupDirectory -ieq $serviceBackupDirectory) {
+            throw 'Issue 135 split-core backups must use unique folders in the verified stage local root.'
+        }
 
         $issue135PayloadPaths = [ordered]@{
             candidateCore = 'payload/verge-mihomo.exe'
@@ -1729,6 +1761,9 @@ exit ([int]$operatorExitCode)
             }
             $issue135StagePinPaths[$pinName] = [IO.Path]::GetFullPath($payloadPath)
             $issue135ExpectedPins[$pinName] = $payloadSha256
+        }
+        if ([string]$issue135ExpectedPins.candidateCore -cne $issue135ServiceCoreSha256) {
+            throw 'Issue 135 staged candidate core differs from the fresh source-built service preimage.'
         }
 
         $installer258 = [IO.Path]::GetFullPath([string]$env:CVR_258_INSTALLER)
@@ -1792,20 +1827,24 @@ exit ([int]$operatorExitCode)
             [IO.Path]::GetFullPath($serviceCorePath) -ine [IO.Path]::GetFullPath([string]$seedRequest.Capture.corePair.service.path)) {
             throw 'Issue 135 synthetic recovery core paths differ from the captured split-core preimages.'
         }
-        foreach ($corePath in @($programFilesPath, $serviceCorePath)) {
-            $coreItem = Get-Item -LiteralPath $corePath -Force -ErrorAction Stop
+        foreach ($preimage in @(
+            [PSCustomObject]@{ Path = $programFilesPath; Sha256 = $issue135RecoveryCoreSha256 },
+            [PSCustomObject]@{ Path = $serviceCorePath; Sha256 = $issue135ServiceCoreSha256 }
+        )) {
+            $coreItem = Get-Item -LiteralPath $preimage.Path -Force -ErrorAction Stop
             if ($coreItem.PSIsContainer -or
                 (([int]$coreItem.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0) -or
-                (Get-FileHash -LiteralPath $corePath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -cne $issue135RecoveryCoreSha256) {
-                throw 'Issue 135 synthetic split-core preimage does not match the pinned 2.5.8 installer core.'
+                (Get-FileHash -LiteralPath $preimage.Path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -cne $preimage.Sha256) {
+                throw 'Issue 135 synthetic split-core preimage does not match its pinned source.'
             }
-            $null = Assert-CvrIdleCaptureAcl -Path $corePath
+            $null = Assert-CvrIdleCaptureAcl -Path $preimage.Path
         }
         $programFilesSha = (Get-FileHash -LiteralPath $programFilesPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
         $serviceSha = (Get-FileHash -LiteralPath $serviceCorePath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
         $programFilesSddl = (Get-Acl -LiteralPath $programFilesPath -ErrorAction Stop).Sddl
         $serviceSddl = (Get-Acl -LiteralPath $serviceCorePath -ErrorAction Stop).Sddl
-        if ($programFilesSha -cne $issue135RecoveryCoreSha256 -or $serviceSha -cne $issue135RecoveryCoreSha256 -or
+        if ($programFilesSha -cne $issue135RecoveryCoreSha256 -or
+            $serviceSha -cne $issue135ServiceCoreSha256 -or $programFilesSha -ceq $serviceSha -or
             [string]$seedRequest.Capture.corePair.programFiles.sha256 -cne $programFilesSha -or
             [string]$seedRequest.Capture.corePair.service.sha256 -cne $serviceSha -or
             [string]$seedRequest.Capture.corePair.programFiles.sddl -cne $programFilesSddl -or
@@ -1858,7 +1897,7 @@ exit ([int]$operatorExitCode)
     }
 
     $operatorPackageInputPaths = if ($Issue135ApplyCheck) {
-        @($issue135StagePinPaths.Values) + @($issue135GuiPath258, $issue135GuiSourcePath258, $issue135ServiceExePath258, $issue135ServiceExeSourcePath258, $issue135CandidateGuiPath, $issue135CandidateServiceExePath, $issue135RecoveryCoreSourcePath258)
+        @($issue135StagePinPaths.Values) + @($issue135GuiPath258, $issue135GuiSourcePath258, $issue135ServiceExePath258, $issue135ServiceExeSourcePath258, $issue135CandidateGuiPath, $issue135CandidateServiceExePath, $issue135RecoveryCoreSourcePath258, $issue135ServiceCoreSourcePath)
     } else {
         @($pinPaths.Values) + @($stagePinPaths.Values)
     }
@@ -2045,6 +2084,28 @@ exit ([int]$operatorExitCode)
         @($operatorCaptureReceipt.idleObservation.OwnedCoreProcessIds).Count -eq 0 -and
         @($operatorCaptureReceipt.idleObservation.OwnedListenerProcessIds).Count -eq 0
     ) 'The public Capture receipt did not preserve the fresh owner-scoped idle observation and stage pin.'
+    if ($Issue135ApplyCheck) {
+        $capturedPair = $operatorCaptureReceipt.corePair
+        $programFilesBackupPath = [IO.Path]::GetFullPath([string]$capturedPair.programFiles.backup)
+        $serviceBackupPath = [IO.Path]::GetFullPath([string]$capturedPair.service.backup)
+        $programFilesBackupDirectory = [IO.Path]::GetDirectoryName($programFilesBackupPath)
+        $serviceBackupDirectory = [IO.Path]::GetDirectoryName($serviceBackupPath)
+        if ([string]$capturedPair.programFiles.sha256 -cne $issue135RecoveryCoreSha256 -or
+            [string]$capturedPair.service.sha256 -cne $issue135ServiceCoreSha256 -or
+            [string]$capturedPair.programFiles.sha256 -ceq [string]$capturedPair.service.sha256 -or
+            [IO.Path]::GetFullPath([string]$capturedPair.programFiles.backupRoot) -ine $issue135LocalRoot -or
+            [IO.Path]::GetFullPath([string]$capturedPair.service.backupRoot) -ine $issue135LocalRoot -or
+            [IO.Path]::GetFullPath([string]$capturedPair.programFiles.backupPathPin) -ine $programFilesBackupPath -or
+            [IO.Path]::GetFullPath([string]$capturedPair.service.backupPathPin) -ine $serviceBackupPath -or
+            [IO.Path]::GetDirectoryName($programFilesBackupDirectory) -ine $issue135LocalRoot -or
+            [IO.Path]::GetDirectoryName($serviceBackupDirectory) -ine $issue135LocalRoot -or
+            $programFilesBackupDirectory -ieq $serviceBackupDirectory) {
+            throw 'Issue 135 public Capture did not retain the split preimages and unique stage-local backups.'
+        }
+        $null = Get-CvrCorePreimageBackupBytes -Entry $capturedPair.programFiles -Role 'Program Files'
+        $null = Get-CvrCorePreimageBackupBytes -Entry $capturedPair.service -Role 'service'
+        Write-Host 'STCVRC_CASE issue=135 case=captured-split-core result=PASS programFiles=stock-installer service=source-built distinct=true stageBackups=unique'
+    }
     $operatorPlanDirectory = $operatorPlanDirectories[0].FullName
     $operatorPlanPath = Join-Path $operatorPlanDirectory 'plan.json'
     $null = Assert-CvrIdleCaptureAcl -Path $operatorPlanDirectory -Directory
@@ -2150,6 +2211,18 @@ exit ([int]$operatorExitCode)
         $null = Assert-CvrIdleRollbackState -Capture $operatorCaptureReceipt -ExpectedPins $expectedPins -ExpectedLocalRoot $localRoot
         $issue135Fresh = Get-CvrIdleOperatorFreshObservation -Capture $operatorCaptureReceipt -ExpectedPins $expectedPins
         $null = Assert-CvrIdleFreshObservation -Capture $operatorCaptureReceipt -Fresh $issue135Fresh
+        $restoredProgramFilesSha = (Get-FileHash -LiteralPath $programFilesPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+        $restoredServiceCoreSha = (Get-FileHash -LiteralPath $serviceCorePath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+        $restoredProgramFilesSddl = (Get-Acl -LiteralPath $programFilesPath -ErrorAction Stop).Sddl
+        $restoredServiceCoreSddl = (Get-Acl -LiteralPath $serviceCorePath -ErrorAction Stop).Sddl
+        if ($restoredProgramFilesSha -cne [string]$operatorCaptureReceipt.corePair.programFiles.sha256 -or
+            $restoredServiceCoreSha -cne [string]$operatorCaptureReceipt.corePair.service.sha256 -or
+            $restoredProgramFilesSha -ceq $restoredServiceCoreSha -or
+            $restoredProgramFilesSddl -cne [string]$operatorCaptureReceipt.corePair.programFiles.sddl -or
+            $restoredServiceCoreSddl -cne [string]$operatorCaptureReceipt.corePair.service.sddl) {
+            throw 'Issue 135 rollback did not restore the exact distinct core preimage bytes and ACLs.'
+        }
+        Write-Host 'STCVRC_CASE issue=135 case=restored-split-core result=PASS programFiles=stock-installer service=source-built distinct=true sddlRestored=true'
 
         $challengeExpected = [Guid]::NewGuid().ToString('N')
         $challengeTampered = if ($challengeExpected -ceq ('0' * 32)) { '1' * 32 } else { '0' * 32 }
