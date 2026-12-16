@@ -1278,7 +1278,8 @@ jobs:
             --output "$root/output/RC11-WINDOWS-STAGE.zip" \
             --record "$root/output/RC11-WINDOWS-STAGE.json"
 
-      - name: Create and read back the draft RC release
+      - id: rc11_readback
+        name: Create and read back the draft RC release
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.run_id }}
@@ -1551,10 +1552,85 @@ jobs:
             "$(gh api "$api" --jq .html_url)" >> "$GITHUB_STEP_SUMMARY"
       - name: Remove disposable build directories
         if: always()
+        env:
+          RC11_READBACK_OUTCOME: ${{ steps.rc11_readback.outcome }}
         run: |
-          root="$(cygpath -u "$RUNNER_TEMP")/stcvrc-source-built"
-          if [[ -d "$root" ]]; then chmod -R u+w -- "$root"; fi
-          rm -rf -- "$root" "$(cygpath -u "$RUNNER_TEMP")/rc-pr-source"
+          if ! temp_root="$(cygpath -u "$RUNNER_TEMP" 2>/dev/null)"; then
+            printf 'RC11_CLEANUP target=runner-temp status=conversion-failed\n' >&2
+            exit 1
+          fi
+          # STCVRC_RC11_CLEANUP_BEGIN
+          rc11_cleanup_one() {
+            local temp_root="$1"
+            local label="$2"
+            local name="$3"
+            local target="$temp_root/$name"
+            local chmod_exit remove_exit remains
+
+            if [[ ! -e "$target" && ! -L "$target" ]]; then
+              printf 'RC11_CLEANUP target=%s chmod_exit=not-run remove_exit=not-run remains=no\n' "$label"
+              return 0
+            fi
+
+            if [[ -L "$target" ]]; then
+              chmod_exit=not-followed
+            elif chmod -R u+w -- "$target" >/dev/null 2>&1; then
+              chmod_exit=0
+            else
+              chmod_exit=$?
+            fi
+
+            if rm -rf -- "$target" >/dev/null 2>&1; then
+              remove_exit=0
+            else
+              remove_exit=$?
+            fi
+            if [[ -e "$target" || -L "$target" ]]; then
+              remains=yes
+            else
+              remains=no
+            fi
+
+            printf 'RC11_CLEANUP target=%s chmod_exit=%s remove_exit=%s remains=%s\n' \
+              "$label" "$chmod_exit" "$remove_exit" "$remains"
+            if [[ "$chmod_exit" != 0 && "$chmod_exit" != not-followed ]] ||
+               [[ "$remove_exit" != 0 || "$remains" != no ]]; then
+              return 1
+            fi
+            return 0
+          }
+
+          rc11_cleanup() {
+            local temp_root="${1:-}"
+            local readback_outcome="${RC11_READBACK_OUTCOME:-unknown}"
+            local failure=0 cleanup_result
+
+            if [[ $# -ne 1 || "$temp_root" != */_temp || "$temp_root" == "/" || ! -d "$temp_root" || -L "$temp_root" ]]; then
+              printf 'RC11_CLEANUP target=runner-temp status=refused\n' >&2
+              return 2
+            fi
+            case "$readback_outcome" in
+              success|failure|cancelled|skipped) ;;
+              *) readback_outcome=unknown ;;
+            esac
+
+            if ! rc11_cleanup_one "$temp_root" source-built stcvrc-source-built; then failure=1; fi
+            if ! rc11_cleanup_one "$temp_root" source-checkout rc-pr-source; then failure=1; fi
+            cleanup_result=passed
+            if [[ "$failure" -ne 0 ]]; then cleanup_result=failed; fi
+            printf 'RC11_CLEANUP result=%s readback=%s\n' "$cleanup_result" "$readback_outcome"
+
+            if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+              if ! printf 'RC11 draft/readback=%s cleanup=%s; cleanup did not modify release/tag/assets.\n' \
+                "$readback_outcome" "$cleanup_result" >> "$GITHUB_STEP_SUMMARY"; then
+                printf 'RC11_CLEANUP summary=write-failed\n' >&2
+                failure=1
+              fi
+            fi
+            return "$failure"
+          }
+          # STCVRC_RC11_CLEANUP_END
+          rc11_cleanup "$temp_root"
   test-module:
     if: >-
       github.repository == 'smart-tinker/stcvrc' &&
