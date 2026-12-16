@@ -50,7 +50,7 @@ Use the operator and helper files from the exact verified release stage. The ext
 outside the stage and pass it separately. The stage manifest must contain every tool path in SOURCE_FILES from the exact
 stage packager at the verified source commit, including windows_native_waits.ps1
 and windows_idle_runtime_probes.ps1, plus the pinned payload records. Keep the
-`local` directory protected with the ACL enforced by the helpers. Requests are data-only; the stage does not package caller-supplied callback code, and native Apply/recovery callback integration remains pending #135.
+`local` directory protected with the ACL enforced by the helpers. Requests remain data-only; the staged target-acceptance function obtains its internal callbacks from manifest-listed stage files and does not accept caller callback code.
 
 Prepare `local\capture-seed.json` under the protected stage-local directory.
 It contains the existing Capture inputs (`Capture`, `ExpectedTargetIdentity`,
@@ -89,12 +89,34 @@ protected stage-local directory with owner, SYSTEM and Administrators ACLs.
 Preflight does not install, start or stop the service, or change profiles,
 routes, TUN or system settings.
 
-The Windows CI fixture invokes this public entrypoint with synthetic
-service/process/listener probes and the staged Capture/Plan/Preflight scripts.
-It checks a successful bound chain, protected receipts, non-idle core/listener,
-unavailable ownership/listener data, stale seed, changed-core pin, wrong stage
-root and wrong manifest digest; every refusal must leave outputs unchanged. The
-fixture uses no operational pins or host data.
+## Same-stage Apply and recovery
+
+After read-only Preflight returns `COMPLETE/PASS` with exit 0, invoke the
+staged `Invoke-CvrIdlePreflightTargetAcceptance` function from
+`windows_idle_preflight_target_operator.ps1` in Windows PowerShell 5.1. Supply
+only data: protected Capture, Plan and Preflight-result paths; expected Plan
+SHA-256; expected stage root and externally trusted
+`source-manifest.json` SHA-256; expected target identity and pins; and the
+candidate GUI/service executable hashes. The function revalidates the receipts,
+pins and stage binding, then obtains its internal callbacks only from the
+manifest-listed stage files. It does not accept caller scriptblocks, callback
+scripts or command overrides.
+
+The operator exercises the pinned 2.5.10 candidate with host-only DNS and HTTP
+challenge probes, with TUN disabled. Separate candidate and recovery receipts
+bind the expected owner and challenge to the core process identity and hash,
+and record cleanup confirmation. The operator then restores the originally
+captured 2.5.8 Program Files/service split-core preimages and verifies their
+hashes and ACL, legacy state and idle intent. Candidate failure and restore
+failure have separate results. A missing, stale or mismatched input is a
+refusal, never PASS.
+
+The Windows CI fixture runs Capture, Plan, Preflight and Apply/recovery from the
+same extracted verified ZIP with synthetic target data. It checks both traffic
+receipts, exact split-core restoration, ACL/legacy/idle state and no-mutation
+refusal cases; it uses no operational pins or host data. This hosted synthetic
+route does not replace issue #50 userVM acceptance or prove production TUN/VPN
+behavior.
 ## Failure handling and evidence
 
 Each observation belongs to its exact harness SHA, tested source SHA, executable digest, toolchain and platform. Preserve FAIL, INVALID, UNRUN and skipped outcomes separately.
@@ -105,6 +127,6 @@ Outputs stay in temporary directories and job logs/summaries. The separately gat
 
 ## Limits
 
-The suites use generic synthetic scenarios rather than named-user sign-off. A canary or 24-hour observation window is not an RC gate.
+The suites use generic synthetic scenarios rather than named-user sign-off. The hosted same-ZIP Apply/recovery test does not replace issue #50 userVM acceptance or prove production TUN/VPN behavior. A canary or 24-hour observation window is not an RC gate.
 
 A passing short synthetic run does not establish corporate authentication/token refresh, prolonged real sessions, every upstream feature or deployment safety. Source/license evidence and unresolved historical binary mappings remain in issue #7. No workflow result by itself authorizes stable publication or production rollout.
