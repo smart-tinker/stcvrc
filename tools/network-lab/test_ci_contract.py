@@ -36,7 +36,7 @@ def rc11_cleanup_program():
     return textwrap.dedent(cleanup[start:end])
 
 
-def run_rc11_cleanup(root, env):
+def run_rc11_cleanup(root, env, command_functions=""):
     env = env.copy()
     bash = shutil.which("bash") or "bash"
     runner_temp = str(root)
@@ -57,7 +57,7 @@ def run_rc11_cleanup(root, env):
         if env.get("GITHUB_STEP_SUMMARY"):
             env["GITHUB_STEP_SUMMARY"] = msys_path(env["GITHUB_STEP_SUMMARY"])
     env["RC11_TEST_RUNNER_TEMP"] = runner_temp
-    script = rc11_cleanup_program() + '\nrc11_cleanup "$RC11_TEST_RUNNER_TEMP"\n'
+    script = rc11_cleanup_program() + "\\n" + command_functions + '\nrc11_cleanup "$RC11_TEST_RUNNER_TEMP"\n'
     return subprocess.run(
         [bash, "-e", "-u", "-o", "pipefail", "-c", script],
         capture_output=True, text=True, env=env, timeout=15,
@@ -245,33 +245,24 @@ class CIContractTests(unittest.TestCase):
             for name in ("stcvrc-source-built", "rc-pr-source"):
                 (root / name / "nested").mkdir(parents=True)
                 (root / name / "nested" / "marker").write_text("synthetic", encoding="utf-8")
-            bin_dir = temporary / "bin"
-            bin_dir.mkdir()
-            chmod_shim = bin_dir / "chmod"
-            chmod_shim.write_text(
-                "#!/bin/sh\n"
-                "for arg do case \"$arg\" in */stcvrc-source-built) exit 13 ;; esac; done\n"
-                "command -p chmod \"$@\"\n",
-                encoding="utf-8",
-            )
-            rm_shim = bin_dir / "rm"
-            rm_shim.write_text(
-                "#!/bin/sh\n"
-                "for arg do case \"$arg\" in */rc-pr-source) exit 23 ;; esac; done\n"
-                "command -p rm \"$@\"\n",
-                encoding="utf-8",
-            )
-            chmod_shim.chmod(0o755)
-            rm_shim.chmod(0o755)
             summary = temporary / "summary.txt"
             env = os.environ.copy()
             env.update({
-                "PATH": str(bin_dir) + os.pathsep + env.get("PATH", ""),
                 "RC11_READBACK_OUTCOME": "success",
                 "GITHUB_STEP_SUMMARY": str(summary),
             })
+            command_functions = textwrap.dedent("""
+                chmod() {
+                    case "$*" in */stcvrc-source-built) return 13 ;; esac
+                    command -p chmod "$@"
+                }
+                rm() {
+                    case "$*" in */rc-pr-source) return 23 ;; esac
+                    command -p rm "$@"
+                }
+            """)
 
-            result = run_rc11_cleanup(root, env)
+            result = run_rc11_cleanup(root, env, command_functions)
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn("target=source-built chmod_exit=13 remove_exit=0 remains=no", result.stdout)
             self.assertIn("target=source-checkout chmod_exit=0 remove_exit=23 remains=yes", result.stdout)
