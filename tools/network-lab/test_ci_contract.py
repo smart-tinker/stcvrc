@@ -2,7 +2,6 @@ import json
 import os
 import pathlib
 import re
-import shlex
 import shutil
 import subprocess
 import tempfile
@@ -39,10 +38,28 @@ def rc11_cleanup_program():
 
 def run_rc11_cleanup(root, env):
     env = env.copy()
-    env["RC11_TEST_RUNNER_TEMP"] = str(root)
+    bash = shutil.which("bash") or "bash"
+    runner_temp = str(root)
+    if os.name == "nt":
+        bash = str(pathlib.Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git" / "bin" / "bash.exe")
+
+        def msys_path(path):
+            result = subprocess.run(
+                [bash, "-c", 'cygpath -u "$1"', "--", str(path)],
+                capture_output=True, text=True, env=env, timeout=15,
+            )
+            value = result.stdout.strip()
+            if result.returncode != 0 or not value.startswith("/"):
+                raise RuntimeError("Could not convert the synthetic cleanup path for Git Bash")
+            return value
+
+        runner_temp = msys_path(root)
+        if env.get("GITHUB_STEP_SUMMARY"):
+            env["GITHUB_STEP_SUMMARY"] = msys_path(env["GITHUB_STEP_SUMMARY"])
+    env["RC11_TEST_RUNNER_TEMP"] = runner_temp
     script = rc11_cleanup_program() + '\nrc11_cleanup "$RC11_TEST_RUNNER_TEMP"\n'
     return subprocess.run(
-        ["bash", "-e", "-u", "-o", "pipefail", "-c", script],
+        [bash, "-e", "-u", "-o", "pipefail", "-c", script],
         capture_output=True, text=True, env=env, timeout=15,
     )
 
@@ -221,9 +238,6 @@ class CIContractTests(unittest.TestCase):
             self.assertEqual(repeated.stdout.count("remove_exit=not-run"), 2)
 
     def test_rc11_cleanup_reports_each_failure_and_continues(self):
-        real_chmod = shutil.which("chmod")
-        real_rm = shutil.which("rm")
-        self.assertTrue(real_chmod and real_rm)
         with tempfile.TemporaryDirectory() as temporary:
             temporary = pathlib.Path(temporary)
             root = temporary / "_temp"
@@ -237,14 +251,14 @@ class CIContractTests(unittest.TestCase):
             chmod_shim.write_text(
                 "#!/bin/sh\n"
                 "for arg do case \"$arg\" in */stcvrc-source-built) exit 13 ;; esac; done\n"
-                f"exec {shlex.quote(real_chmod)} \"$@\"\n",
+                "command -p chmod \"$@\"\n",
                 encoding="utf-8",
             )
             rm_shim = bin_dir / "rm"
             rm_shim.write_text(
                 "#!/bin/sh\n"
                 "for arg do case \"$arg\" in */rc-pr-source) exit 23 ;; esac; done\n"
-                f"exec {shlex.quote(real_rm)} \"$@\"\n",
+                "command -p rm \"$@\"\n",
                 encoding="utf-8",
             )
             chmod_shim.chmod(0o755)
