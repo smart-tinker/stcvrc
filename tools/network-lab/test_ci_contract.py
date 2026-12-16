@@ -118,10 +118,10 @@ class CIContractTests(unittest.TestCase):
         )
 
         def step_block(step_name):
-            marker = f"      - name: {step_name}\n"
-            self.assertEqual(release_workflow.count(marker), 1)
-            start = release_workflow.index(marker) + len(marker)
-            remainder = release_workflow[start:]
+            pattern = rf"(?m)^(?:      - |        )name: {re.escape(step_name)}\n"
+            matches = list(re.finditer(pattern, release_workflow))
+            self.assertEqual(len(matches), 1, step_name)
+            remainder = release_workflow[matches[0].end():]
             boundaries = [
                 match.start()
                 for match in (
@@ -281,6 +281,7 @@ class CIContractTests(unittest.TestCase):
         self.assertIn("# STCVRC_RC11_CLEANUP_END", cleanup)
         self.assertNotIn("GH_TOKEN:", cleanup)
         self.assertIn('cygpath -u "$RUNNER_TEMP"', cleanup)
+        self.assertIn('rc11_cleanup "$temp_root"', cleanup)
         self.assertIn("All eight assets matched exact byte readback.", assembly)
         self.assertNotIn("gh ", rc11_cleanup_program().lower())
         self.assertIn('test "$tag_ref_state" = COMMIT_VERIFIED', assembly)

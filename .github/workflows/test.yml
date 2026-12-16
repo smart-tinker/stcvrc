@@ -1555,16 +1555,16 @@ jobs:
         env:
           RC11_READBACK_OUTCOME: ${{ steps.rc11_readback.outcome }}
         run: |
-          if ! runner_temp="$(cygpath -u "$RUNNER_TEMP" 2>/dev/null)"; then
+          if ! temp_root="$(cygpath -u "$RUNNER_TEMP" 2>/dev/null)"; then
             printf 'RC11_CLEANUP target=runner-temp status=conversion-failed\n' >&2
             exit 1
           fi
           # STCVRC_RC11_CLEANUP_BEGIN
           rc11_cleanup_one() {
-            local runner_temp="$1"
+            local temp_root="$1"
             local label="$2"
             local name="$3"
-            local target="$runner_temp/$name"
+            local target="$temp_root/$name"
             local chmod_exit remove_exit remains
 
             if [[ ! -e "$target" && ! -L "$target" ]]; then
@@ -1601,11 +1601,11 @@ jobs:
           }
 
           rc11_cleanup() {
-            local runner_temp="${1:-}"
+            local temp_root="${1:-}"
             local readback_outcome="${RC11_READBACK_OUTCOME:-unknown}"
             local failure=0 cleanup_result
 
-            if [[ $# -ne 1 || "$runner_temp" != */_temp || "$runner_temp" == "/" || ! -d "$runner_temp" || -L "$runner_temp" ]]; then
+            if [[ $# -ne 1 || "$temp_root" != */_temp || "$temp_root" == "/" || ! -d "$temp_root" || -L "$temp_root" ]]; then
               printf 'RC11_CLEANUP target=runner-temp status=refused\n' >&2
               return 2
             fi
@@ -1614,8 +1614,8 @@ jobs:
               *) readback_outcome=unknown ;;
             esac
 
-            if ! rc11_cleanup_one "$runner_temp" source-built stcvrc-source-built; then failure=1; fi
-            if ! rc11_cleanup_one "$runner_temp" source-checkout rc-pr-source; then failure=1; fi
+            if ! rc11_cleanup_one "$temp_root" source-built stcvrc-source-built; then failure=1; fi
+            if ! rc11_cleanup_one "$temp_root" source-checkout rc-pr-source; then failure=1; fi
             cleanup_result=passed
             if [[ "$failure" -ne 0 ]]; then cleanup_result=failed; fi
             printf 'RC11_CLEANUP result=%s readback=%s\n' "$cleanup_result" "$readback_outcome"
@@ -1630,7 +1630,7 @@ jobs:
             return "$failure"
           }
           # STCVRC_RC11_CLEANUP_END
-          rc11_cleanup "$runner_temp"
+          rc11_cleanup "$temp_root"
   test-module:
     if: >-
       github.repository == 'smart-tinker/stcvrc' &&
