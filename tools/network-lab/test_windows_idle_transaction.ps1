@@ -1856,6 +1856,45 @@ if ($stageBindingFailures.Count) {
 $targetCapture.PSObject.Properties.Remove('profileMarker')
 
 
+# Issue 124 RED: packaged idle runtime must adapt the shared Job Object API.
+$idleRuntime124=Join-Path $PSScriptRoot 'windows_idle_target_runtime.ps1'
+if(-not (Test-Path -LiteralPath $idleRuntime124 -PathType Leaf)){throw 'Expected behavior RED: packaged idle runtime is missing.'}
+. $idleRuntime124
+Initialize-CvrRuntimeProcessContainment
+$script:nativeWaitPriorBlock124=Get-Variable -Name cvrRuntimeMutationBlocked -Scope Script -ErrorAction SilentlyContinue
+$script:nativeWaitPriorBlockValue124=if($script:nativeWaitPriorBlock124){$script:nativeWaitPriorBlock124.Value}else{$null}
+$powerShell124=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+if(-not (Test-Path -LiteralPath $powerShell124 -PathType Leaf)){throw 'Synthetic PowerShell child is unavailable.'}
+$powerShellSha124=(Get-FileHash -LiteralPath $powerShell124 -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+$deadline124=[Diagnostics.Stopwatch]::StartNew()
+$nativeProcess124=$null
+$completeResult124=$null
+$completeErrorType124='none'
+$nativeAdapterPass124=$false
+try {
+    $nativeProcess124=Start-CvrNativeJobProcess -Role 'fixture-helper' -FilePath $powerShell124 -ExpectedSha256 $powerShellSha124 -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-Command','exit 0') -WorkingDirectory (Split-Path -Parent $powerShell124) -DeadlineWatch $deadline124 -DeadlineMilliseconds 15000 -CleanupTimeoutMilliseconds 3000
+    $nativeProcess124 | Add-Member -MemberType NoteProperty -Name TimeoutSeconds -Value 5 -Force
+    try { $completeResult124=Complete-CvrRuntimeJob -Process $nativeProcess124 } catch {
+        $completeErrorType124=$_.Exception.GetBaseException().GetType().Name
+        if($completeErrorType124 -notmatch '^[A-Za-z][A-Za-z0-9_.]{0,63}$'){$completeErrorType124='OtherException'}
+    }
+    $nativeAdapterPass124=($completeResult124 -is [Stcvrc.CvrJobWaitResult] -and
+        [bool]$completeResult124.TreeStopped -and [bool]$completeResult124.RootExited -and
+        [bool]$completeResult124.HasExitCode -and [int]$completeResult124.ExitCode -eq 0 -and
+        [string]$completeResult124.FailureReason -ceq 'none' -and [bool]$nativeProcess124.Completed)
+    Write-Host ("STCVRC_CASE issue=124 case=shared-engine-adapter result={0} treeStopped={1} rootExited={2} exitVerified={3} completed={4} errorType={5}" -f $(if($nativeAdapterPass124){'PASS'}else{'RED'}),[bool]($completeResult124 -and $completeResult124.TreeStopped),[bool]($completeResult124 -and $completeResult124.RootExited),[bool]($completeResult124 -and $completeResult124.HasExitCode -and [int]$completeResult124.ExitCode -eq 0),[bool]($nativeProcess124 -and $nativeProcess124.Completed),$completeErrorType124)
+    if(-not $nativeAdapterPass124){throw 'Expected behavior RED: idle runtime must use the shared native Job Object wait contract.'}
+} finally {
+    if($nativeProcess124 -and -not $nativeProcess124.Closed){
+        $cleanup124=Stop-CvrNativeProcessTree -NativeProcess $nativeProcess124 -GraceWaitMilliseconds 1000
+        if(-not $cleanup124.confirmed){throw 'Synthetic shared-engine child cleanup could not be proven.'}
+    }
+    $deadline124.Stop()
+    if($script:nativeWaitPriorBlock124){$script:cvrRuntimeMutationBlocked=[bool]$script:nativeWaitPriorBlockValue124}
+    else {Remove-Variable -Name cvrRuntimeMutationBlocked -Scope Script -ErrorAction SilentlyContinue}
+}
+Remove-Variable -Name nativeWaitPriorBlock124,nativeWaitPriorBlockValue124 -Scope Script -ErrorAction SilentlyContinue
+
 # Issue 106: unconfirmed native process closure must suppress idle and legacy rollback writes.
 $script:nativeWaitTimedOut=$false
 $script:idleTransactionEvents.Clear()

@@ -369,5 +369,31 @@ class DraftRCAssemblyGateTests(unittest.TestCase):
         self.assertIn('Protected tag exists without this draft', assembly)
         self.assertNotIn('--clobber', assembly)
 
+    def test_service_ipc_assets_and_license_are_exactly_pinned(self):
+        inputs = json.loads((SCRIPT.parent / "inputs.json").read_text(encoding="utf-8"))
+        releases = {item["version"]: item for item in inputs["releases"]}
+        expected = {
+            "2.5.8": ("v2.7.6", "b2a7427d6681c8d3780ab83a73f4dc21da2f22d6", 605785483, "clash-verge-service-ipc-v2.7.6-x86_64-pc-windows-msvc.zip", 2359566, "187683b89e777cd150aa2d600684a15cbae665e0a6804399366837d5c73ac06f", 1121792, "fa3a36b13d75e775162e29d307b94efcba78f814ba766d755699ee5821189b77"),
+            "2.5.10": ("v2.7.7", "3ed29700b093190b5e7addcaa892e77f172af544", 695838224, "clash-verge-service-ipc-v2.7.7-x86_64-pc-windows-msvc.zip", 2382888, "91316df6662b0962d13dcf18f71d0182a62dc5a1a68769a3adc34cda07538bdf", 1133056, "432a81a6fcd636b0ed2472f224d178fe02f0b3422fff51e3f76e625e44bc1574"),
+        }
+        self.assertEqual(set(releases), set(expected))
+        for version, pin in expected.items():
+            tag, commit, asset_id, name, size, sha, helper_size, helper_sha = pin
+            provenance = releases[version]["serviceInstallHelperProvenance"]
+            asset, helper = provenance["asset"], provenance["helper"]
+            self.assertEqual(provenance["repository"], "clash-verge-rev/clash-verge-service-ipc")
+            self.assertEqual((provenance["tag"], provenance["sourceCommit"]), (tag, commit))
+            self.assertEqual((asset["id"], asset["name"], asset["size"], asset["sha256"]), (asset_id, name, size, sha))
+            self.assertEqual(asset["url"], f"https://github.com/clash-verge-rev/clash-verge-service-ipc/releases/download/{tag}/{name}")
+            self.assertEqual((helper["file"], helper["size"], helper["sha256"]), ("clash-verge-service-install.exe", helper_size, helper_sha))
+            self.assertEqual(releases[version]["serviceInstallHelperSha256"], helper_sha)
+            self.assertEqual(provenance["licenseSha256"], "81cbae84a29ce7e770bf2bc7b178e50bda0ce8de6067aba661b0bc7b05b562f8")
+        license_pin = inputs["serviceIpcLicense"]
+        self.assertEqual((license_pin["repository"], license_pin["path"], license_pin["sourcePath"]), ("clash-verge-rev/clash-verge-service-ipc", "licenses/clash-verge-service-ipc/LICENSE", "LICENSE"))
+        self.assertEqual(license_pin["sourceCommit"], expected["2.5.10"][1])
+        self.assertEqual(license_pin["sourceSha256"], "8b1ba204bb69a0ade2bfcf65ef294a920f6bb361b317dba43c7ef29d96332b9b")
+        self.assertEqual(license_pin["archiveSha256"], "81cbae84a29ce7e770bf2bc7b178e50bda0ce8de6067aba661b0bc7b05b562f8")
+
+
 if __name__ == '__main__':
     unittest.main()

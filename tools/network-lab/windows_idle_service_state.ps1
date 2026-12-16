@@ -7,6 +7,14 @@ function Get-CvrIdleServiceOwnerKey {
     } finally { $sha.Dispose() }
 }
 
+function Get-CvrIdleServiceBytesSha256 {
+    [CmdletBinding()]
+    param([Parameter(Mandatory=$true)][byte[]]$Bytes)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash($Bytes))).Replace('-', '').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+}
+
 function Test-CvrIdleServiceJsonU64NumberElement {
     [CmdletBinding()]
     param([Parameter(Mandatory=$true)][ValidateNotNull()][System.Xml.XmlElement]$Element)
@@ -147,7 +155,7 @@ function Read-CvrIdleServiceJsonState {
     if ($null -eq $value -or $value -isnot [System.Management.Automation.PSCustomObject]) {
         return [PSCustomObject]@{ Status='Invalid'; Value=$null }
     }
-    return [PSCustomObject]@{ Status='Ready'; Value=$value }
+    return [PSCustomObject]@{ Status='Ready'; Value=$value; Sha256=(Get-CvrIdleServiceBytesSha256 -Bytes $bytes) }
 }
 
 function Get-CvrIdleServiceExactProperty {
@@ -292,7 +300,66 @@ function Assert-CvrIdleServiceDesiredState {
         }
         if ([bool]$intentProperty.Value) { throw 'Idle service saved intent requests a running core.' }
     }
-    return [PSCustomObject]@{ ActiveOwnerPresent=[bool]$activeOwnerPresent; CoreShouldBeRunning=$false }
+    $desiredStatePresent = $desiredState.Status -ceq 'Ready'
+    $activeOwnerSha256 = if ($activeOwnerPresent) { [string]$activeOwnerState.Sha256 } else { $null }
+    $desiredStateSha256 = if ($desiredStatePresent) { [string]$desiredState.Sha256 } else { $null }
+    return [PSCustomObject]@{
+        ownerSid = $ExpectedOwnerSid
+        activeOwnerPresent = [bool]$activeOwnerPresent
+        desiredStatePresent = [bool]$desiredStatePresent
+        coreShouldBeRunning = [bool]$false
+        activeOwnerSha256 = $activeOwnerSha256
+        desiredStateSha256 = $desiredStateSha256
+    }
+}
+
+function Assert-CvrIdleServiceIntentSnapshot {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory=$true)][object]$Intent,
+        [Parameter(Mandatory=$true)][ValidatePattern('^S-\d(-\d+)+$')][string]$ExpectedOwnerSid
+    )
+    $expectedNames = @('ownerSid','activeOwnerPresent','desiredStatePresent','coreShouldBeRunning','activeOwnerSha256','desiredStateSha256')
+    if ($Intent -isnot [System.Management.Automation.PSCustomObject] -or @($Intent.PSObject.Properties).Count -ne $expectedNames.Count) {
+        throw 'Idle service captured intent is invalid.'
+    }
+    foreach ($name in $expectedNames) {
+        if ($null -eq (Get-CvrIdleServiceExactProperty -Object $Intent -Name $name)) { throw 'Idle service captured intent is invalid.' }
+    }
+    if ([string]$Intent.ownerSid -cne $ExpectedOwnerSid -or $Intent.activeOwnerPresent -isnot [bool] -or
+        $Intent.desiredStatePresent -isnot [bool] -or $Intent.coreShouldBeRunning -isnot [bool] -or [bool]$Intent.coreShouldBeRunning) {
+        throw 'Idle service captured intent is invalid.'
+    }
+    if (($Intent.activeOwnerPresent -and [string]$Intent.activeOwnerSha256 -notmatch '^[0-9a-f]{64}$') -or
+        (-not $Intent.activeOwnerPresent -and $null -ne $Intent.activeOwnerSha256) -or
+        ($Intent.desiredStatePresent -and [string]$Intent.desiredStateSha256 -notmatch '^[0-9a-f]{64}$') -or
+        (-not $Intent.desiredStatePresent -and $null -ne $Intent.desiredStateSha256)) {
+        throw 'Idle service captured intent is invalid.'
+    }
+    return $Intent
+}
+
+function Assert-CvrIdleServiceIntentMatchesCapture {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory=$true)][ValidateNotNullOrEmpty()][string]$ServiceDataRoot,
+        [Parameter(Mandatory=$true)][ValidatePattern('^S-\d(-\d+)+$')][string]$ExpectedOwnerSid,
+        [Parameter(Mandatory=$true)][object]$CapturedIntent,
+        [Parameter(Mandatory=$true)][ValidateSet('Exact','Semantic')][string]$Mode
+    )
+    $null = Assert-CvrIdleServiceIntentSnapshot -Intent $CapturedIntent -ExpectedOwnerSid $ExpectedOwnerSid
+    $observed = Assert-CvrIdleServiceDesiredState -ServiceDataRoot $ServiceDataRoot -ExpectedOwnerSid $ExpectedOwnerSid
+    if ([string]$observed.ownerSid -cne [string]$CapturedIntent.ownerSid -or [bool]$observed.activeOwnerPresent -cne [bool]$CapturedIntent.activeOwnerPresent) {
+        throw 'Idle service owner changed since Capture.'
+    }
+    if ([bool]$observed.desiredStatePresent -cne [bool]$CapturedIntent.desiredStatePresent -or [bool]$observed.coreShouldBeRunning -cne [bool]$CapturedIntent.coreShouldBeRunning) {
+        throw 'Idle service desired state changed since Capture.'
+    }
+    if ($Mode -ceq 'Exact') {
+        if ([string]$observed.activeOwnerSha256 -cne [string]$CapturedIntent.activeOwnerSha256) { throw 'Idle service owner changed since Capture.' }
+        if ([string]$observed.desiredStateSha256 -cne [string]$CapturedIntent.desiredStateSha256) { throw 'Idle service desired state changed since Capture.' }
+    }
+    return $observed
 }
 
 function Invoke-CvrIdleServiceActionWithStateGuard {
@@ -300,10 +367,19 @@ function Invoke-CvrIdleServiceActionWithStateGuard {
     param(
         [Parameter(Mandatory=$true)][ValidateNotNullOrEmpty()][string]$ServiceDataRoot,
         [Parameter(Mandatory=$true)][ValidateNotNullOrEmpty()][string]$ExpectedOwnerSid,
+        [object]$CapturedIntent,
         [Parameter(Mandatory=$true)][ValidateNotNull()][scriptblock]$Action
     )
-    $null = Assert-CvrIdleServiceDesiredState -ServiceDataRoot $ServiceDataRoot -ExpectedOwnerSid $ExpectedOwnerSid
+    if ($PSBoundParameters.ContainsKey('CapturedIntent')) {
+        $null = Assert-CvrIdleServiceIntentMatchesCapture -ServiceDataRoot $ServiceDataRoot -ExpectedOwnerSid $ExpectedOwnerSid -CapturedIntent $CapturedIntent -Mode Semantic
+    } else {
+        $null = Assert-CvrIdleServiceDesiredState -ServiceDataRoot $ServiceDataRoot -ExpectedOwnerSid $ExpectedOwnerSid
+    }
     $result = & $Action
-    $null = Assert-CvrIdleServiceDesiredState -ServiceDataRoot $ServiceDataRoot -ExpectedOwnerSid $ExpectedOwnerSid
+    if ($PSBoundParameters.ContainsKey('CapturedIntent')) {
+        $null = Assert-CvrIdleServiceIntentMatchesCapture -ServiceDataRoot $ServiceDataRoot -ExpectedOwnerSid $ExpectedOwnerSid -CapturedIntent $CapturedIntent -Mode Semantic
+    } else {
+        $null = Assert-CvrIdleServiceDesiredState -ServiceDataRoot $ServiceDataRoot -ExpectedOwnerSid $ExpectedOwnerSid
+    }
     return $result
 }

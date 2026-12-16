@@ -42,6 +42,16 @@ if ($parsedInstallFunctions.Count -ne 1) {
 $nativeCalls = @($parsedInstallFunctions[0].FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'Invoke-CvrPinnedNativeHelper' }, $true))
 $guardCalls = @($parsedInstallFunctions[0].FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'Invoke-CvrIdleServiceActionWithStateGuard' }, $true))
 if ($nativeCalls.Count -ne 1 -or $guardCalls.Count -ne 1) { throw 'Synthetic idle-service test cannot verify the production helper boundary and state guard.' }
+$targetRuntimePath = Join-Path $PSScriptRoot 'windows_idle_target_runtime.ps1'
+$targetRuntimeTokens = $null
+$targetRuntimeParseErrors = $null
+$targetRuntimeAst = [System.Management.Automation.Language.Parser]::ParseFile($targetRuntimePath, [ref]$targetRuntimeTokens, [ref]$targetRuntimeParseErrors)
+if ($targetRuntimeParseErrors.Count -gt 0 -or $null -eq $targetRuntimeAst) { throw 'Synthetic idle-service test cannot parse the staged runtime source in PowerShell 5.1.' }
+$stagedInstallFunctions = @($targetRuntimeAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Install-CvrIdleService' }, $true))
+if ($stagedInstallFunctions.Count -ne 1) { throw 'Synthetic idle-service test cannot find the staged install function.' }
+$stagedGuardCalls = @($stagedInstallFunctions[0].FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'Invoke-CvrIdleServiceActionWithStateGuard' }, $true))
+$stagedJobCalls = @($stagedInstallFunctions[0].FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'Invoke-CvrRuntimeJob' }, $true))
+if ($stagedGuardCalls.Count -ne 1 -or $stagedJobCalls.Count -ne 1) { throw 'Synthetic idle-service test cannot verify the staged helper boundary and state guard.' }
 . ([ScriptBlock]::Create($installFunctionText))
 $stateHelperPath = Join-Path $PSScriptRoot 'windows_idle_service_state.ps1'
 if (-not (Test-Path -LiteralPath $stateHelperPath -PathType Leaf)) { throw 'Synthetic idle-service state helper is missing.' }
@@ -426,6 +436,135 @@ try {
         throw "Synthetic post-helper-positive-intent failed; helperCalls=$($script:helperCalls) serviceReads=$($script:serviceReads) baselineCalls=$($script:baselineCalls) type=$(Get-CvrFixtureFailureType -Failure $failure) line=$line stage=post-helper."
     }
 
+    . ([ScriptBlock]::Create([string]$stagedInstallFunctions[0].Extent.Text))
+    $script:stagedInstallFixture = @{
+        helperCalls = 0
+        expectedRole = ''
+        mode = 'semantic'
+        generation = [long]1
+        roles = [Collections.Generic.List[string]]::new()
+        capturedIntent = $null
+    }
+    $script:stagedPriorApprovedInputs = [object[]]@([PSCustomObject]@{ path='synthetic-prior'; sha256=('b' * 64) })
+    $script:approvedCoreHelperInputs = $script:stagedPriorApprovedInputs
+
+    function Assert-CvrRuntimeMutationAllowed {}
+    function Invoke-CvrRuntimeJob {
+        [CmdletBinding()]
+        param(
+            [Parameter(Mandatory=$true)][string]$Role,
+            [Parameter(Mandatory=$true)][string]$CorePath,
+            [Parameter(Mandatory=$true)][string]$CoreSha256
+        )
+        $fixture = $script:stagedInstallFixture
+        $fixture.helperCalls = [int]$fixture.helperCalls + 1
+        $fixture.roles.Add($Role)
+        $approved = @($script:approvedCoreHelperInputs)
+        if ($Role -cne [string]$fixture.expectedRole -or $approved.Count -ne 1 -or
+            [string]$approved[0].path -cne $CorePath -or
+            [string]$approved[0].sha256 -cne $CoreSha256) {
+            throw 'Synthetic staged service helper was not called with its approved core input.'
+        }
+        [IO.File]::WriteAllBytes($serviceCore, [IO.File]::ReadAllBytes($CorePath))
+        if ($fixture.mode -ceq 'semantic') {
+            $nextGeneration = ([long]$fixture.generation) + [long]1
+            $fixture.generation = $nextGeneration
+            $owner = New-CvrFixtureOwnerDocument -Sid $script:fixtureSid
+            $owner['generation'] = $nextGeneration
+            Write-CvrFixtureOwnerDocument -Owner $owner
+            $desired = New-CvrFixtureDesiredDocument
+            $desired['generation'] = $nextGeneration
+            $desired['updated_at'] = $nextGeneration
+            Write-CvrFixtureDesiredDocument -Desired $desired
+        } elseif ($fixture.mode -ceq 'positive') {
+            Write-CvrFixtureDesiredState -ShouldRun $true
+        }
+        return [PSCustomObject]@{ exitCode = 0 }
+    }
+    function Reset-CvrStagedInstallFixture {
+        param([ValidateSet('semantic','positive')][string]$Mode)
+        Reset-CvrFixtureState
+        $owner = New-CvrFixtureOwnerDocument -Sid $script:fixtureSid
+        Write-CvrFixtureOwnerDocument -Owner $owner
+        Write-CvrFixtureDesiredState -ShouldRun $false
+        $capturedIntent = Assert-CvrIdleServiceDesiredState -ServiceDataRoot $script:serviceData -ExpectedOwnerSid $script:fixtureSid
+        $script:stagedInstallFixture.helperCalls = 0
+        $script:stagedInstallFixture.expectedRole = ''
+        $script:stagedInstallFixture.mode = $Mode
+        $script:stagedInstallFixture.generation = [long]1
+        $script:stagedInstallFixture.roles.Clear()
+        $script:stagedInstallFixture.capturedIntent = $capturedIntent
+        $script:approvedCoreHelperInputs = $script:stagedPriorApprovedInputs
+        $script:idleTargetRuntime = [PSCustomObject]@{
+            Context = [PSCustomObject]@{
+                Capture = [PSCustomObject]@{
+                    rollbackState = [PSCustomObject]@{
+                        serviceIntent = $capturedIntent
+                        observer = [PSCustomObject]@{ ownerSid = $script:fixtureSid }
+                    }
+                }
+            }
+        }
+    }
+
+    foreach ($version in @('2.5.10','2.5.8')) {
+        Reset-CvrStagedInstallFixture -Mode 'semantic'
+        $script:stagedInstallFixture.expectedRole = 'helper-' + $version + '-service'
+        $installResult = $null
+        $installFailure = $null
+        try {
+            $installResult = Install-CvrIdleService -Version $version -InstallDirectory $installDirectory -ProgramFilesEntry $programFilesEntry -CoreEntry $coreEntry -CoreShouldBeRunning $false
+        } catch { $installFailure = $_ }
+        $approvedInputsRestored = [object]::ReferenceEquals($script:approvedCoreHelperInputs, $script:stagedPriorApprovedInputs)
+        $finalIntent = $null
+        if (-not $installFailure) {
+            $finalIntent = Assert-CvrIdleServiceDesiredState -ServiceDataRoot $script:serviceData -ExpectedOwnerSid $script:fixtureSid
+        }
+        if ($installFailure -or $script:stagedInstallFixture.helperCalls -ne 1 -or
+            $script:stagedInstallFixture.roles.Count -ne 1 -or
+            [string]$script:stagedInstallFixture.roles[0] -cne $script:stagedInstallFixture.expectedRole -or
+            $script:serviceReads -ne 2 -or $script:baselineCalls -ne 1 -or
+            $null -eq $installResult -or $installResult.CoreShouldBeRunning -isnot [bool] -or
+            [bool]$installResult.CoreShouldBeRunning -or -not $approvedInputsRestored -or
+            $null -eq $finalIntent -or [string]$finalIntent.ownerSid -cne $script:fixtureSid -or
+            -not [bool]$finalIntent.activeOwnerPresent -or -not [bool]$finalIntent.desiredStatePresent -or
+            [bool]$finalIntent.coreShouldBeRunning -or
+            [string]$finalIntent.activeOwnerSha256 -ceq [string]$script:stagedInstallFixture.capturedIntent.activeOwnerSha256 -or
+            [string]$finalIntent.desiredStateSha256 -ceq [string]$script:stagedInstallFixture.capturedIntent.desiredStateSha256) {
+            $line = if ($installFailure) { [int]$installFailure.InvocationInfo.ScriptLineNumber } else { 0 }
+            throw "Synthetic staged Install $version failed; helperCalls=$($script:stagedInstallFixture.helperCalls) serviceReads=$($script:serviceReads) baselineCalls=$($script:baselineCalls) type=$(Get-CvrFixtureFailureType -Failure $installFailure) line=$line."
+        }
+    }
+
+    Reset-CvrStagedInstallFixture -Mode 'semantic'
+    $script:stagedInstallFixture.expectedRole = 'helper-2.5.10-service'
+    Write-CvrFixtureDesiredState -ShouldRun $true
+    $beforeHelperFailure = $null
+    try {
+        $null = Install-CvrIdleService -Version '2.5.10' -InstallDirectory $installDirectory -ProgramFilesEntry $programFilesEntry -CoreEntry $coreEntry -CoreShouldBeRunning $false
+    } catch { $beforeHelperFailure = $_ }
+    if ($script:stagedInstallFixture.helperCalls -ne 0 -or $script:serviceReads -ne 1 -or
+        $script:baselineCalls -ne 0 -or -not $beforeHelperFailure -or
+        $beforeHelperFailure.Exception.Message -cne 'Idle service saved intent requests a running core.' -or
+        -not [object]::ReferenceEquals($script:approvedCoreHelperInputs, $script:stagedPriorApprovedInputs)) {
+        $line = if ($beforeHelperFailure) { [int]$beforeHelperFailure.InvocationInfo.ScriptLineNumber } else { 0 }
+        throw "Synthetic staged Install pre-action intent refusal failed; helperCalls=$($script:stagedInstallFixture.helperCalls) serviceReads=$($script:serviceReads) baselineCalls=$($script:baselineCalls) type=$(Get-CvrFixtureFailureType -Failure $beforeHelperFailure) line=$line."
+    }
+
+    Reset-CvrStagedInstallFixture -Mode 'positive'
+    $script:stagedInstallFixture.expectedRole = 'helper-2.5.10-service'
+    $afterHelperFailure = $null
+    try {
+        $null = Install-CvrIdleService -Version '2.5.10' -InstallDirectory $installDirectory -ProgramFilesEntry $programFilesEntry -CoreEntry $coreEntry -CoreShouldBeRunning $false
+    } catch { $afterHelperFailure = $_ }
+    if ($script:stagedInstallFixture.helperCalls -ne 1 -or $script:serviceReads -ne 1 -or
+        $script:baselineCalls -ne 0 -or -not $afterHelperFailure -or
+        $afterHelperFailure.Exception.Message -cne 'Idle service saved intent requests a running core.' -or
+        -not [object]::ReferenceEquals($script:approvedCoreHelperInputs, $script:stagedPriorApprovedInputs)) {
+        $line = if ($afterHelperFailure) { [int]$afterHelperFailure.InvocationInfo.ScriptLineNumber } else { 0 }
+        throw "Synthetic staged Install post-action intent refusal failed; helperCalls=$($script:stagedInstallFixture.helperCalls) serviceReads=$($script:serviceReads) baselineCalls=$($script:baselineCalls) type=$(Get-CvrFixtureFailureType -Failure $afterHelperFailure) line=$line."
+    }
+    Write-Output 'PASS: staged Install uses the captured service intent guard for both pinned versions, permits false-to-false semantic updates, and refuses positive intent before and after the helper.'
     Write-Output 'PASS: pinned idle schema uses strict UTF-8, rejects ambiguous fields, validates exact u64 bounds, preserves valid false configs, and refuses positive intent before and after the helper boundary.'
 } finally {
     if (Test-Path -LiteralPath $fixtureRoot) {

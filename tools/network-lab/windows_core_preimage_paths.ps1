@@ -19,11 +19,24 @@ function Get-CvrStringSha256 {
 }
 
 function Get-CvrByteArraySha256 {
-    param([Parameter(Mandatory = $true)][byte[]]$Bytes)
+    param([byte[]]$Bytes)
+    if ($null -eq $Bytes -or $Bytes.Length -eq 0) { throw 'Byte array is required for SHA256.' }
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
         return [BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-', '').ToLowerInvariant()
     } finally { $sha.Dispose() }
+}
+
+function Get-CvrFileSha256 {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$LiteralPath)
+    $stream = [IO.File]::Open($LiteralPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+        } finally { $sha.Dispose() }
+    } finally { $stream.Dispose() }
 }
 
 function Save-CvrCorePreimageBackup {
@@ -88,12 +101,17 @@ function Get-CvrCorePreimageBackupBytes {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][object]$Entry,
-        [Parameter(Mandatory = $true)][ValidateSet('Program Files', 'service', '2.5.8 stock')][string]$Role
+        [Parameter(Mandatory = $true)][ValidateSet('Program Files', 'service', '2.5.8 stock')][string]$Role,
+        [object]$PreflightTrace
     )
 
+    $tracePin = if ($Role -ceq 'Program Files') { 'programFilesCore' } elseif ($Role -ceq 'service') { 'serviceCore' } else { $null }
+    $tracePrefix = 'guard-core-' + $tracePin + '-backup-'
+    if ($null -ne $PreflightTrace -and -not $tracePin) { throw 'Invalid core backup trace role.' }
     $stage = 'metadata'
     $diagnostic = ''
     try {
+        if ($null -ne $PreflightTrace) { Write-CvrIdlePreflightGuardPhase -Trace $PreflightTrace -Phase ($tracePrefix + 'metadata-start') }
         foreach ($name in @('path', 'pathPin', 'backup', 'backupPathPin', 'backupRoot', 'sha256', 'sddl', 'acl', 'backupSddl', 'backupDirectorySddl')) {
             if (-not $Entry.PSObject.Properties[$name]) { throw 'required backup metadata is missing' }
         }
@@ -103,6 +121,7 @@ function Get-CvrCorePreimageBackupBytes {
             throw 'preimage metadata is invalid'
         }
 
+        if ($null -ne $PreflightTrace) { Write-CvrIdlePreflightGuardPhase -Trace $PreflightTrace -Phase ($tracePrefix + 'paths-start') }
         $stage = 'live path pin'
         $livePath = [IO.Path]::GetFullPath([string]$Entry.path)
         $livePathPin = [IO.Path]::GetFullPath([string]$Entry.pathPin)
@@ -134,21 +153,26 @@ function Get-CvrCorePreimageBackupBytes {
             throw 'backup path type or reparse check failed'
         }
 
+        if ($null -ne $PreflightTrace) { Write-CvrIdlePreflightGuardPhase -Trace $PreflightTrace -Phase ($tracePrefix + 'directory-acl-start') }
         $stage = 'backup directory ACL'
         $actualDirectorySddl = (Get-Acl -LiteralPath $backupDirectory -ErrorAction Stop).Sddl
         $diagnostic = "directory SDDL SHA256 expected=$(Get-CvrStringSha256 -Value ([string]$Entry.backupDirectorySddl)) actual=$(Get-CvrStringSha256 -Value $actualDirectorySddl)"
         if ($actualDirectorySddl -cne [string]$Entry.backupDirectorySddl) { throw 'backup directory ACL pin mismatch' }
         $null = Assert-CvrIdleCaptureAcl -Path $backupDirectory -Directory
 
+        if ($null -ne $PreflightTrace) { Write-CvrIdlePreflightGuardPhase -Trace $PreflightTrace -Phase ($tracePrefix + 'file-acl-start') }
         $stage = 'backup file ACL'
         $actualBackupSddl = (Get-Acl -LiteralPath $backupPath -ErrorAction Stop).Sddl
         $diagnostic = "file SDDL SHA256 expected=$(Get-CvrStringSha256 -Value ([string]$Entry.backupSddl)) actual=$(Get-CvrStringSha256 -Value $actualBackupSddl)"
         if ($actualBackupSddl -cne [string]$Entry.backupSddl) { throw 'backup file ACL pin mismatch' }
         $null = Assert-CvrIdleCaptureAcl -Path $backupPath
 
+        if ($null -ne $PreflightTrace) { Write-CvrIdlePreflightGuardPhase -Trace $PreflightTrace -Phase ($tracePrefix + 'read-start') }
         $stage = 'backup SHA256'
         $bytes = [IO.File]::ReadAllBytes($backupPath)
+        if ($null -ne $PreflightTrace) { Write-CvrIdlePreflightGuardPhase -Trace $PreflightTrace -Phase ($tracePrefix + 'sha256-start') }
         $backupSha = Get-CvrByteArraySha256 -Bytes $bytes
+        if ($null -ne $PreflightTrace) { Write-CvrIdlePreflightGuardPhase -Trace $PreflightTrace -Phase ($tracePrefix + 'sha256-complete') }
         $diagnostic = "SHA256 expected=$expectedSha actual=$backupSha"
         if ($backupSha -ine $expectedSha) { throw 'backup bytes do not match the pinned preimage' }
         return ,$bytes

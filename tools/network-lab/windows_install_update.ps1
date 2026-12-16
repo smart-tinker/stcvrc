@@ -885,7 +885,7 @@ function Stop-CvrRunnerRuntime {
                             } else {
                                 $diagnosticStage = 'termination-proof'
                                 $termination = [Stcvrc.CvrJobProcess]::RequestTerminateExisting([int]$row.ProcessId,[long]$row.CreatedFileTime,[string]$row.Path)
-                                if ([string]$termination.Outcome -notin @('request-sent','already-exited','not-found')) {
+                                if (-not (Test-CvrNativeTerminationRequest -Result $termination)) {
                                     throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds)
                                 }
                                 $terminationRequests[$key] = $true
@@ -902,7 +902,7 @@ function Stop-CvrRunnerRuntime {
                             }
                             $diagnosticStage = 'termination-proof'
                             $termination = [Stcvrc.CvrJobProcess]::RequestTerminateExisting([int]$row.ProcessId,[long]$row.CreatedFileTime,[string]$row.Path)
-                            if ([string]$termination.Outcome -notin @('request-sent','already-exited','not-found')) {
+                            if (-not (Test-CvrNativeTerminationRequest -Result $termination)) {
                                 throw (New-CvrRunnerStopUnconfirmed -ElapsedMilliseconds $watch.ElapsedMilliseconds)
                             }
                             $terminationRequests[$key] = $true

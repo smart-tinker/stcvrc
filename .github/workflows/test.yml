@@ -201,7 +201,7 @@ jobs:
           set -euo pipefail
           NATIVE_DIRECTORY="$GITHUB_WORKSPACE/source/tools/network-lab" pwsh -NoLogo -NoProfile -NonInteractive -Command - <<'POWERSHELL'
             $failed = $false
-            foreach ($name in @('windows_native_acceptance.ps1','windows_native_port_plan.ps1','test_windows_native_port_plan_startup.ps1','windows_install_update.ps1','windows_ssh_fixture_cleanup.ps1','test_windows_ssh_fixture_cleanup.ps1')) {
+            foreach ($name in @('windows_native_acceptance.ps1','windows_native_waits.ps1','windows_idle_runtime_probes.ps1','windows_native_port_plan.ps1','test_windows_native_port_plan_startup.ps1','windows_install_update.ps1','windows_ssh_fixture_cleanup.ps1','test_windows_ssh_fixture_cleanup.ps1')) {
               $script = Join-Path $env:NATIVE_DIRECTORY $name
               if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { Write-Error "Missing native script: $name"; exit 1 }
               $tokens = $null
@@ -650,7 +650,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'checkout of PR source failed' }
           $actual = (& git -C $source rev-parse HEAD).Trim()
           if ($LASTEXITCODE -ne 0 -or $actual -ne $env:SOURCE_SHA) { throw 'PR source SHA mismatch' }
-          foreach ($name in @('windows_native_acceptance.ps1','windows_native_waits.ps1','windows_install_update.ps1','windows_idle_service_state.ps1','test_windows_idle_service_state.ps1','windows_core_preimage_paths.ps1','windows_core_identity.ps1','windows_legacy_state_transaction.ps1','windows_idle_transaction.ps1','test_windows_idle_transaction.ps1','windows_ssh_fixture_cleanup.ps1','test_windows_ssh_fixture_cleanup.ps1')) {
+          foreach ($name in @('windows_native_acceptance.ps1','windows_native_waits.ps1','windows_idle_runtime_probes.ps1','windows_install_update.ps1','windows_idle_service_state.ps1','test_windows_idle_service_state.ps1','windows_core_preimage_paths.ps1','windows_core_identity.ps1','windows_legacy_state_transaction.ps1','windows_idle_transaction.ps1','test_windows_idle_transaction.ps1','windows_ssh_fixture_cleanup.ps1','test_windows_ssh_fixture_cleanup.ps1')) {
             $nativeScript = Join-Path $source "tools\network-lab\$name"
             $tokens = $null
             $parseErrors = $null
@@ -864,12 +864,8 @@ jobs:
             if ($helperHash -notmatch '^[0-9a-f]{64}$') { throw "CVR $($release.version) service-install helper SHA256 is malformed" }
             if ($helperHash -cne [string]$release.serviceInstallHelperSha256) { throw "CVR $($release.version) extracted helper does not match its exact pin" }
             if ($release.version -eq '2.5.8') {
-              Add-Content -Path $env:GITHUB_ENV -Value "CVR_258_SERVICE_INSTALL_HELPER_SHA256=$helperHash"
-              Add-Content -Path $env:GITHUB_ENV -Value "CVR_258_SERVICE_INSTALL_HELPER_PATH=$($helperFiles[0].FullName)"
             }
             if ($release.version -eq '2.5.10') {
-              Add-Content -Path $env:GITHUB_ENV -Value "CVR_2510_SERVICE_INSTALL_HELPER_SHA256=$helperHash"
-              Add-Content -Path $env:GITHUB_ENV -Value "CVR_2510_SERVICE_INSTALL_HELPER_PATH=$($helperFiles[0].FullName)"
             }
             Write-Host "CVR $($release.version) extracted service-install helper SHA256: $helperHash"
             Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "CVR $($release.version) extracted service-install helper SHA256: $helperHash."
@@ -913,10 +909,287 @@ jobs:
             }
           }
 
+      - name: Package protected stage for native idle transaction
+        id: stage
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          . (Join-Path $env:PR_SOURCE 'tools\network-lab\windows_idle_transaction.ps1')
+          function Write-ProtectedStageEntry {
+            param(
+              [Parameter(Mandatory)][object]$Entry,
+              [Parameter(Mandatory)][string]$RelativePath,
+              [Parameter(Mandatory)][string]$ExpectedSha256,
+              [Parameter(Mandatory)][long]$ExpectedSize,
+              [Parameter(Mandatory)][string]$StageRoot
+            )
+            $segments = $RelativePath.Split([char]'/')
+            $current = $StageRoot
+            for ($i=0; $i -lt ($segments.Length - 1); $i++) {
+              $current = Join-Path $current $segments[$i]
+              if (Test-Path -LiteralPath $current) {
+                $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+                if (-not $item.PSIsContainer -or
+                    (([int]$item.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0)) { throw 'Unsafe RC11 stage directory.' }
+                $null = Assert-CvrIdleCaptureAcl -Path $current -Directory
+              } else {
+                $null = New-Item -ItemType Directory -Path $current -ErrorAction Stop
+                $null = Set-CvrIdleCaptureAcl -Path $current -Directory
+              }
+            }
+            $destination = Join-Path $current $segments[$segments.Length - 1]
+            if (Test-Path -LiteralPath $destination) { throw 'Duplicate RC11 staged destination.' }
+            $created = [IO.File]::Open($destination, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            $created.Dispose()
+            $null = Set-CvrIdleCaptureAcl -Path $destination
+            $archiveStream = $Entry.Open()
+            $targetStream = [IO.File]::Open($destination, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try { $archiveStream.CopyTo($targetStream); $targetStream.Flush() }
+            finally { $archiveStream.Dispose(); $targetStream.Dispose() }
+            if ((Get-Item -LiteralPath $destination -Force -ErrorAction Stop).Length -ne $ExpectedSize -or
+                (Get-FileHash -LiteralPath $destination -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -cne $ExpectedSha256) {
+              throw 'Materialized RC11 stage file did not match its manifest pin.'
+            }
+            $null = Assert-CvrIdleCaptureAcl -Path $destination
+          }
+          $sourceSha = (& git -C $env:PR_SOURCE rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $sourceSha -notmatch '^[0-9a-f]{40}$') { throw 'Native stage source SHA is invalid.' }
+          $inputsPath = Join-Path $env:PR_SOURCE 'candidates\cvr-2.5.10\inputs.json'
+          $inputs = Get-Content -LiteralPath $inputsPath -Raw | ConvertFrom-Json
+          $release258 = @($inputs.releases | Where-Object { [string]$_.version -ceq '2.5.8' })
+          $release2510 = @($inputs.releases | Where-Object { [string]$_.version -ceq '2.5.10' })
+          if ($release258.Count -ne 1 -or $release2510.Count -ne 1) { throw 'Native stage release pins are ambiguous.' }
+          $archiveRoot = Join-Path $env:RUNNER_TEMP 'stcvrc-native-stage-inputs'
+          if (Test-Path -LiteralPath $archiveRoot) { throw 'Refusing a preexisting native stage input directory.' }
+          $null = New-Item -ItemType Directory -Path $archiveRoot
+          $ipcArchives = @{}
+          foreach ($release in @($release258[0],$release2510[0])) {
+            $version = [string]$release.version
+            $provenance = $release.serviceInstallHelperProvenance
+            $asset = $provenance.asset
+            $uri = [Uri]$asset.url
+            $expectedPath = "/clash-verge-rev/clash-verge-service-ipc/releases/download/$($provenance.tag)/$($asset.name)"
+            if ($provenance.repository -cne 'clash-verge-rev/clash-verge-service-ipc' -or
+                $uri.Scheme -cne 'https' -or $uri.Host -cne 'github.com' -or
+                $uri.AbsolutePath -cne $expectedPath -or $uri.Query -or $uri.Fragment -or
+                $asset.name -notmatch '^clash-verge-service-ipc-v[0-9.]+-x86_64-pc-windows-msvc\.zip$' -or
+                [long]$asset.size -lt 1 -or [string]$asset.sha256 -notmatch '^[0-9a-f]{64}$') {
+              throw "Refusing an unpinned CVR $version service IPC archive."
+            }
+            $archive = Join-Path $archiveRoot $asset.name
+            & curl.exe --fail --location --proto '=https' --proto-redir '=https' --retry 2 --max-time 180 --max-filesize 67108864 --silent --show-error $asset.url -o $archive
+            if ($LASTEXITCODE -ne 0 -or
+                (Get-Item -LiteralPath $archive).Length -ne [long]$asset.size -or
+                (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -cne [string]$asset.sha256) {
+              throw "CVR $version service IPC archive size or SHA256 mismatch."
+            }
+            $ipcArchives[$version] = $archive
+          }
+          $packageZip = Join-Path $env:RUNNER_TEMP 'RC11-WINDOWS-STAGE.zip'
+          $packageRecordPath = Join-Path $env:RUNNER_TEMP 'RC11-WINDOWS-STAGE.record.json'
+          $packager = Join-Path $env:PR_SOURCE 'tools\network-lab\rc11_stage_package.py'
+          $packArguments = @(
+            'pack','--source-root',$env:PR_SOURCE,'--source-sha',$sourceSha,
+            '--build-report',$env:STCVRC_BUILD_JSON,'--inputs',$inputsPath,
+            '--core',$env:CUSTOM_CORE,'--native-core-sha256',$env:CUSTOM_CORE_SHA256,
+            '--recovery-installer',$env:CVR_258_INSTALLER,'--update-installer',$env:CVR_2510_INSTALLER,
+            '--recovery-ipc-archive',$ipcArchives['2.5.8'],'--update-ipc-archive',$ipcArchives['2.5.10'],
+            '--output',$packageZip,'--record',$packageRecordPath
+          )
+          & python $packager @packArguments
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned RC11 stage packaging failed.' }
+          $record = Get-Content -LiteralPath $packageRecordPath -Raw | ConvertFrom-Json
+          $packageHash = (Get-FileHash -LiteralPath $packageZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($record.schemaVersion -ne 1 -or $record.sourceCommit -cne $sourceSha -or
+              $record.archive.sha256 -cne $packageHash -or
+              (Get-Item -LiteralPath $packageZip).Length -ne [long]$record.archive.size -or
+              $record.sourceManifest.path -cne 'source-manifest.json' -or
+              [string]$record.sourceManifest.sha256 -notmatch '^[0-9a-f]{64}$' -or
+              [long]$record.sourceManifest.size -lt 1 -or [long]$record.sourceManifest.size -gt 1048576) {
+            throw 'RC11 stage archive record or source manifest does not match the built package.'
+          }
+          $stageRoot = Join-Path $env:RUNNER_TEMP 'stcvrc-native-idle-stage'
+          if (Test-Path -LiteralPath $stageRoot) { throw 'Refusing a preexisting native idle stage root.' }
+          $null = New-Item -ItemType Directory -Path $stageRoot
+          $null = Set-CvrIdleCaptureAcl -Path $stageRoot -Directory
+          $zip = [IO.Compression.ZipFile]::OpenRead($packageZip)
+          try {
+            $archiveEntries = @($zip.Entries)
+            $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            foreach ($entry in $archiveEntries) {
+              if ($entry.FullName.EndsWith('/') -or -not $seen.Add([string]$entry.FullName)) {
+                throw 'RC11 stage archive contains a directory or duplicate entry.'
+              }
+            }
+            $manifestEntries = @($archiveEntries | Where-Object { [string]$_.FullName -ceq 'source-manifest.json' })
+            if ($manifestEntries.Count -ne 1) { throw 'RC11 stage source manifest is missing or ambiguous.' }
+            $manifestStream = $manifestEntries[0].Open()
+            $manifestMemory = [IO.MemoryStream]::new()
+            try { $manifestStream.CopyTo($manifestMemory); $manifestBytes = $manifestMemory.ToArray() }
+            finally { $manifestMemory.Dispose(); $manifestStream.Dispose() }
+            $manifestHasher = [Security.Cryptography.SHA256]::Create()
+            try { $manifestSha = ([BitConverter]::ToString($manifestHasher.ComputeHash($manifestBytes))).Replace('-', '').ToLowerInvariant() }
+            finally { $manifestHasher.Dispose() }
+            if ($manifestSha -cne [string]$record.sourceManifest.sha256 -or
+                $manifestBytes.Length -ne [long]$record.sourceManifest.size) {
+              throw 'RC11 stage source-manifest pin mismatch.'
+            }
+            $sourceManifest = ConvertFrom-Json -InputObject ([Text.UTF8Encoding]::new($false, $true).GetString($manifestBytes)) -ErrorAction Stop
+            $stageFiles = @($sourceManifest.files)
+            if ($sourceManifest.schemaVersion -ne 1 -or $stageFiles.Count -eq 0 -or
+                $archiveEntries.Count -ne ($stageFiles.Count + 1)) {
+              throw 'RC11 stage source-manifest schema or archive entry count is invalid.'
+            }
+            $null = Write-ProtectedStageEntry -Entry $manifestEntries[0] -RelativePath 'source-manifest.json' -ExpectedSha256 $manifestSha -ExpectedSize $manifestBytes.Length -StageRoot $stageRoot
+            foreach ($file in $stageFiles) {
+              $relative = [string]$file.path
+              $segments = $relative.Split([char]'/')
+              if ([string]::IsNullOrWhiteSpace($relative) -or ([string]$relative[0] -eq '/') -or
+                  $relative -match '[\\:\x00-\x1f]' -or
+                  @($segments | Where-Object { [string]::IsNullOrWhiteSpace($_) -or $_ -ceq '.' -or $_ -ceq '..' -or $_ -match '[. ]$' }).Count -gt 0 -or
+                  [string]$file.sha256 -notmatch '^[0-9a-f]{64}$' -or [long]$file.size -lt 0) {
+                throw 'RC11 stage manifest contains an unsafe path or malformed file pin.'
+              }
+              $entryMatches = @($archiveEntries | Where-Object { [string]$_.FullName -ceq $relative })
+              if ($entryMatches.Count -ne 1 -or [long]$entryMatches[0].Length -ne [long]$file.size) {
+                throw 'RC11 stage file is absent, duplicated, or has the wrong size.'
+              }
+              $null = Write-ProtectedStageEntry -Entry $entryMatches[0] -RelativePath $relative -ExpectedSha256 ([string]$file.sha256) -ExpectedSize ([long]$file.size) -StageRoot $stageRoot
+            }
+          } finally { $zip.Dispose() }
+          $localRoot = Join-Path $stageRoot 'local'
+          if (Test-Path -LiteralPath $localRoot) { throw 'Refusing a preexisting protected idle state directory.' }
+          $null = New-Item -ItemType Directory -Path $localRoot
+          $null = Set-CvrIdleCaptureAcl -Path $localRoot -Directory
+          $binding = Get-CvrIdlePackageStageBinding -StageRoot $stageRoot -ExpectedStageRoot $stageRoot -ExpectedPackageManifestSha256 ([string]$record.sourceManifest.sha256)
+          try {
+            if ($binding.SourceManifestSha256 -cne [string]$record.sourceManifest.sha256) { throw 'Materialized package stage binding changed.' }
+          } finally { foreach ($handle in @($binding.OpenFiles)) { if ($handle) { $handle.Dispose() } } }
+                    $sourceManifestByPath = @{}
+          foreach ($file in @($sourceManifest.files)) {
+            $relative = [string]$file.path
+            if ([string]::IsNullOrWhiteSpace($relative) -or $sourceManifestByPath.ContainsKey($relative)) { throw 'RC11 stage manifest contains an empty or duplicate path.' }
+            $sourceManifestByPath[$relative] = $file
+          }
+          if (@($record.sourceFiles).Count -ne 16 -or @($sourceManifest.files).Count -ne 25) { throw 'RC11 stage source or payload manifest count is wrong.' }
+          function Assert-StageRecordFile {
+            param([object]$Record,[string]$ExpectedPath,[string]$Root,[Collections.IDictionary]$ManifestByPath)
+            if (-not $Record -or [string]$Record.path -cne $ExpectedPath -or [string]$Record.sha256 -notmatch '^[0-9a-f]{64}$' -or [long]$Record.size -lt 1) { throw 'RC11 stage record file path or digest is malformed.' }
+            if (-not $ManifestByPath.Contains($ExpectedPath)) { throw 'RC11 stage record file is absent from the source manifest.' }
+            $manifestFile = $ManifestByPath[$ExpectedPath]
+            if ([string]$manifestFile.sha256 -cne [string]$Record.sha256 -or [long]$manifestFile.size -ne [long]$Record.size) { throw 'RC11 stage record file differs from its source-manifest pin.' }
+            $relativePath = $ExpectedPath.Replace([char]'/',[IO.Path]::DirectorySeparatorChar)
+            $physical = Join-Path $Root $relativePath
+            if (-not (Test-Path -LiteralPath $physical -PathType Leaf) -or (Get-Item -LiteralPath $physical -Force -ErrorAction Stop).Length -ne [long]$Record.size -or (Get-FileHash -LiteralPath $physical -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -cne [string]$Record.sha256) { throw 'RC11 stage record file bytes differ from their pin.' }
+            return $physical
+          }
+          $licenseInput = $inputs.serviceIpcLicense
+          $licenseRecord = $record.serviceIpcLicense
+          $updateRelease = @($inputs.releases | Where-Object { [string]$_.version -ceq '2.5.10' })
+          if ($updateRelease.Count -ne 1) { throw 'RC11 update release license provenance is ambiguous.' }
+          $licenseAsset = $updateRelease[0].serviceInstallHelperProvenance.asset
+          if (-not $licenseRecord -or [string]$licenseRecord.path -cne 'licenses/clash-verge-service-ipc/LICENSE' -or
+              [string]$licenseRecord.repository -cne [string]$licenseInput.repository -or
+              [string]$licenseRecord.sourcePath -cne [string]$licenseInput.sourcePath -or
+              [string]$licenseRecord.sourceCommit -cne [string]$licenseInput.sourceCommit -or
+              [string]$licenseRecord.sourceSha256 -cne [string]$licenseInput.sourceSha256 -or
+              [string]$licenseRecord.sha256 -cne [string]$licenseInput.archiveSha256 -or
+              [long]$licenseRecord.archive.id -ne [long]$licenseAsset.id -or
+              [string]$licenseRecord.archive.name -cne [string]$licenseAsset.name -or
+              [long]$licenseRecord.archive.size -ne [long]$licenseAsset.size -or
+              [string]$licenseRecord.archive.sha256 -cne [string]$licenseAsset.sha256 -or
+              [string]$licenseRecord.archive.url -cne [string]$licenseAsset.url) { throw 'RC11 Service IPC license record differs from the pinned input.' }
+          $null = Assert-StageRecordFile -Record $licenseRecord -ExpectedPath 'licenses/clash-verge-service-ipc/LICENSE' -Root $stageRoot -ManifestByPath $sourceManifestByPath
+          $provenanceRecord = $record.provenanceFile
+          $provenancePath = Assert-StageRecordFile -Record $provenanceRecord -ExpectedPath 'provenance/cvr-service-install-helpers.json' -Root $stageRoot -ManifestByPath $sourceManifestByPath
+          $provenance = Get-Content -LiteralPath $provenancePath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+          if ($provenance.schemaVersion -ne 1 -or @($provenance.cvrServiceInstallHelpers).Count -ne 2) { throw 'RC11 Service IPC provenance document schema or helper count is wrong.' }
+          if ([string]$provenance.serviceIpcLicense.path -cne [string]$licenseRecord.path -or
+              [string]$provenance.serviceIpcLicense.sha256 -cne [string]$licenseRecord.sha256 -or
+              [string]$provenance.serviceIpcLicense.sourceCommit -cne [string]$licenseRecord.sourceCommit -or
+              [string]$provenance.serviceIpcLicense.sourceSha256 -cne [string]$licenseRecord.sourceSha256 -or
+              [string]$provenance.serviceIpcLicense.archive.sha256 -cne [string]$licenseRecord.archive.sha256) { throw 'RC11 inner and external Service IPC license provenance differ.' }
+          $expectedTags = @{ '2.5.8'='v2.7.6'; '2.5.10'='v2.7.7' }
+          $helperPaths = @{}
+          $helperHashes = @{}
+          foreach ($version in @('2.5.8','2.5.10')) {
+            $releaseMatches = @($inputs.releases | Where-Object { [string]$_.version -ceq $version })
+            $helperMatches = @($record.cvrServiceInstallHelpers | Where-Object { [string]$_.version -ceq $version })
+            $innerMatches = @($provenance.cvrServiceInstallHelpers | Where-Object { [string]$_.version -ceq $version })
+            if ($releaseMatches.Count -ne 1 -or $helperMatches.Count -ne 1 -or $innerMatches.Count -ne 1) { throw "RC11 CVR $version helper provenance is missing or duplicated." }
+            $release = $releaseMatches[0]
+            $pin = $release.serviceInstallHelperProvenance
+            $helperRecord = $helperMatches[0]
+            $innerHelper = $innerMatches[0]
+            $helperPath = "payload/cvr-$version/clash-verge-service-install.exe"
+            $servicePath = "payload/cvr-$version/clash-verge-service.exe"
+            $installerRecord = $record.cvrInstallers.PSObject.Properties[$version].Value
+            $installerAsset = $release.assets.installer
+            if (-not $installerRecord -or [string]$helperRecord.path -cne $helperPath -or
+                [long]$helperRecord.size -ne [long]$pin.helper.size -or
+                [string]$helperRecord.sha256 -cne [string]$release.serviceInstallHelperSha256 -or
+                [string]$pin.repository -cne 'clash-verge-rev/clash-verge-service-ipc' -or
+                [string]$pin.tag -cne $expectedTags[$version] -or
+                [string]$helperRecord.serviceIpc.repository -cne [string]$pin.repository -or
+                [string]$helperRecord.serviceIpc.tag -cne [string]$pin.tag -or
+                [string]$helperRecord.serviceIpc.sourceCommit -cne [string]$pin.sourceCommit -or
+                [long]$helperRecord.serviceIpc.asset.id -ne [long]$pin.asset.id -or
+                [string]$helperRecord.serviceIpc.asset.name -cne [string]$pin.asset.name -or
+                [long]$helperRecord.serviceIpc.asset.size -ne [long]$pin.asset.size -or
+                [string]$helperRecord.serviceIpc.asset.sha256 -cne [string]$pin.asset.sha256 -or
+                [string]$helperRecord.serviceIpc.asset.url -cne [string]$pin.asset.url -or
+                [string]$helperRecord.serviceIpc.helper.file -cne [string]$pin.helper.file -or
+                [long]$helperRecord.serviceIpc.helper.size -ne [long]$pin.helper.size -or
+                [string]$helperRecord.serviceIpc.helper.sha256 -cne [string]$pin.helper.sha256) { throw "RC11 CVR $version helper record differs from its versioned input pin." }
+            if ([string]$helperRecord.installer.path -cne [string]$installerRecord.path -or
+                [long]$helperRecord.installer.size -ne [long]$installerRecord.size -or
+                [string]$helperRecord.installer.sha256 -cne [string]$installerRecord.sha256 -or
+                [string]$helperRecord.installer.tag -cne [string]$release.tag -or
+                [long]$helperRecord.installer.releaseId -ne [long]$release.releaseId -or
+                [long]$helperRecord.installer.assetId -ne [long]$installerAsset.id -or
+                [string]$installerRecord.name -cne [string]$installerAsset.name -or
+                [string]$installerRecord.sha256 -cne [string]$installerAsset.sha256) { throw "RC11 CVR $version helper is not bound to its pinned installer." }
+            if ([string]$helperRecord.serviceBinary.path -cne $servicePath -or [long]$helperRecord.serviceBinary.size -lt 1 -or [string]$helperRecord.serviceBinary.sha256 -notmatch '^[0-9a-f]{64}$') { throw "RC11 CVR $version companion service binary record is malformed." }
+            if ([string]$innerHelper.path -cne [string]$helperRecord.path -or
+                [long]$innerHelper.size -ne [long]$helperRecord.size -or
+                [string]$innerHelper.sha256 -cne [string]$helperRecord.sha256 -or
+                [string]$innerHelper.serviceBinary.path -cne [string]$helperRecord.serviceBinary.path -or
+                [long]$innerHelper.serviceBinary.size -ne [long]$helperRecord.serviceBinary.size -or
+                [string]$innerHelper.serviceBinary.sha256 -cne [string]$helperRecord.serviceBinary.sha256 -or
+                [string]$innerHelper.installer.path -cne [string]$helperRecord.installer.path -or
+                [long]$innerHelper.installer.size -ne [long]$helperRecord.installer.size -or
+                [string]$innerHelper.installer.sha256 -cne [string]$helperRecord.installer.sha256 -or
+                [string]$innerHelper.serviceIpc.sourceCommit -cne [string]$helperRecord.serviceIpc.sourceCommit -or
+                [string]$innerHelper.serviceIpc.asset.sha256 -cne [string]$helperRecord.serviceIpc.asset.sha256) { throw "RC11 CVR $version inner and external helper provenance differ." }
+            $helperPaths[$version] = Assert-StageRecordFile -Record $helperRecord -ExpectedPath $helperPath -Root $stageRoot -ManifestByPath $sourceManifestByPath
+            $helperHashes[$version] = [string]$helperRecord.sha256
+            $null = Assert-StageRecordFile -Record $helperRecord.serviceBinary -ExpectedPath $servicePath -Root $stageRoot -ManifestByPath $sourceManifestByPath
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "CVR_258_SERVICE_INSTALL_HELPER_PATH=$($helperPaths['2.5.8'])"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "CVR_258_SERVICE_INSTALL_HELPER_SHA256=$($helperHashes['2.5.8'])"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "CVR_2510_SERVICE_INSTALL_HELPER_PATH=$($helperPaths['2.5.10'])"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "CVR_2510_SERVICE_INSTALL_HELPER_SHA256=$($helperHashes['2.5.10'])"
+          Remove-Item -LiteralPath $packageZip,$packageRecordPath,$archiveRoot -Recurse -Force -ErrorAction Stop
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "STCVRC_STAGE_ROOT=$stageRoot"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "STCVRC_STAGE_MANIFEST_SHA256=$manifestSha"
+          Write-Host 'Verified and materialized the pinned RC11 package under runner-only protected ACLs.'
+
       - name: Install, native acceptance, then recover to 2.5.8
-        if: ${{ always() && !cancelled() && steps.build.outputs.core-sha256 != '' && steps.loopback.outcome == 'success' && steps.payloads.outcome == 'success' }}
+        id: native_acceptance
+        if: ${{ always() && !cancelled() && steps.build.outputs.core-sha256 != '' && steps.loopback.outcome == 'success' && steps.payloads.outcome == 'success' && steps.stage.outcome == 'success' }}
         run: |
           & "$env:PR_SOURCE\\tools\\network-lab\\windows_install_update.ps1"
+
+      - name: Exercise verified staged host-only Apply and recovery
+        id: issue135_apply_check
+        if: ${{ always() && !cancelled() && steps.native_acceptance.outcome == 'success' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $test = Join-Path $env:PR_SOURCE 'tools\network-lab\test_windows_idle_staged_apply.ps1'
+          $powershell51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          & $powershell51 -NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $test -StageRoot $env:STCVRC_STAGE_ROOT -ExpectedPackageManifestSha256 $env:STCVRC_STAGE_MANIFEST_SHA256
+          if ($LASTEXITCODE -ne 0) { throw 'Verified staged host-only Apply and recovery check failed.' }
 
   assemble-draft-rc:
     if: >-
@@ -983,6 +1256,15 @@ jobs:
               "https://github.com/clash-verge-rev/clash-verge-rev/releases/download/v${version}/${name}" \
               -o "$installers/$name"
           done
+          ipc="$root/cvr-service-ipc"
+          mkdir -p "$ipc"
+          for tag in v2.7.6 v2.7.7; do
+            name="clash-verge-service-ipc-${tag}-x86_64-pc-windows-msvc.zip"
+            curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 --max-time 180 --max-filesize 16777216 \
+              --silent --show-error \
+              "https://github.com/clash-verge-rev/clash-verge-service-ipc/releases/download/${tag}/${name}" \
+              -o "$ipc/$name"
+          done
           python "$recipe/tools/network-lab/rc11_stage_package.py" pack \
             --source-root "$recipe" --source-sha "$SOURCE_SHA" \
             --build-report "$root/output/build.json" \
@@ -991,6 +1273,8 @@ jobs:
             --native-core-sha256 "$NATIVE_CORE_SHA256" \
             --recovery-installer "$installers/Clash.Verge_2.5.8_x64-setup.exe" \
             --update-installer "$installers/Clash.Verge_2.5.10_x64-setup.exe" \
+            --recovery-ipc-archive "$ipc/clash-verge-service-ipc-v2.7.6-x86_64-pc-windows-msvc.zip" \
+            --update-ipc-archive "$ipc/clash-verge-service-ipc-v2.7.7-x86_64-pc-windows-msvc.zip" \
             --output "$root/output/RC11-WINDOWS-STAGE.zip" \
             --record "$root/output/RC11-WINDOWS-STAGE.json"
 
@@ -1006,8 +1290,9 @@ jobs:
           out="$root/output"
           tag=stcvrc-1.19.33-rc.11
           repo=smart-tinker/stcvrc
+          # STCVRC_RC11_MANIFEST_GENERATOR_BEGIN
           python - "$root" "$recipe" "$tag" <<'PY'
-          import hashlib, json, os, re, shutil, sys, zipfile
+          import ast, hashlib, json, os, re, shutil, sys, zipfile
           from pathlib import Path
           root, recipe = map(Path, sys.argv[1:3])
           tag = sys.argv[3]
@@ -1051,6 +1336,7 @@ jobs:
           assert stage_record["archive"]["sha256"] == digest(stage_archive)
           assert stage_record["archive"]["size"] == stage_archive.stat().st_size
           assert stage_record["core"]["sha256"] == core["sha256"] == native_sha
+          assert stage_record["core"]["size"] == core["size"]
           assert stage_record["releaseTag"] == tag
           assert stage_record["sourceManifest"]["path"] == "source-manifest.json"
           assert re.fullmatch(r"[0-9a-f]{64}", stage_record["sourceManifest"]["sha256"])
@@ -1062,8 +1348,120 @@ jobs:
               assert staged["releaseId"] == releases[version]["releaseId"]
               assert staged["assetId"] == installer["id"] and staged["name"] == installer["name"]
               assert staged["size"] == installer["size"] and staged["sha256"] == installer["sha256"]
+          packager_tree = ast.parse((recipe / "tools/network-lab/rc11_stage_package.py").read_text(encoding="utf-8"))
+          source_files = next(ast.literal_eval(node.value) for node in packager_tree.body if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "SOURCE_FILES" for target in node.targets))
+          assert len(source_files) == 16 and len(set(source_files)) == 16
+          assert "tools/network-lab/idle-target-candidate-traffic.md" not in source_files
+          assert "tools/network-lab/windows_native_waits.ps1" in source_files
+          assert "tools/network-lab/windows_idle_runtime_probes.ps1" in source_files
+          assert len(stage_record["sourceFiles"]) == 16
+          helpers = stage_record["cvrServiceInstallHelpers"]
+          assert len(helpers) == 2
+          helpers_by_version = {item["version"]: item for item in helpers}
+          assert set(helpers_by_version) == {"2.5.8", "2.5.10"}
+          expected_ipc = {
+              "2.5.8": ("v2.7.6", "b2a7427d6681c8d3780ab83a73f4dc21da2f22d6"),
+              "2.5.10": ("v2.7.7", "3ed29700b093190b5e7addcaa892e77f172af544"),
+          }
           with zipfile.ZipFile(stage_archive) as stage_zip:
-              assert hashlib.sha256(stage_zip.read("source-manifest.json")).hexdigest() == stage_record["sourceManifest"]["sha256"]
+              manifest_bytes = stage_zip.read("source-manifest.json")
+              assert hashlib.sha256(manifest_bytes).hexdigest() == stage_record["sourceManifest"]["sha256"]
+              assert len(manifest_bytes) == stage_record["sourceManifest"]["size"]
+              manifest = json.loads(manifest_bytes)
+              assert manifest["schemaVersion"] == 1
+              files = manifest["files"]
+              assert len(files) == 25
+              by_path = {item["path"]: item for item in files}
+              assert len(by_path) == len(files)
+              expected_paths = set(source_files) | {
+                  "payload/verge-mihomo.exe",
+                  "payload/Clash.Verge_2.5.8_x64-setup.exe",
+                  "payload/Clash.Verge_2.5.10_x64-setup.exe",
+                  "payload/cvr-2.5.8/clash-verge-service-install.exe",
+                  "payload/cvr-2.5.10/clash-verge-service-install.exe",
+                  "payload/cvr-2.5.8/clash-verge-service.exe",
+                  "payload/cvr-2.5.10/clash-verge-service.exe",
+                  "licenses/clash-verge-service-ipc/LICENSE",
+                  "provenance/cvr-service-install-helpers.json",
+              }
+              assert len(expected_paths) == 25
+              assert [item["path"] for item in files] == sorted(expected_paths)
+              assert stage_zip.namelist() == ["source-manifest.json"] + sorted(expected_paths)
+              infos = stage_zip.infolist()
+              assert len(infos) == 26
+              for info in infos:
+                  assert info.compress_type == zipfile.ZIP_STORED and info.compress_size == info.file_size
+                  assert info.date_time == (1980, 1, 1, 0, 0, 0)
+              for item in files:
+                  assert set(item) == {"path", "sha256", "size"}
+                  path = item["path"]
+                  assert path and not path.startswith("/") and "\\" not in path and ":" not in path
+                  assert all(part not in ("", ".", "..") for part in path.split("/"))
+                  assert re.fullmatch(r"[0-9a-f]{64}", item["sha256"])
+                  assert type(item["size"]) is int and item["size"] >= 0
+                  data = stage_zip.read(path)
+                  assert len(data) == item["size"] and hashlib.sha256(data).hexdigest() == item["sha256"]
+              sources = {item["path"]: item for item in stage_record["sourceFiles"]}
+              assert set(sources) == set(source_files)
+              for path in source_files:
+                  assert sources[path] == by_path[path]
+                  assert digest(recipe / path) == sources[path]["sha256"]
+              stage_core = stage_record["core"]
+              assert by_path[stage_core["path"]] == {"path": stage_core["path"], "sha256": stage_core["sha256"], "size": stage_core["size"]}
+              for version in ("2.5.8", "2.5.10"):
+                  helper = helpers_by_version[version]
+                  release = releases[version]
+                  pin = release["serviceInstallHelperProvenance"]
+                  ipc_tag, commit = expected_ipc[version]
+                  helper_path = f"payload/cvr-{version}/clash-verge-service-install.exe"
+                  service_path = f"payload/cvr-{version}/clash-verge-service.exe"
+                  assert pin["repository"] == "clash-verge-rev/clash-verge-service-ipc"
+                  assert (pin["tag"], pin["sourceCommit"]) == (ipc_tag, commit)
+                  assert helper["version"] == version and helper["path"] == helper_path
+                  assert helper["sha256"] == release["serviceInstallHelperSha256"] == pin["helper"]["sha256"]
+                  assert helper["size"] == pin["helper"]["size"]
+                  assert helper["serviceIpc"]["repository"] == pin["repository"]
+                  assert helper["serviceIpc"]["tag"] == pin["tag"]
+                  assert helper["serviceIpc"]["sourceCommit"] == pin["sourceCommit"]
+                  assert helper["serviceIpc"]["asset"] == pin["asset"]
+                  assert helper["serviceIpc"]["helper"] == pin["helper"]
+                  assert by_path[helper_path] == {"path": helper_path, "sha256": helper["sha256"], "size": helper["size"]}
+                  assert hashlib.sha256(stage_zip.read(helper_path)).hexdigest() == helper["sha256"]
+                  companion = helper["serviceBinary"]
+                  assert companion["path"] == service_path and companion["size"] > 0
+                  assert by_path[service_path] == {"path": service_path, "sha256": companion["sha256"], "size": companion["size"]}
+                  assert hashlib.sha256(stage_zip.read(service_path)).hexdigest() == companion["sha256"]
+                  installer = release["assets"]["installer"]
+                  staged_installer = stage_record["cvrInstallers"][version]
+                  assert helper["installer"]["path"] == staged_installer["path"] == f"payload/{installer['name']}"
+                  assert helper["installer"]["size"] == staged_installer["size"] == installer["size"]
+                  assert helper["installer"]["sha256"] == staged_installer["sha256"] == installer["sha256"]
+                  assert helper["installer"]["tag"] == release["tag"]
+                  assert helper["installer"]["releaseId"] == release["releaseId"]
+                  assert helper["installer"]["assetId"] == installer["id"]
+                  assert by_path[staged_installer["path"]] == {"path": staged_installer["path"], "sha256": staged_installer["sha256"], "size": staged_installer["size"]}
+              license_pin = inputs["serviceIpcLicense"]
+              license = stage_record["serviceIpcLicense"]
+              assert license["path"] == license_pin["path"] == "licenses/clash-verge-service-ipc/LICENSE"
+              assert license["repository"] == license_pin["repository"] == "clash-verge-rev/clash-verge-service-ipc"
+              assert license["sourcePath"] == license_pin["sourcePath"] == "LICENSE"
+              assert license["sourceCommit"] == license_pin["sourceCommit"] == releases["2.5.10"]["serviceInstallHelperProvenance"]["sourceCommit"]
+              assert license["sourceSha256"] == license_pin["sourceSha256"]
+              assert license["sha256"] == license_pin["archiveSha256"]
+              update_ipc_asset = releases["2.5.10"]["serviceInstallHelperProvenance"]["asset"]
+              assert license["archive"] == update_ipc_asset
+              data = stage_zip.read(license["path"])
+              assert hashlib.sha256(data).hexdigest() == license["sha256"]
+              assert hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest() == license["sourceSha256"]
+              provenance = stage_record["provenanceFile"]
+              assert provenance["path"] == "provenance/cvr-service-install-helpers.json"
+              assert by_path[provenance["path"]] == {"path": provenance["path"], "sha256": provenance["sha256"], "size": provenance["size"]}
+              data = stage_zip.read(provenance["path"])
+              assert hashlib.sha256(data).hexdigest() == provenance["sha256"]
+              provenance_doc = json.loads(data)
+              assert provenance_doc["schemaVersion"] == 1
+              assert provenance_doc["cvrServiceInstallHelpers"] == helpers
+              assert provenance_doc["serviceIpcLicense"] == license
           assets = ["verge-mihomo.exe", "SOURCE-BUILD.json", "THIRD-PARTY-NOTICES.txt", "THIRD-PARTY-SOURCES.json", "LICENSE", "RC11-WINDOWS-STAGE.zip"]
           manifest = {
               "schemaVersion": 3, "releaseTag": tag, "releaseState": "DRAFT_NOT_PUBLISHED",
@@ -1083,6 +1481,7 @@ jobs:
           assets.append("RC-MANIFEST.json")
           (out / "SHA256SUMS").write_bytes("".join(f"{digest(out/name)}  {name}\n" for name in sorted(assets)).encode("utf-8"))
           PY
+          # STCVRC_RC11_MANIFEST_GENERATOR_END
           notes="$out/RC-NOTES.md"
           cat > "$notes" <<'EOF'
           Unpublished STCVRC 1.19.33 RC11, for stock CVR 2.5.10 with pinned 2.5.8 recovery inputs.

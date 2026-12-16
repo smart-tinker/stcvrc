@@ -405,6 +405,7 @@ namespace Stcvrc
     {
         private const uint CREATE_SUSPENDED = 0x00000004;
         private const uint CREATE_NO_WINDOW = 0x08000000;
+        private const uint DETACHED_PROCESS = 0x00000008;
         private const uint STARTF_USESHOWWINDOW = 0x00000001;
         private const ushort SW_SHOWNORMAL = 1;
         private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
@@ -442,8 +443,9 @@ namespace Stcvrc
             get { System.DateTime? value = ReadProcessTime(_process, true); return value.HasValue ? value.Value : System.DateTime.MinValue; }
         }
 
-        public static CvrJobProcess Start(string executablePath, string[] arguments, string workingDirectory, int cleanupTimeoutMilliseconds, bool visibleWindow = false)
+        public static CvrJobProcess Start(string executablePath, string[] arguments, string workingDirectory, int cleanupTimeoutMilliseconds, bool visibleWindow = false, bool detachedConsole = false)
         {
+            if (visibleWindow && detachedConsole) throw new System.ArgumentException("A visible window cannot be detached.");
             if (cleanupTimeoutMilliseconds < 1 || cleanupTimeoutMilliseconds > 30000) throw new System.ArgumentOutOfRangeException("cleanupTimeoutMilliseconds");
             if (System.String.IsNullOrWhiteSpace(executablePath) || !System.IO.Path.IsPathRooted(executablePath))
                 throw new System.ArgumentException("An absolute executable path is required.");
@@ -478,7 +480,7 @@ namespace Stcvrc
                     startup.dwFlags = STARTF_USESHOWWINDOW;
                     startup.wShowWindow = SW_SHOWNORMAL;
                 }
-                else creationFlags |= CREATE_NO_WINDOW;
+                else creationFlags |= detachedConsole ? DETACHED_PROCESS : CREATE_NO_WINDOW;
                 PROCESS_INFORMATION info;
                 if (!CreateProcessW(fullPath, mutableCommandLine, System.IntPtr.Zero, System.IntPtr.Zero, false,
                     creationFlags, System.IntPtr.Zero, fullWorkingDirectory, ref startup, out info))
@@ -912,6 +914,17 @@ function Test-CvrNativeJobStopUnconfirmed {
     return ($exception -is [Stcvrc.CvrNativeProcessException] -and -not [bool]$exception.TreeStopped)
 }
 
+function Test-CvrNativeTerminationRequest {
+    param([Parameter(Mandatory)][object]$Result)
+    $outcome = [string]$Result.Outcome
+    if ($outcome -cin @('request-sent','already-exited','not-found')) { return $true }
+    if ($outcome -cnotin @('identity-mismatch','unavailable')) { $outcome = 'other' }
+    $errorCode = [string]$Result.ErrorCode
+    if ($errorCode -cnotin @('0','5','6','32','87','123','299','1168','1314')) { $errorCode = 'other' }
+    Write-Host "STCVRC_NATIVE_TERMINATION outcome=$outcome errorCode=$errorCode"
+    return $false
+}
+
 function Get-CvrNativeRemainingMilliseconds {
     param(
         [Diagnostics.Stopwatch]$DeadlineWatch,
@@ -933,8 +946,10 @@ function Start-CvrNativeJobProcess {
         [Parameter(Mandatory)][Diagnostics.Stopwatch]$DeadlineWatch,
         [Parameter(Mandatory)][ValidateRange(1,600000)][int]$DeadlineMilliseconds,
         [Parameter(Mandatory)][ValidateRange(100,30000)][int]$CleanupTimeoutMilliseconds = 10000,
-        [switch]$VisibleWindow
+        [switch]$VisibleWindow,
+        [switch]$DetachedConsole
     )
+    if ($DetachedConsole -and ($VisibleWindow -or $Role -notin @('fixture-server','fixture-helper'))) { throw 'Detached console is restricted to hidden fixture processes.' }
     $remaining = Get-CvrNativeRemainingMilliseconds -DeadlineWatch $DeadlineWatch -DeadlineMilliseconds $DeadlineMilliseconds -PolicyMilliseconds 120000
     if ($remaining -lt 1) {
         throw (New-CvrNativeProcessException -Role $Role -Reason 'deadline-expired' -TreeStopped $true -TimedOut $true -ElapsedMilliseconds $DeadlineWatch.ElapsedMilliseconds)
@@ -960,7 +975,7 @@ function Start-CvrNativeJobProcess {
     $startWatch = [Diagnostics.Stopwatch]::StartNew()
     Write-Host "STCVRC_NATIVE_PROCESS role=$Role stage=start outcome=running timedOut=false treeStopped=false"
     try {
-        $job = [Stcvrc.CvrJobProcess]::Start($fullPath,[string[]]$ArgumentList,$fullWorkingDirectory,$CleanupTimeoutMilliseconds,[bool]$VisibleWindow.IsPresent)
+        $job = [Stcvrc.CvrJobProcess]::Start($fullPath,[string[]]$ArgumentList,$fullWorkingDirectory,$CleanupTimeoutMilliseconds,[bool]$VisibleWindow.IsPresent,[bool]$DetachedConsole.IsPresent)
         return [PSCustomObject]@{
             Role = $Role
             Job = $job
