@@ -50,7 +50,7 @@ Use the operator and helper files from the exact verified release stage. The ext
 outside the stage and pass it separately. The stage manifest must contain every tool path in SOURCE_FILES from the exact
 stage packager at the verified source commit, including windows_native_waits.ps1
 and windows_idle_runtime_probes.ps1, plus the pinned payload records. Keep the
-`local` directory protected with the ACL enforced by the helpers. Requests are data-only; the stage does not package caller-supplied callback code, and native Apply/recovery callback integration remains pending #135.
+`local` directory protected with the ACL enforced by the helpers. Requests are data-only; the stage does not package caller-supplied callback code, and the stage-owned `Invoke-CvrIdlePreflightTargetAcceptance` function performs the fixed Apply and recovery path from verified stage inputs; it accepts no callback scriptblocks.
 
 Prepare `local\capture-seed.json` under the protected stage-local directory.
 It contains the existing Capture inputs (`Capture`, `ExpectedTargetIdentity`,
@@ -95,6 +95,28 @@ It checks a successful bound chain, protected receipts, non-idle core/listener,
 unavailable ownership/listener data, stale seed, changed-core pin, wrong stage
 root and wrong manifest digest; every refusal must leave outputs unchanged. The
 fixture uses no operational pins or host data.
+
+### Same-stage data-only Apply and recovery
+
+After a successful Capture/Plan/Preflight handoff, the verified stage exposes the
+`Invoke-CvrIdlePreflightTargetAcceptance` PowerShell function in
+`windows_idle_preflight_target_operator.ps1`. This is the stage-owned Apply API,
+not a Capture/Plan callback field. Its inputs are the receipt and plan paths,
+their expected digests, the expected target identity and pins, and the candidate
+GUI and service hashes. It does not accept caller-supplied scriptblocks.
+
+The function revalidates the stage, plan and Preflight receipts, updates the
+pinned CVR installation to 2.5.10, and runs the stage-owned overlay/core
+replacement. It exercises the candidate with TUN disabled using challenge-bound
+loopback DNS and HTTP probes, captures a separate candidate receipt, restores the
+captured 2.5.8 core preimages, and repeats the challenge-bound probes for
+recovery. It verifies candidate and recovery identities, cleanup, and the final
+idle/rollback state. The external stage-manifest digest and protected local data
+remain bound through the operation.
+
+Hosted Windows integration tests this same-ZIP route on a disposable synthetic
+runner. Its PASS does not replace #50 userVM acceptance and does not prove
+production TUN/VPN behavior or practical traffic. UserVM remains a separate gate.
 ## Failure handling and evidence
 
 Each observation belongs to its exact harness SHA, tested source SHA, executable digest, toolchain and platform. Preserve FAIL, INVALID, UNRUN and skipped outcomes separately.
