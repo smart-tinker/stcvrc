@@ -1,8 +1,11 @@
 import json
+import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
+import tempfile
 import textwrap
 import unittest
 
@@ -22,6 +25,26 @@ SINGBOX_CONFIG_PATH = ROOT / "test/config/sing-box-shadowsocks.json"
 SINGBOX_CONFIG = SINGBOX_CONFIG_PATH.read_text(encoding="utf-8") if SINGBOX_CONFIG_PATH.is_file() else ""
 DEPENDABOT_PATH = ROOT / ".github/dependabot.yml"
 DEPENDABOT = DEPENDABOT_PATH.read_text() if DEPENDABOT_PATH.is_file() else ""
+
+
+def rc11_cleanup_program():
+    assembly = WORKFLOWS["test.yml"].split("\n  assemble-draft-rc:\n", 1)[1].split(
+        "\n  test-module:\n", 1
+    )[0]
+    cleanup = assembly.split("      - name: Remove disposable build directories\n", 1)[1]
+    start = cleanup.index("          # STCVRC_RC11_CLEANUP_BEGIN\n")
+    end = cleanup.index("          # STCVRC_RC11_CLEANUP_END\n", start)
+    return textwrap.dedent(cleanup[start:end])
+
+
+def run_rc11_cleanup(root, env):
+    env = env.copy()
+    env["RC11_TEST_RUNNER_TEMP"] = str(root)
+    script = rc11_cleanup_program() + '\nrc11_cleanup "$RC11_TEST_RUNNER_TEMP"\n'
+    return subprocess.run(
+        ["bash", "-e", "-u", "-o", "pipefail", "-c", script],
+        capture_output=True, text=True, env=env, timeout=15,
+    )
 
 
 class CIContractTests(unittest.TestCase):
@@ -166,6 +189,101 @@ class CIContractTests(unittest.TestCase):
         self.assertIn("group: ${{ github.workflow }}-${{ github.event_name }}-", workflow)
         self.assertIn("cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}", workflow)
 
+    def test_rc11_cleanup_is_scoped_idempotent_and_reports_readback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary) / "_temp"
+            root.mkdir()
+            for name in ("stcvrc-source-built", "rc-pr-source"):
+                nested = root / name / "nested"
+                nested.mkdir(parents=True)
+                payload = nested / "readonly.txt"
+                payload.write_text("synthetic cleanup fixture", encoding="utf-8")
+                payload.chmod(0o400)
+            keep = root / "keep"
+            keep.mkdir()
+            (keep / "sentinel").write_text("preserve", encoding="utf-8")
+            summary = pathlib.Path(temporary) / "summary.txt"
+            env = os.environ.copy()
+            env.update({"RC11_READBACK_OUTCOME": "success", "GITHUB_STEP_SUMMARY": str(summary)})
+
+            result = run_rc11_cleanup(root, env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("target=source-built chmod_exit=0 remove_exit=0 remains=no", result.stdout)
+            self.assertIn("target=source-checkout chmod_exit=0 remove_exit=0 remains=no", result.stdout)
+            self.assertTrue((keep / "sentinel").is_file())
+            self.assertNotIn(str(root), result.stdout + result.stderr)
+            self.assertIn("readback=success cleanup=passed", summary.read_text(encoding="utf-8"))
+            self.assertIn("RC11_CLEANUP result=passed readback=success", result.stdout)
+
+            repeated = run_rc11_cleanup(root, env)
+            self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
+            self.assertEqual(repeated.stdout.count("remains=no"), 2)
+            self.assertEqual(repeated.stdout.count("remove_exit=not-run"), 2)
+
+    def test_rc11_cleanup_reports_each_failure_and_continues(self):
+        real_chmod = shutil.which("chmod")
+        real_rm = shutil.which("rm")
+        self.assertTrue(real_chmod and real_rm)
+        with tempfile.TemporaryDirectory() as temporary:
+            temporary = pathlib.Path(temporary)
+            root = temporary / "_temp"
+            root.mkdir()
+            for name in ("stcvrc-source-built", "rc-pr-source"):
+                (root / name / "nested").mkdir(parents=True)
+                (root / name / "nested" / "marker").write_text("synthetic", encoding="utf-8")
+            bin_dir = temporary / "bin"
+            bin_dir.mkdir()
+            chmod_shim = bin_dir / "chmod"
+            chmod_shim.write_text(
+                "#!/bin/sh\n"
+                "for arg do case \"$arg\" in */stcvrc-source-built) exit 13 ;; esac; done\n"
+                f"exec {shlex.quote(real_chmod)} \"$@\"\n",
+                encoding="utf-8",
+            )
+            rm_shim = bin_dir / "rm"
+            rm_shim.write_text(
+                "#!/bin/sh\n"
+                "for arg do case \"$arg\" in */rc-pr-source) exit 23 ;; esac; done\n"
+                f"exec {shlex.quote(real_rm)} \"$@\"\n",
+                encoding="utf-8",
+            )
+            chmod_shim.chmod(0o755)
+            rm_shim.chmod(0o755)
+            summary = temporary / "summary.txt"
+            env = os.environ.copy()
+            env.update({
+                "PATH": str(bin_dir) + os.pathsep + env.get("PATH", ""),
+                "RC11_READBACK_OUTCOME": "success",
+                "GITHUB_STEP_SUMMARY": str(summary),
+            })
+
+            result = run_rc11_cleanup(root, env)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("target=source-built chmod_exit=13 remove_exit=0 remains=no", result.stdout)
+            self.assertIn("target=source-checkout chmod_exit=0 remove_exit=23 remains=yes", result.stdout)
+            self.assertFalse((root / "stcvrc-source-built").exists())
+            self.assertTrue((root / "rc-pr-source").is_dir())
+            self.assertNotIn(str(root), result.stdout + result.stderr)
+            self.assertIn("readback=success cleanup=failed", summary.read_text(encoding="utf-8"))
+            self.assertIn("RC11_CLEANUP result=failed readback=success", result.stdout)
+
+    def test_rc11_cleanup_runs_after_readback_without_release_credentials(self):
+        assembly = WORKFLOWS["test.yml"].split("\n  assemble-draft-rc:\n", 1)[1].split(
+            "\n  test-module:\n", 1
+        )[0]
+        self.assertIn("- id: rc11_readback\n        name: Create and read back the draft RC release", assembly)
+        self.assertLess(assembly.index("Create and read back the draft RC release"),
+                        assembly.index("Remove disposable build directories"))
+        cleanup = assembly.split("      - name: Remove disposable build directories\n", 1)[1]
+        self.assertIn("if: always()", cleanup)
+        self.assertIn("RC11_READBACK_OUTCOME: ${{ steps.rc11_readback.outcome }}", cleanup)
+        self.assertIn("# STCVRC_RC11_CLEANUP_BEGIN", cleanup)
+        self.assertIn("# STCVRC_RC11_CLEANUP_END", cleanup)
+        self.assertNotIn("GH_TOKEN:", cleanup)
+        self.assertIn('cygpath -u "$RUNNER_TEMP"', cleanup)
+        self.assertIn("All eight assets matched exact byte readback.", assembly)
+        self.assertNotIn("gh ", rc11_cleanup_program().lower())
+        self.assertIn('test "$tag_ref_state" = COMMIT_VERIFIED', assembly)
     def test_draft_checks_actual_tag_ref_after_asset_readback(self):
         assembly = WORKFLOWS["test.yml"].split("\n  assemble-draft-rc:\n", 1)[1].split("\n  test-module:\n", 1)[0]
         tag_check = assembly.index("tag_ref_state=NOT_CREATED_DRAFT")
