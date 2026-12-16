@@ -57,7 +57,7 @@ def run_rc11_cleanup(root, env, command_functions=""):
         if env.get("GITHUB_STEP_SUMMARY"):
             env["GITHUB_STEP_SUMMARY"] = msys_path(env["GITHUB_STEP_SUMMARY"])
     env["RC11_TEST_RUNNER_TEMP"] = runner_temp
-    script = rc11_cleanup_program() + "\\n" + command_functions + '\nrc11_cleanup "$RC11_TEST_RUNNER_TEMP"\n'
+    script = rc11_cleanup_program() + "\n" + command_functions + '\nrc11_cleanup "$RC11_TEST_RUNNER_TEMP"\n'
     return subprocess.run(
         [bash, "-e", "-u", "-o", "pipefail", "-c", script],
         capture_output=True, text=True, env=env, timeout=15,
