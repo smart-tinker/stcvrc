@@ -18,6 +18,8 @@ WORKFLOWS = {
 SCRIPT = (HERE / "ci.sh").read_text()
 COMPARE_SCRIPT = (HERE / "openvpn-compare" / "ci.sh").read_text(encoding="utf-8")
 COMPARE_PUSH_TEST = (HERE / "openvpn-compare" / "push_retry_test.go").read_text(encoding="utf-8")
+MIHOMO_ADAPTER = (HERE / "openvpn-compare" / "mihomo_adapter_test.go").read_text(encoding="utf-8")
+STCVRC_ADAPTER = (HERE / "openvpn-compare" / "stcvrc_adapter_test.go").read_text(encoding="utf-8")
 WINDOWS = (HERE / "windows.py").read_text(encoding="utf-8")
 SS_TESTS = (ROOT / "test/ss_test.go").read_text()
 CLASH_TESTS = (ROOT / "test/clash_test.go").read_text()
@@ -127,20 +129,35 @@ class CIContractTests(unittest.TestCase):
             "readonly UPSTREAM_SHA=af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0",
             "readonly STCVRC_SHA=05feeeb440195ba33f499389aaa6229ed455a769",
             "readonly GO_SHA256=ccfe7ae822d2c2f41f4fe7c956199967a4dac22d0ee0d2b2bfdb440aab3b20c5",
+            "STANDARD_TEST_PATTERN",
+            "PUSH_TEST_PATTERN",
             "Test(.*Rekey.*|.*Renegotiate.*|.*SoftReset.*",
             "DataLockProtectsDataChannelSwap",
             "Lzo1xSafe",
             "CompareInitialHandshakeRetriesDeferredPush",
             "-p=2 -mod=readonly -tags=with_gvisor -trimpath -buildvcs=false",
-            "timeout 420s go test -v -count=1 -timeout=6m",
-            '-run "$TEST_PATTERN" ./transport/openvpn',
+            "timeout 180s go test -v -count=1 -timeout=2m",
+            '-run "$PUSH_TEST_PATTERN" ./transport/openvpn',
         ):
             self.assertIn(required, COMPARE_SCRIPT)
+        self.assertLess(
+            COMPARE_SCRIPT.index('-run "$STANDARD_TEST_PATTERN"'),
+            COMPARE_SCRIPT.index('install -m 0644 "$HERE/push_retry_test.go"'),
+        )
+        self.assertIn('-run "$PUSH_TEST_PATTERN"', COMPARE_SCRIPT)
+        self.assertIn("mihomo_adapter_test.go", COMPARE_SCRIPT)
+        self.assertIn("stcvrc_adapter_test.go", COMPARE_SCRIPT)
+        self.assertIn("return newTestClient(config, packetIO)", MIHOMO_ADAPTER)
+        self.assertIn("return NewClient(config, packetIO)", STCVRC_ADAPTER)
+        self.assertIn("control.MarkReceived(reset.MessageID)", MIHOMO_ADAPTER)
+        self.assertIn("control.QueueAck(reset.MessageID)", MIHOMO_ADAPTER)
+        self.assertIn("control.ackPending = appendAck(control.ackPending, reset.MessageID)", STCVRC_ADAPTER)
         for forbidden in ("sudo ", "apt-get", "unshare --net", "python3", "go build", "lab.py", "report.py"):
             self.assertNotIn(forbidden, COMPARE_SCRIPT)
         self.assertIn('t.Logf("OPENVPN_COMPARE_BEHAVIOR_FAIL', COMPARE_PUSH_TEST)
         self.assertNotIn('t.Errorf("OPENVPN_COMPARE_BEHAVIOR_FAIL', COMPARE_PUSH_TEST)
         readme = (HERE / "openvpn-compare" / "README.md").read_text(encoding="utf-8")
+        self.assertIn("Only after both baseline runs", readme)
         for unrun in ("idle and idle-local resume", "idle-lzo negotiation", "server-initiated rekey remain unrun",
                       "does not launch OpenVPN", "full core executable"):
             self.assertIn(unrun, readme)

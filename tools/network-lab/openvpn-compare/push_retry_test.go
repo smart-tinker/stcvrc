@@ -24,7 +24,7 @@ func TestCompareInitialHandshakeRetriesDeferredPush(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			clientIO, serverIO := newMemoryPacketPair()
 			certificate, caPEM := compareTestTLSServerCertificate(t)
-			client, err := NewClient(&ClientConfig{
+			client, err := newCompareTestClient(&ClientConfig{
 				Proto: ProtoUDP, CA: caPEM, Cipher: CipherAES128GCM,
 				Auth: AuthSHA256, RemoteHost: "server", RemotePort: 1194,
 			}, clientIO)
@@ -51,10 +51,7 @@ func TestCompareInitialHandshakeRetriesDeferredPush(t *testing.T) {
 			var serverID SessionID
 			copy(serverID[:], "server01")
 			control := NewControlChannel(serverIO, nil, serverID)
-			control.SetRemoteSessionID(reset.LocalSession)
-			control.MarkReceived(reset.MessageID)
-			control.QueueAck(reset.MessageID)
-			if _, err := control.Send(ctx, PControlHardResetServerV2, nil); err != nil {
+			if err := comparePrepareServerControl(ctx, control, reset); err != nil {
 				t.Fatal(err)
 			}
 

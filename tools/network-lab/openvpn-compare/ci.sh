@@ -60,17 +60,44 @@ for variant in upstream stcvrc; do
   printf '%s\n' "$actual_sha" > "$work/$variant-source.sha"
 done
 
-readonly TEST_PATTERN='^Test(.*Rekey.*|.*Renegotiate.*|.*SoftReset.*|DataLockProtectsDataChannelSwap|Lzo1xSafe|CompareInitialHandshakeRetriesDeferredPush)$'
+readonly STANDARD_TEST_PATTERN='^Test(.*Rekey.*|.*Renegotiate.*|.*SoftReset.*|DataLockProtectsDataChannelSwap|Lzo1xSafe)$'
+readonly PUSH_TEST_PATTERN='^TestCompareInitialHandshakeRetriesDeferredPush$'
 summary="$work/comparison.md"
 {
   printf '## OpenVPN source-level test comparison\n\n'
   printf 'Go: %s\n\n' "$(cat "$work/go-version")"
   printf 'Flags: -p=2 -mod=readonly -tags=with_gvisor -trimpath -buildvcs=false; count=1\n\n'
-  printf '| Product | Exact source SHA | Go tests | Silent PUSH retry | AUTH_PENDING retry | Continuation stop |\n'
-  printf '|---|---|---|---|---|---|\n'
+  printf '| Product | Exact source SHA | Standard Go tests | TLS PUSH test | Silent PUSH retry | AUTH_PENDING retry | Continuation stop |\n'
+  printf '|---|---|---|---|---|---|---|\n'
 } > "$summary"
 
 overall_status=0
+for variant in upstream stcvrc; do
+  standard_log="$work/$variant-standard-tests.log"
+  set +e
+  (
+    cd "$work/$variant"
+    timeout 180s go test -v -count=1 -timeout=2m "${TEST_FLAGS[@]}" \
+      -run "$STANDARD_TEST_PATTERN" ./transport/openvpn
+  ) > "$standard_log" 2>&1
+  status=$?
+  set -e
+  cat "$standard_log"
+  if (( status == 0 )); then
+    standard_suite=PASS
+  else
+    standard_suite=FAIL
+    overall_status=1
+  fi
+  if ! grep -Eq '^--- (PASS|FAIL): Test.*(Rekey|Renegotiate|SoftReset)' "$standard_log" ||
+     ! grep -Eq '^--- (PASS|FAIL): TestDataLockProtectsDataChannelSwap' "$standard_log" ||
+     ! grep -Eq '^--- (PASS|FAIL): TestLzo1xSafe' "$standard_log"; then
+    standard_suite=INVALID
+    overall_status=1
+  fi
+  printf '%s standard OpenVPN tests: %s\n' "$variant" "$standard_suite"
+  printf '%s\n' "$standard_suite" > "$work/$variant-standard.status"
+done
 for variant in upstream stcvrc; do
   if [[ "$variant" == upstream ]]; then
     label='Mihomo v1.19.35'
@@ -79,23 +106,27 @@ for variant in upstream stcvrc; do
     label='STCVRC main'
     sha="$STCVRC_SHA"
   fi
+  if [[ "$variant" == upstream ]]; then
+    adapter="$HERE/mihomo_adapter_test.go"
+  else
+    adapter="$HERE/stcvrc_adapter_test.go"
+  fi
   install -m 0644 "$HERE/push_retry_test.go" \
     "$work/$variant/transport/openvpn/compare_push_retry_test.go"
+  install -m 0644 "$adapter" \
+    "$work/$variant/transport/openvpn/compare_adapter_test.go"
   log="$work/$variant-tests.log"
   set +e
   (
     cd "$work/$variant"
-    timeout 420s go test -v -count=1 -timeout=6m "${TEST_FLAGS[@]}" \
-      -run "$TEST_PATTERN" ./transport/openvpn
+    timeout 180s go test -v -count=1 -timeout=2m "${TEST_FLAGS[@]}" \
+      -run "$PUSH_TEST_PATTERN" ./transport/openvpn
   ) > "$log" 2>&1
   status=$?
   set -e
   cat "$log"
   if (( status == 0 )); then suite=PASS; else suite=FAIL; overall_status=1; fi
-  if ! grep -Eq '^--- PASS: Test.*(Rekey|SoftReset)' "$log" ||
-     ! grep -Fq -- '--- PASS: TestDataLockProtectsDataChannelSwap' "$log" ||
-     ! grep -Fq -- '--- PASS: TestLzo1xSafe' "$log" ||
-     ! grep -Fq -- '--- PASS: TestCompareInitialHandshakeRetriesDeferredPush' "$log"; then
+  if ! grep -Fq -- '--- PASS: TestCompareInitialHandshakeRetriesDeferredPush' "$log"; then
     suite=INVALID
     overall_status=1
   fi
@@ -114,8 +145,9 @@ for variant in upstream stcvrc; do
       behavior+=(PASS)
     fi
   done
-  printf '| %s | %s | %s | %s | %s | %s |\n' \
-    "$label" "$sha" "$suite" "${behavior[0]}" "${behavior[1]}" "${behavior[2]}" >> "$summary"
+  printf '| %s | %s | %s | %s | %s | %s | %s |\n' \
+    "$label" "$sha" "$(cat "$work/$variant-standard.status")" "$suite" \
+    "${behavior[0]}" "${behavior[1]}" "${behavior[2]}" >> "$summary"
 done
 
 cat "$summary"

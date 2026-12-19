@@ -11,10 +11,16 @@ ccfe7ae822d2c2f41f4fe7c956199967a4dac22d0ee0d2b2bfdb440aab3b20c5, and the same f
 and checked against the pinned commit. One test-only overlay is copied into each temporary
 source tree; no production source or patch is transferred between the products.
 
-The comparison runs the existing TLS PUSH observation test, matching OpenVPN Go rekey, data-channel swap, and
-SoftReset unit tests in each source, and the shared TestLzo1xSafe unit test. PUSH behavior
-differences are printed as observations; setup failures and unrelated test failures fail CI.
-The summary records each exact source SHA and all three PUSH behavior outcomes.
+First, the unmodified source trees run the standard OpenVPN Go rekey, SoftReset,
+data-channel swap, and shared TestLzo1xSafe unit tests. Only after both baseline runs
+does CI copy the existing TLS PUSH observation test and a source-specific test adapter
+into temporary trees. Mihomo reuses its existing newTestClient adapter; STCVRC uses its
+existing in-memory PacketIO directly. No product source is changed.
+
+The PUSH test records silent, AUTH_PENDING, and multi-part PUSH_REPLY behavior.
+Differences are reported as observations; missing observations, adapter/build failures,
+and failures in standard Go tests fail CI. The summary records exact source SHAs and
+all three PUSH outcomes for each product.
 
 Runtime traffic was not tested: idle and idle-local resume, idle-lzo negotiation, and live
 server-initiated rekey remain unrun. This step does not launch OpenVPN, create a TUN device,
