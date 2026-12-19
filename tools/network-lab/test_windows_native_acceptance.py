@@ -223,7 +223,9 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
             self.assertIn(f"'{case}'", fixtures)
         self.assertIn("[IO.Path]::GetTempPath()", fixtures)
         self.assertIn("[IO.FileShare]::None", fixtures)
-        self.assertIn("GetBaseException() -is [IO.IOException]", fixtures)
+        self.assertIn("$_.Exception.GetBaseException()", fixtures)
+        self.assertIn("$baseException -is [IO.IOException]", fixtures)
+        self.assertIn("$baseException -is [System.UnauthorizedAccessException]", fixtures)
         for category in ("'io'", "'access-denied'", "'other'"):
             self.assertIn(category, fixtures)
         self.assertIn("STCVRC_CVR258_RESTORE_EVIDENCE_FIXTURE", fixtures)
