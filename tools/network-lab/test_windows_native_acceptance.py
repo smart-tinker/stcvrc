@@ -223,7 +223,10 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
             self.assertIn(f"'{case}'", fixtures)
         self.assertIn("[IO.Path]::GetTempPath()", fixtures)
         self.assertIn("[IO.FileShare]::None", fixtures)
-        self.assertIn("GetType().Name -ceq 'IOException'", fixtures)
+        self.assertIn("GetBaseException() -is [IO.IOException]", fixtures)
+        for category in ("'io'", "'access-denied'", "'other'"):
+            self.assertIn(category, fixtures)
+        self.assertIn("STCVRC_CVR258_RESTORE_EVIDENCE_FIXTURE", fixtures)
         self.assertIn("WriteAllText($logPath", fixtures)
         self.assertIn("AppendAllText($logPath", fixtures)
         self.assertIn("$script:serviceData = $originalServiceData", fixtures)

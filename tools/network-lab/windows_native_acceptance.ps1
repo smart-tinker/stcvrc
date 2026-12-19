@@ -1275,7 +1275,13 @@ function Test-CvrNativeServiceReplayEvidenceGuardFixtures {
             $observed = Get-CvrNativeGuardFixtureOutcome -ExpectedMessage $expectedSharingRefusal -Action {
                 try { $null = Get-CvrNativeServiceLogSnapshot }
                 catch {
-                    if ($_.Exception.GetType().Name -ceq 'IOException') { throw $expectedSharingRefusal }
+                    $baseException = $_.Exception.GetBaseException()
+                    $exceptionCategory = if ($baseException -is [IO.IOException]) { 'io' } elseif ($baseException -is [System.UnauthorizedAccessException]) { 'access-denied' } else { 'other' }
+                    if ($exceptionCategory -ceq 'io') {
+                        Write-Host "STCVRC_CVR258_RESTORE_EVIDENCE_FIXTURE case=log-read-sharing-refusal outcome=expected-refusal category=$exceptionCategory"
+                        throw $expectedSharingRefusal
+                    }
+                    Write-Host "STCVRC_CVR258_RESTORE_EVIDENCE_FIXTURE case=log-read-sharing-refusal outcome=unexpected-refusal category=$exceptionCategory"
                     throw 'Synthetic service log read control failed unexpectedly.'
                 }
             }
