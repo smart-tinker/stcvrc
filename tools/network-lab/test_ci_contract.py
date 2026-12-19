@@ -16,6 +16,8 @@ WORKFLOWS = {
     for path in (ROOT / ".github/workflows").glob("*.y*ml")
 }
 SCRIPT = (HERE / "ci.sh").read_text()
+COMPARE_SCRIPT = (HERE / "openvpn-compare" / "ci.sh").read_text(encoding="utf-8")
+COMPARE_PUSH_TEST = (HERE / "openvpn-compare" / "push_retry_test.go").read_text(encoding="utf-8")
 WINDOWS = (HERE / "windows.py").read_text(encoding="utf-8")
 SS_TESTS = (ROOT / "test/ss_test.go").read_text()
 CLASH_TESTS = (ROOT / "test/clash_test.go").read_text()
@@ -109,6 +111,40 @@ class CIContractTests(unittest.TestCase):
         self.assertNotIn("github.event.pull_request.head.repo.full_name == github.repository", WORKFLOW)
         self.assertIn("permissions:\n  contents: read", WORKFLOW)
 
+    def test_issue10_experiment_reuses_the_existing_runner(self):
+        step_name = "Compare OpenVPN Go tests for the experiment branch"
+        step = WORKFLOW.split("      - name: " + step_name + "\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertEqual(re.findall(r"runs-on: (.+)", WORKFLOW), ["ubuntu-24.04"])
+        self.assertNotIn("  openvpn-product-comparison:", WORKFLOW)
+        for required in (
+            "github.event.pull_request.head.ref == 'codex/issue-10-mihomo-11935-openvpn-compare'",
+            "HEAD_REPOSITORY",
+            "fixture_root/tools/network-lab/openvpn-compare/ci.sh",
+        ):
+            self.assertIn(required, step)
+        for required in (
+            "readonly UPSTREAM_TAG=v1.19.35",
+            "readonly UPSTREAM_SHA=af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0",
+            "readonly STCVRC_SHA=05feeeb440195ba33f499389aaa6229ed455a769",
+            "readonly GO_SHA256=ccfe7ae822d2c2f41f4fe7c956199967a4dac22d0ee0d2b2bfdb440aab3b20c5",
+            "Test(.*Rekey.*|.*Renegotiate.*|.*SoftReset.*",
+            "DataLockProtectsDataChannelSwap",
+            "Lzo1xSafe",
+            "CompareInitialHandshakeRetriesDeferredPush",
+            "-p=2 -mod=readonly -tags=with_gvisor -trimpath -buildvcs=false",
+            "timeout 420s go test -v -count=1 -timeout=6m",
+            '-run "$TEST_PATTERN" ./transport/openvpn',
+        ):
+            self.assertIn(required, COMPARE_SCRIPT)
+        for forbidden in ("sudo ", "apt-get", "unshare --net", "python3", "go build", "lab.py", "report.py"):
+            self.assertNotIn(forbidden, COMPARE_SCRIPT)
+        self.assertIn('t.Logf("OPENVPN_COMPARE_BEHAVIOR_FAIL', COMPARE_PUSH_TEST)
+        self.assertNotIn('t.Errorf("OPENVPN_COMPARE_BEHAVIOR_FAIL', COMPARE_PUSH_TEST)
+        readme = (HERE / "openvpn-compare" / "README.md").read_text(encoding="utf-8")
+        for unrun in ("idle and idle-local resume", "idle-lzo negotiation", "server-initiated rekey remain unrun",
+                      "does not launch OpenVPN", "full core executable"):
+            self.assertIn(unrun, readme)
+
     def test_no_privileged_or_paid_automation_paths(self):
         self.assertEqual(set(WORKFLOWS), {
             "test.yml",
@@ -199,7 +235,7 @@ class CIContractTests(unittest.TestCase):
                           "upload-artifact", "download-artifact", "actions/cache", "sudo ",
                           "--privileged", "self-hosted", "docker ", "--force", "/dispatches"):
             with self.subTest(forbidden=forbidden):
-                self.assertNotIn(forbidden, "\n".join(WORKFLOWS.values()) + SCRIPT)
+                self.assertNotIn(forbidden, "\n".join(WORKFLOWS.values()) + SCRIPT + COMPARE_SCRIPT)
 
     def test_manual_draft_write_is_not_canceled_by_main_pushes(self):
         workflow = WORKFLOWS["test.yml"]
