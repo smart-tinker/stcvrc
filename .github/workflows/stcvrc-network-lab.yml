@@ -79,4 +79,53 @@ jobs:
           printf 'Exact maintenance source: %s\n' "$fixture_sha" >> "$GITHUB_STEP_SUMMARY"
           bash "$fixture_root/tools/linux-maintenance/ci.sh" \
             "$fixture_root" "$RUNNER_TEMP/stcvrc-ci-linux-maintenance"
+  openvpn-product-comparison:
+    if: >-
+      github.repository == 'smart-tinker/stcvrc' &&
+      !github.event.repository.private &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'codex/issue-10-mihomo-11935-openvpn-compare'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Read the exact comparison harness without credentials
+        env:
+          FIXTURE_SHA: ${{ github.event.pull_request.head.sha }}
+          FIXTURE_PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          [[ "$FIXTURE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$FIXTURE_PR_NUMBER" =~ ^[0-9]+$ ]]
+          git init --quiet "$GITHUB_WORKSPACE/fixture"
+          git -C "$GITHUB_WORKSPACE/fixture" remote add origin https://github.com/smart-tinker/stcvrc.git
+          directory="$GITHUB_WORKSPACE/fixture"
+          fetched_sha=""
+          if git -C "$directory" fetch --quiet --depth=1 --no-tags origin "$FIXTURE_SHA" >/dev/null 2>&1; then
+            fetched_sha="$(git -C "$directory" rev-parse FETCH_HEAD 2>/dev/null || true)"
+          elif git -C "$directory" fetch --quiet --depth=1 --no-tags origin "refs/pull/$FIXTURE_PR_NUMBER/head" >/dev/null 2>&1; then
+            fetched_sha="$(git -C "$directory" rev-parse FETCH_HEAD 2>/dev/null || true)"
+          fi
+          if [[ "$fetched_sha" != "$FIXTURE_SHA" ]]; then
+            [[ "$fetched_sha" =~ ^[0-9a-f]{40}$ ]] || fetched_sha=unknown
+            printf 'Exact comparison harness refused expected=%s actual=%s\n' "$FIXTURE_SHA" "$fetched_sha" >&2
+            exit 1
+          fi
+          git -C "$directory" checkout --quiet --detach "$FIXTURE_SHA"
+          test "$(git -C "$directory" rev-parse HEAD)" = "$FIXTURE_SHA"
+          printf 'Exact comparison harness SHA: %s\n' "$FIXTURE_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install and record distro OpenVPN on disposable runner
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends openvpn
+          dpkg-query -W openvpn openssl iproute2
+          test -c /dev/net/tun
+
+      - name: Fresh builds and isolated OpenVPN product comparison
+        run: bash "$GITHUB_WORKSPACE/fixture/tools/network-lab/openvpn-compare/ci.sh"
 
