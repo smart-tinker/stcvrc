@@ -46,7 +46,7 @@ class ReportTests(unittest.TestCase):
             for scenario in SCENARIOS:
                 verdict = 'FAIL' if variant == 'upstream' and scenario == 'idle-lzo' else 'PASS'
                 data = dict(scenario=scenario, baseline=True, direct_blocked=True,
-                            core_sha256=binary, verdict=verdict, inactivity=0,
+                            core_sha256=binary, verdict=verdict, inactivity=0, live=True,
                             resumed=True, rekeys=2, epochs=2,
                             post_epoch_samples=20, samples=200, expected=200)
                 (root / f'{variant}-{scenario}.json').write_text(json.dumps(data))

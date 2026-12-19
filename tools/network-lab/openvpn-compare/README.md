@@ -2,6 +2,8 @@
 
 This one-off #10 follow-up reuses the isolated loopback lab from #11 (harness commit
 f2d5b217a1cae637dd28bf6c552b9f3f8cfbc5bd) through the existing Network Lab workflow.
+The branch-only comparison step is appended to its existing linux-lab job and shares
+that job's standard runner with ordinary checks; a shell guard skips fork-owned refs.
 It compares fresh products at upstream v1.19.35 commit
 af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0 and STCVRC main snapshot
 05feeeb440195ba33f499389aaa6229ed455a769. The source SHAs are fixed for this run;

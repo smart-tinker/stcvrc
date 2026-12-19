@@ -26,10 +26,13 @@ class ContractTests(unittest.TestCase):
         self.assertIn('for scenario in idle idle-local idle-lzo rekey; do', CI)
         self.assertIn('TestCompareInitialHandshakeRetriesDeferredPush', CI)
 
-    def test_comparison_is_gated_to_its_same_repository_draft_branch(self):
-        self.assertIn("github.event_name == 'pull_request'", WORKFLOW)
-        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", WORKFLOW)
-        self.assertIn("github.event.pull_request.head.ref == 'codex/issue-10-mihomo-11935-openvpn-compare'", WORKFLOW)
+    def test_comparison_is_one_branch_only_step_in_linux_lab(self):
+        self.assertEqual(WORKFLOW.count('runs-on:'), 1)
+        self.assertIn("if: github.event.pull_request.head.ref == 'codex/issue-10-mihomo-11935-openvpn-compare'", WORKFLOW)
+        self.assertIn('HEAD_REPOSITORY:', WORKFLOW)
+        self.assertIn('head.repo.full_name }}', WORKFLOW)
+        self.assertIn('if [[ "$HEAD_REPOSITORY" != "$GITHUB_REPOSITORY" ]]', WORKFLOW)
+        self.assertNotIn('github.event.pull_request.head.repo.full_name == github.repository', WORKFLOW)
         self.assertNotIn('actions/cache@', WORKFLOW)
         self.assertNotIn('actions/upload-artifact', WORKFLOW)
 
