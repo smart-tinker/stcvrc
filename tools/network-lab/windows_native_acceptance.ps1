@@ -1089,21 +1089,31 @@ function Get-CvrNativeServiceCoreEvidence {
 }
 function Get-CvrNativeServiceLogSnapshot {
     $path = Join-Path (Join-Path $serviceData 'logs') 'clash-verge-service_latest.log'
-    $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
     $maximumBytes = 10 * 1024 * 1024
-    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or [long]$item.Length -le 0 -or [long]$item.Length -gt $maximumBytes) { throw 'The pinned synthetic service log is absent, redirected, or outside its bounded size.' }
-    $expectedLength = [long]$item.Length; $expectedWriteTicks = [long]$item.LastWriteTimeUtc.Ticks
-    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete; $stream = $null; $bytes = $null
+    $phase = 'metadata-before'
+    $stream = $null
     try {
-        $stream = [IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,$share)
-        if ([long]$stream.Length -ne $expectedLength) { throw 'The pinned synthetic service log changed during its bounded read.' }
-        $bytes = New-Object byte[] ([int]$expectedLength); $offset = 0
-        while ($offset -lt $bytes.Length) { $read = $stream.Read($bytes,$offset,$bytes.Length - $offset); if ($read -le 0) { throw 'The pinned synthetic service log changed during its bounded read.' }; $offset += $read }
-        if ([long]$stream.Length -ne $expectedLength) { throw 'The pinned synthetic service log changed during its bounded read.' }
-    } finally { if ($null -ne $stream) { $stream.Dispose() } }
-    $after = Get-Item -LiteralPath $path -Force -ErrorAction Stop
-    if ($after.PSIsContainer -or ($after.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or [long]$after.Length -ne $expectedLength -or [long]$after.LastWriteTimeUtc.Ticks -ne $expectedWriteTicks -or $bytes.Length -ne $expectedLength) { throw 'The pinned synthetic service log changed during its bounded read.' }
-    return [PSCustomObject]@{ Bytes=$bytes; Length=[long]$bytes.Length }
+        $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or [long]$item.Length -le 0 -or [long]$item.Length -gt $maximumBytes) { throw 'The pinned synthetic service log is absent, redirected, or outside its bounded size.' }
+        $expectedLength = [long]$item.Length; $expectedWriteTicks = [long]$item.LastWriteTimeUtc.Ticks
+        $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete; $bytes = $null
+        $phase = 'bounded-read'
+        try {
+            $stream = [IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,$share)
+            if ([long]$stream.Length -ne $expectedLength) { throw 'The pinned synthetic service log changed during its bounded read.' }
+            $bytes = New-Object byte[] ([int]$expectedLength); $offset = 0
+            while ($offset -lt $bytes.Length) { $read = $stream.Read($bytes,$offset,$bytes.Length - $offset); if ($read -le 0) { throw 'The pinned synthetic service log changed during its bounded read.' }; $offset += $read }
+            if ([long]$stream.Length -ne $expectedLength) { throw 'The pinned synthetic service log changed during its bounded read.' }
+        } finally { if ($null -ne $stream) { $stream.Dispose() } }
+        $phase = 'metadata-after'
+        $after = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+        if ($after.PSIsContainer -or ($after.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or [long]$after.Length -ne $expectedLength -or [long]$after.LastWriteTimeUtc.Ticks -ne $expectedWriteTicks -or $bytes.Length -ne $expectedLength) { throw 'The pinned synthetic service log changed during its bounded read.' }
+        Write-Host 'STCVRC_CVR258_RESTORE_EVIDENCE phase=service-log-read outcome=pass branch=stable-snapshot'
+        return [PSCustomObject]@{ Bytes=$bytes; Length=[long]$bytes.Length }
+    } catch {
+        Write-Host "STCVRC_CVR258_RESTORE_EVIDENCE phase=service-log-read outcome=refused branch=$phase"
+        throw
+    }
 }
 function New-CvrNativeServiceLogCheckpoint {
     $snapshot = Get-CvrNativeServiceLogSnapshot; $lastLineFeed = -1
@@ -1115,23 +1125,37 @@ function New-CvrNativeServiceLogCheckpoint {
 }
 function Assert-CvrNativeServiceReplayLog {
     param([Parameter(Mandatory)][object]$Checkpoint,[Parameter(Mandatory)][string]$ExpectedGeneration)
-    $snapshot = Get-CvrNativeServiceLogSnapshot
-    if ([long]$snapshot.Length -le [long]$Checkpoint.PrefixLength) { throw 'The pinned synthetic service log has no post-checkpoint replay evidence.' }
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try { $prefixHash = [BitConverter]::ToString($sha.ComputeHash($snapshot.Bytes,0,[int]$Checkpoint.PrefixLength)).Replace('-','').ToLowerInvariant() } finally { $sha.Dispose() }
-    if (-not [StringComparer]::Ordinal.Equals($prefixHash,[string]$Checkpoint.PrefixSha256)) { throw 'The pinned synthetic service log continuity boundary changed.' }
-    $tailOffset = [int]$Checkpoint.PrefixLength
-    if ([bool]$Checkpoint.HadPartialLine) {
-        while ($tailOffset -lt $snapshot.Bytes.Length -and $snapshot.Bytes[$tailOffset] -ne 10) { $tailOffset++ }
-        if ($tailOffset -ge $snapshot.Bytes.Length) { throw 'The pinned synthetic service log has no complete post-checkpoint line.' }
-        $tailOffset++
+    $phase = 'snapshot-read'
+    try {
+        $snapshot = Get-CvrNativeServiceLogSnapshot
+        $phase = 'post-checkpoint-data'
+        if ([long]$snapshot.Length -le [long]$Checkpoint.PrefixLength) { throw 'The pinned synthetic service log has no post-checkpoint replay evidence.' }
+        $phase = 'prefix-hash'
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $prefixHash = [BitConverter]::ToString($sha.ComputeHash($snapshot.Bytes,0,[int]$Checkpoint.PrefixLength)).Replace('-','').ToLowerInvariant() } finally { $sha.Dispose() }
+        $phase = 'prefix-continuity'
+        if (-not [StringComparer]::Ordinal.Equals($prefixHash,[string]$Checkpoint.PrefixSha256)) { throw 'The pinned synthetic service log continuity boundary changed.' }
+        $phase = 'partial-line-boundary'
+        $tailOffset = [int]$Checkpoint.PrefixLength
+        if ([bool]$Checkpoint.HadPartialLine) {
+            while ($tailOffset -lt $snapshot.Bytes.Length -and $snapshot.Bytes[$tailOffset] -ne 10) { $tailOffset++ }
+            if ($tailOffset -ge $snapshot.Bytes.Length) { throw 'The pinned synthetic service log has no complete post-checkpoint line.' }
+            $tailOffset++
+        }
+        $phase = 'tail-copy'
+        $tailBytes = New-Object byte[] ($snapshot.Bytes.Length - $tailOffset)
+        [Array]::Copy($snapshot.Bytes,$tailOffset,$tailBytes,0,$tailBytes.Length)
+        $phase = 'tail-decode'
+        try { $tailText = [Text.UTF8Encoding]::new($false,$true).GetString($tailBytes) }
+        catch { throw 'The pinned synthetic service log tail is not valid UTF-8.' }
+        finally { [Array]::Clear($tailBytes,0,$tailBytes.Length); [Array]::Clear($snapshot.Bytes,0,$snapshot.Bytes.Length) }
+        $phase = 'restore-line-check'
+        Assert-CvrNativeServiceReplayLogEvidence -TailText $tailText -ExpectedGeneration $ExpectedGeneration
+        Write-Host 'STCVRC_CVR258_RESTORE_EVIDENCE phase=restore-log-check outcome=pass branch=single-generation-restore-line'
+    } catch {
+        Write-Host "STCVRC_CVR258_RESTORE_EVIDENCE phase=restore-log-check outcome=refused branch=$phase"
+        throw
     }
-    $tailBytes = New-Object byte[] ($snapshot.Bytes.Length - $tailOffset)
-    [Array]::Copy($snapshot.Bytes,$tailOffset,$tailBytes,0,$tailBytes.Length)
-    try { $tailText = [Text.UTF8Encoding]::new($false,$true).GetString($tailBytes) }
-    catch { throw 'The pinned synthetic service log tail is not valid UTF-8.' }
-    finally { [Array]::Clear($tailBytes,0,$tailBytes.Length); [Array]::Clear($snapshot.Bytes,0,$snapshot.Bytes.Length) }
-    Assert-CvrNativeServiceReplayLogEvidence -TailText $tailText -ExpectedGeneration $ExpectedGeneration
 }
 
 function Assert-CvrNativeServiceReplayLogEvidence {
@@ -1145,11 +1169,19 @@ function Assert-CvrNativeServiceReplayLogEvidence {
         'Core started successfully'
     )) {
         if ($TailText.IndexOf($marker,[StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            Write-Host 'STCVRC_CVR258_RESTORE_EVIDENCE phase=restore-line-check outcome=refused branch=conflicting-marker'
             throw 'The pinned synthetic service log contains conflicting restore or IPC-start evidence.'
         }
     }
-    if ($allRestoreMatches.Count -gt 1) { throw 'The pinned synthetic service log contains conflicting restore or IPC-start evidence.' }
-    if ($restoreMatches.Count -ne 1) { throw 'The pinned synthetic service log lacks one complete desired-state restore line for the saved generation.' }
+    if ($allRestoreMatches.Count -gt 1) {
+        Write-Host 'STCVRC_CVR258_RESTORE_EVIDENCE phase=restore-line-check outcome=refused branch=duplicate-restore-line'
+        throw 'The pinned synthetic service log contains conflicting restore or IPC-start evidence.'
+    }
+    if ($restoreMatches.Count -ne 1) {
+        Write-Host 'STCVRC_CVR258_RESTORE_EVIDENCE phase=restore-line-check outcome=refused branch=restore-line-missing-or-generation-mismatch'
+        throw 'The pinned synthetic service log lacks one complete desired-state restore line for the saved generation.'
+    }
+    Write-Host 'STCVRC_CVR258_RESTORE_EVIDENCE phase=restore-line-check outcome=pass branch=single-generation-restore-line'
 }
 
 function Get-CvrNativeGuardFixtureOutcome {
@@ -1193,6 +1225,69 @@ function Test-CvrNativeServiceReplayEvidenceGuardFixtures {
             Assert-CvrNativeServiceReplayLogEvidence -TailText $tailText -ExpectedGeneration $generation
         }
         Write-CvrNativeGuardFixtureResult -CaseName ([string]$marker.Name) -Observed $observed -ExpectedOutcome expected-refusal -Failures $failed
+    }
+    $expectedMissingRestore = 'The pinned synthetic service log lacks one complete desired-state restore line for the saved generation.'
+    $observed = Get-CvrNativeGuardFixtureOutcome -ExpectedMessage $expectedMissingRestore -Action {
+        Assert-CvrNativeServiceReplayLogEvidence -TailText "non-restore diagnostic`n" -ExpectedGeneration $generation
+    }
+    Write-CvrNativeGuardFixtureResult -CaseName 'restore-line-missing' -Observed $observed -ExpectedOutcome expected-refusal -Failures $failed
+    $observed = Get-CvrNativeGuardFixtureOutcome -ExpectedMessage $expectedMissingRestore -Action {
+        Assert-CvrNativeServiceReplayLogEvidence -TailText "Restoring core from desired state generation 8`n" -ExpectedGeneration $generation
+    }
+    Write-CvrNativeGuardFixtureResult -CaseName 'restore-generation-mismatch' -Observed $observed -ExpectedOutcome expected-refusal -Failures $failed
+    $observed = Get-CvrNativeGuardFixtureOutcome -ExpectedMessage $expectedConflict -Action {
+        Assert-CvrNativeServiceReplayLogEvidence -TailText ($restoreLine + $restoreLine) -ExpectedGeneration $generation
+    }
+    Write-CvrNativeGuardFixtureResult -CaseName 'duplicate-restore-line' -Observed $observed -ExpectedOutcome expected-refusal -Failures $failed
+
+    $originalServiceData = $script:serviceData
+    $readFixtureRoot = Join-Path ([IO.Path]::GetTempPath()) ('stcvrc-restore-evidence-' + [guid]::NewGuid().ToString('N'))
+    try {
+        if (Test-Path -LiteralPath $readFixtureRoot) { throw 'Synthetic restore-evidence fixture root already exists.' }
+        $logs = Join-Path $readFixtureRoot 'logs'
+        $null = New-Item -ItemType Directory -Path $logs -Force:$false -ErrorAction Stop
+        $logPath = Join-Path $logs 'clash-verge-service_latest.log'
+        $encoding = [Text.UTF8Encoding]::new($false)
+        [IO.File]::WriteAllText($logPath,"seed baseline`n",$encoding)
+        $script:serviceData = $readFixtureRoot
+        $checkpoint = New-CvrNativeServiceLogCheckpoint
+        [IO.File]::AppendAllText($logPath,$restoreLine,$encoding)
+        $observed = Get-CvrNativeGuardFixtureOutcome -ExpectedMessage '' -Action {
+            Assert-CvrNativeServiceReplayLog -Checkpoint $checkpoint -ExpectedGeneration $generation
+        }
+        Write-CvrNativeGuardFixtureResult -CaseName 'log-read-valid-control' -Observed $observed -ExpectedOutcome accepted -Failures $failed
+
+        $readRefusalRoot = Join-Path $readFixtureRoot 'read-refusal-control'
+        $readRefusalLogs = Join-Path $readRefusalRoot 'logs'
+        $null = New-Item -ItemType Directory -Path $readRefusalLogs -Force:$false -ErrorAction Stop
+        $null = New-Item -ItemType Directory -Path (Join-Path $readRefusalLogs 'clash-verge-service_latest.log') -Force:$false -ErrorAction Stop
+        $script:serviceData = $readRefusalRoot
+        $expectedReadRefusal = 'The pinned synthetic service log is absent, redirected, or outside its bounded size.'
+        $observed = Get-CvrNativeGuardFixtureOutcome -ExpectedMessage $expectedReadRefusal -Action {
+            $null = Get-CvrNativeServiceLogSnapshot
+        }
+        Write-CvrNativeGuardFixtureResult -CaseName 'log-read-metadata-refusal' -Observed $observed -ExpectedOutcome expected-refusal -Failures $failed
+
+        $script:serviceData = $readFixtureRoot
+        $lockedLog = [IO.File]::Open($logPath,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+        try {
+            $expectedSharingRefusal = 'Synthetic service log read was refused by the sharing control.'
+            $observed = Get-CvrNativeGuardFixtureOutcome -ExpectedMessage $expectedSharingRefusal -Action {
+                try { $null = Get-CvrNativeServiceLogSnapshot }
+                catch {
+                    if ($_.Exception.GetType().Name -ceq 'IOException') { throw $expectedSharingRefusal }
+                    throw 'Synthetic service log read control failed unexpectedly.'
+                }
+            }
+        } finally { $lockedLog.Dispose() }
+        Write-CvrNativeGuardFixtureResult -CaseName 'log-read-sharing-refusal' -Observed $observed -ExpectedOutcome expected-refusal -Failures $failed
+    } catch {
+        throw 'Synthetic restore-evidence read fixtures failed.'
+    } finally {
+        $script:serviceData = $originalServiceData
+        if (Test-Path -LiteralPath $readFixtureRoot) {
+            Remove-Item -LiteralPath $readFixtureRoot -Recurse -Force -ErrorAction Stop
+        }
     }
 
     try {
@@ -1248,7 +1343,7 @@ function Test-CvrNativeServiceReplayEvidenceGuardFixtures {
     Write-CvrNativeGuardFixtureResult -CaseName 'service-replacement-between-samples' -Observed $observed -ExpectedOutcome expected-refusal -Failures $failed
     Write-Host "STCVRC_REPLAY_FIXTURE stage=service-intent-guard case=service-replacement-between-samples samples=$($serviceEvidenceState.Calls) provider-restored=True"
 
-    Write-Host "STCVRC_REPLAY_FIXTURE stage=service-intent-guard cases=7 failures=$($failed.Count) outcome=$(if ($failed.Count) { 'fail' } else { 'pass' })"
+    Write-Host "STCVRC_REPLAY_FIXTURE stage=service-intent-guard cases=13 failures=$($failed.Count) outcome=$(if ($failed.Count) { 'fail' } else { 'pass' })"
     if ($failed.Count) { throw ('Synthetic service-intent evidence fixtures failed: ' + ($failed -join ', ')) }
 }
 function Set-CvrNativeScmServiceState {
@@ -1301,6 +1396,7 @@ function Wait-CvrNativeNoCore {
 }
 function Invoke-CvrNativeServiceIntentReplayAcceptance {
     $stage = 'service-mode preflight'
+    $restoreEvidencePhase = 'not-entered'
     try {
         Assert-GlobalUiModesOff -Phase '2.5.8 service-intent replay preflight'
         Assert-SystemRoutesRemainScoped -OriginalDefaults $baselineDefaults -OriginalDns $baselineDns -Phase '2.5.8 service-intent replay preflight'
@@ -1342,23 +1438,45 @@ function Invoke-CvrNativeServiceIntentReplayAcceptance {
         Assert-SystemRoutesRemainScoped -OriginalDefaults $baselineDefaults -OriginalDns $baselineDns -Phase '2.5.8 service-intent replay postcondition'
 
         $stage = 'read restore evidence on the same service-owned process pair'
+        $restoreEvidencePhase = 'before-log-core-identity'
+        Write-Host 'STCVRC_CVR258_RESTORE_EVIDENCE phase=before-log-core-identity outcome=begin'
         $beforeLog = Get-CvrNativeServiceCoreEvidence -ExpectedService $firstRunningService
+        Write-Host 'STCVRC_CVR258_RESTORE_EVIDENCE phase=before-log-core-identity outcome=pass'
+        $restoreEvidencePhase = 'before-log-pair-check'
+        Write-Host 'STCVRC_CVR258_RESTORE_EVIDENCE phase=before-log-pair-check outcome=begin'
         if ($beforeLog.ServiceProcessId -ne $firstRunningService.ProcessId -or
             $beforeLog.ServiceStartTimeUtcTicks -ne $firstRunningService.StartTimeUtcTicks -or
             $beforeLog.CoreProcessId -ne $afterReplay.CoreProcessId -or
             $beforeLog.CoreStartTimeUtcTicks -ne $afterReplay.CoreStartTimeUtcTicks) {
             throw 'The service-owned core pair changed before log verification.'
         }
+        Write-Host 'STCVRC_CVR258_RESTORE_EVIDENCE phase=before-log-pair-check outcome=pass'
+        $restoreEvidencePhase = 'saved-intent-before-log'
+        Write-Host 'STCVRC_CVR258_RESTORE_EVIDENCE phase=saved-intent-before-log outcome=begin'
         $null = Assert-CvrNativePositiveIntent -ExpectedGeneration $intentBeforeReplay.Generation -ExpectedConfigSha256 $intentBeforeReplay.LastClashConfigSha256
+        Write-Host 'STCVRC_CVR258_RESTORE_EVIDENCE phase=saved-intent-before-log outcome=pass'
+        $restoreEvidencePhase = 'restore-log-read-check'
+        Write-Host 'STCVRC_CVR258_RESTORE_EVIDENCE phase=restore-log-read-check outcome=begin'
         Assert-CvrNativeServiceReplayLog -Checkpoint $logCheckpoint -ExpectedGeneration $intentBeforeReplay.Generation
+        Write-Host 'STCVRC_CVR258_RESTORE_EVIDENCE phase=restore-log-read-check outcome=pass'
+        $restoreEvidencePhase = 'after-log-core-identity'
+        Write-Host 'STCVRC_CVR258_RESTORE_EVIDENCE phase=after-log-core-identity outcome=begin'
         $afterLog = Get-CvrNativeServiceCoreEvidence -ExpectedService $firstRunningService
+        Write-Host 'STCVRC_CVR258_RESTORE_EVIDENCE phase=after-log-core-identity outcome=pass'
+        $restoreEvidencePhase = 'after-log-pair-check'
+        Write-Host 'STCVRC_CVR258_RESTORE_EVIDENCE phase=after-log-pair-check outcome=begin'
         if ($afterLog.ServiceProcessId -ne $firstRunningService.ProcessId -or
             $afterLog.ServiceStartTimeUtcTicks -ne $firstRunningService.StartTimeUtcTicks -or
             $afterLog.CoreProcessId -ne $beforeLog.CoreProcessId -or
             $afterLog.CoreStartTimeUtcTicks -ne $beforeLog.CoreStartTimeUtcTicks) {
             throw 'The service-owned core pair changed during log verification.'
         }
+        Write-Host 'STCVRC_CVR258_RESTORE_EVIDENCE phase=after-log-pair-check outcome=pass'
+        $restoreEvidencePhase = 'saved-intent-after-log'
+        Write-Host 'STCVRC_CVR258_RESTORE_EVIDENCE phase=saved-intent-after-log outcome=begin'
         $null = Assert-CvrNativePositiveIntent -ExpectedGeneration $intentBeforeReplay.Generation -ExpectedConfigSha256 $intentBeforeReplay.LastClashConfigSha256
+        Write-Host 'STCVRC_CVR258_RESTORE_EVIDENCE phase=saved-intent-after-log outcome=pass'
+        Write-Host 'STCVRC_CVR258_RESTORE_EVIDENCE phase=complete outcome=pass'
 
         $stage = 'normal GUI exit and independent explicit-stop readback'
         $runtime = Wait-ServiceReady
@@ -1390,7 +1508,12 @@ function Invoke-CvrNativeServiceIntentReplayAcceptance {
         if (@(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '198.18.0.0/16' -ErrorAction SilentlyContinue).Count) { throw 'The explicit-stop idle control left the synthetic TUN route installed.' }
         Write-Host 'STCVRC_CVR258_INTENT_REPLAY replay=observed owner=current intent=true config=stable generation=stable service_hash=pin_match core_hash=pin_match parent=service first_service_instance=verified same_pair_before_after_log=true restore_log_line=complete log_continuity=verified.'
         Write-Host 'STCVRC_CVR258_IDLE_CONTROL outcome=pass owner=absent intent=false explicit_stop=readback scm_restart=verified service_hash=pin_match core=absent observation_seconds=15 route_scope=preserved.'
-    } catch { throw "Controlled CVR service-intent acceptance failed at stage=$stage; raw state and exception details withheld." }
+    } catch {
+        if ($stage -ceq 'read restore evidence on the same service-owned process pair') {
+            Write-Host "STCVRC_CVR258_RESTORE_EVIDENCE phase=$restoreEvidencePhase outcome=refused"
+        }
+        throw "Controlled CVR service-intent acceptance failed at stage=$stage; raw state and exception details withheld."
+    }
 }
 function Install-CvrRecoveryService {
     param([Parameter(Mandatory)][string]$CorePreimagePath)

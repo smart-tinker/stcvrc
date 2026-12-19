@@ -160,6 +160,94 @@ class NativeWindowsAcceptanceContract(unittest.TestCase):
         self.assertEqual(offsets, sorted(offsets))
 
 
+    def test_cvr258_restore_evidence_uses_sanitized_phases_and_refusal_controls(self):
+        source = NATIVE_SMOKE.read_text(encoding="utf-8")
+        marker_lines = [line for line in source.splitlines()
+                        if "STCVRC_CVR258_RESTORE_EVIDENCE" in line]
+        self.assertGreaterEqual(len(marker_lines), 10)
+        for line in marker_lines:
+            for forbidden in (
+                "$TailText", "$ExpectedGeneration", "$serviceData", "$path",
+                "$_.", ".Exception", "ProcessId", "StartTime", "Sha256",
+            ):
+                with self.subTest(forbidden=forbidden, line=line):
+                    self.assertNotIn(forbidden, line)
+
+        snapshot = source.split("function Get-CvrNativeServiceLogSnapshot", 1)[1].split(
+            "function New-CvrNativeServiceLogCheckpoint", 1
+        )[0]
+        snapshot_branches = ("metadata-before", "bounded-read", "metadata-after")
+        self.assertEqual(
+            re.findall(r"\$phase = '([^']+)'", snapshot),
+            list(snapshot_branches),
+        )
+        self.assertIn("phase=service-log-read outcome=refused branch=$phase", snapshot)
+        self.assertIn("phase=service-log-read outcome=pass branch=stable-snapshot", snapshot)
+
+        log_read = source.split("function Assert-CvrNativeServiceReplayLog", 1)[1].split(
+            "function Assert-CvrNativeServiceReplayLogEvidence", 1
+        )[0]
+        for branch in (
+            "snapshot-read", "post-checkpoint-data", "prefix-hash", "prefix-continuity",
+            "partial-line-boundary", "tail-copy", "tail-decode", "restore-line-check",
+        ):
+            self.assertIn(f"$phase = '{branch}'", log_read)
+        self.assertEqual(
+            re.findall(r"\$phase = '([^']+)'", log_read),
+            [
+                "snapshot-read", "post-checkpoint-data", "prefix-hash", "prefix-continuity",
+                "partial-line-boundary", "tail-copy", "tail-decode", "restore-line-check",
+            ],
+        )
+        self.assertIn("phase=restore-log-check outcome=refused branch=$phase", log_read)
+        self.assertIn("phase=restore-log-check outcome=pass branch=single-generation-restore-line", log_read)
+
+        evidence = source.split("function Assert-CvrNativeServiceReplayLogEvidence", 1)[1].split(
+            "function Get-CvrNativeGuardFixtureOutcome", 1
+        )[0]
+        for branch in (
+            "conflicting-marker", "duplicate-restore-line",
+            "restore-line-missing-or-generation-mismatch",
+        ):
+            self.assertIn(f"outcome=refused branch={branch}", evidence)
+        self.assertIn("outcome=pass branch=single-generation-restore-line", evidence)
+
+        fixtures = source.split("function Test-CvrNativeServiceReplayEvidenceGuardFixtures", 1)[1].split(
+            "function Set-CvrNativeScmServiceState", 1
+        )[0]
+        for case in (
+            "valid-restore-control", "restore-failure", "ipc-start-request", "ipc-start-success",
+            "restore-line-missing", "restore-generation-mismatch", "duplicate-restore-line",
+            "log-read-valid-control", "log-read-metadata-refusal", "log-read-sharing-refusal",
+        ):
+            self.assertIn(f"'{case}'", fixtures)
+        self.assertIn("[IO.Path]::GetTempPath()", fixtures)
+        self.assertIn("[IO.FileShare]::None", fixtures)
+        self.assertIn("GetType().Name -ceq 'IOException'", fixtures)
+        self.assertIn("WriteAllText($logPath", fixtures)
+        self.assertIn("AppendAllText($logPath", fixtures)
+        self.assertIn("$script:serviceData = $originalServiceData", fixtures)
+        self.assertIn("Remove-Item -LiteralPath $readFixtureRoot -Recurse -Force -ErrorAction Stop", fixtures)
+        self.assertIn("cases=13 failures=", fixtures)
+
+        replay = source.split("function Invoke-CvrNativeServiceIntentReplayAcceptance", 1)[1].split(
+            "function Install-CvrRecoveryService", 1
+        )[0]
+        phases = (
+            "before-log-core-identity", "before-log-pair-check", "saved-intent-before-log",
+            "restore-log-read-check", "after-log-core-identity", "after-log-pair-check",
+            "saved-intent-after-log", "complete",
+        )
+        offsets = [replay.index(f"phase={phase} outcome=begin") if phase != "complete"
+                   else replay.index(f"phase={phase} outcome=pass") for phase in phases]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertEqual(
+            re.findall(r"\$restoreEvidencePhase = '([^']+)'", replay),
+            ["not-entered", *phases[:-1]],
+        )
+        self.assertIn("phase=$restoreEvidencePhase outcome=refused", replay)
+
+
     def test_recovery_keeps_helper_service_running_and_checks_service_readiness(self):
         source = NATIVE_SMOKE.read_text(encoding="utf-8")
         recovery_install = source.split("function Install-CvrRecoveryService", 1)[1].split(
